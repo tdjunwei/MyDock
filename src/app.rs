@@ -56,6 +56,8 @@ const ID_DESK_SCREEN_BASE: usize = 60;
 const ID_VIZ: usize = 41;
 /// Desktop visualizer frames (fast while music plays, slow polling otherwise).
 const TIMER_VIZ: usize = 12;
+/// ~30 fps: the music spectrum for a web wallpaper's audio listeners.
+const TIMER_WEB_AUDIO: usize = 13;
 const ID_EXIT: usize = 99;
 const ID_STYLE_BASE: usize = 10;
 const ID_TRANSPARENCY_BASE: usize = 30;
@@ -93,6 +95,12 @@ pub fn is_start_pinned(name: &str) -> Option<bool> {
     })
 }
 const ID_MUSIC: usize = 42;
+const ID_WE_LIBRARY: usize = 45;
+const ID_SECONDARY_ANIM: usize = 46;
+const ID_SETTINGS: usize = 47;
+/// Open the YouTube Music panel if it's tucked away, else tuck it away (the settings window's
+/// button: there the panel is never the foreground window, so "bring forward" never ends).
+const ID_MUSIC_SHOW_HIDE: usize = 48;
 const ID_NOTIFICATIONS: usize = 43;
 const ID_DND_SETTINGS: usize = 44;
 /// "Music button opens": 70 = built-in YouTube Music, 71.. = detected music apps.
@@ -106,6 +114,7 @@ static BAR_ON: AtomicBool = AtomicBool::new(false);
 enum ActivePopup {
     Start(StartMenu),
     Overflow(Overflow),
+    Library(crate::walllib::WallLib),
 }
 
 impl ActivePopup {
@@ -113,6 +122,7 @@ impl ActivePopup {
         match self {
             ActivePopup::Start(m) => &m.popup,
             ActivePopup::Overflow(o) => &o.popup,
+            ActivePopup::Library(l) => &l.popup,
         }
     }
 
@@ -195,7 +205,12 @@ impl App {
         match &mut self.desk {
             Some(d) => {
                 d.set_config(self.cfg.desk.clone());
-                d.attach(self.wallpaper.screens());
+                // Only rebuild on other screens / wallpaper: a widget toggle just adds or
+                // removes its card (rebuilding all of them made every card flash).
+                let screens = self.wallpaper.screens();
+                if !d.same_screens(&screens) {
+                    d.attach(screens);
+                }
             }
             None => {
                 let (_, scale) = primary_monitor();
@@ -251,6 +266,27 @@ impl App {
         }
     }
 
+    /// Set (and remember) the wallpaper: image, video, or a Wallpaper Engine web page.
+    fn set_wallpaper(&mut self, path: Option<PathBuf>) {
+        self.cfg.wallpaper = path.clone();
+        self.cfg.save();
+        self.wallpaper.set(path);
+        self.sync_desk();
+        self.sync_web_audio();
+    }
+
+    /// Run the spectrum feed while a web wallpaper is set.
+    fn sync_web_audio(&self) {
+        let host = HOST.with(|h| h.get());
+        unsafe {
+            if self.wallpaper.has_web() {
+                SetTimer(host, TIMER_WEB_AUDIO, 33, None);
+            } else {
+                let _ = KillTimer(host, TIMER_WEB_AUDIO);
+            }
+        }
+    }
+
     /// Show / hide the YouTube Music panel (created on first use).
     fn toggle_music(&mut self) {
         if self.music.is_none() {
@@ -285,6 +321,9 @@ impl App {
         let screen = target.and_then(|m| screens.iter().find(|s| s.monitor.left == m.left && s.monitor.top == m.top));
         let (_, scale) = primary_monitor();
         let viz = self.viz.get_or_insert_with(|| crate::viz::Viz::new(self.gfx.clone(), scale));
+        if viz.attached_to(screen) {
+            return;
+        }
         viz.attach(screen);
         self.viz_fast = false;
         unsafe {
@@ -405,6 +444,7 @@ pub fn run() -> Result<()> {
 
         let gfx = Rc::new(Gfx::new()?);
         let cfg = Config::load();
+        crate::i18n::set(&cfg.language);
         let wallpaper = Wallpaper::new(hinstance, gfx.clone())?;
         let comp = Rc::new(Comp::new(&gfx)?);
         let bars = Bars::new(hinstance, gfx.clone(), comp.clone())?;
@@ -438,7 +478,10 @@ pub fn run() -> Result<()> {
         add_tray(hwnd);
         with_app(|a| {
             let path = a.cfg.wallpaper.clone();
+            let secondary = a.cfg.wallpaper_secondary_animated;
+            a.wallpaper.set_animate_secondary(secondary);
             a.wallpaper.set(path);
+            a.sync_web_audio();
             if a.cfg.bar.enabled {
                 a.enable_bar();
             } else if a.cfg.taskbar_autohide_backup.is_some() {
@@ -467,7 +510,9 @@ pub fn run() -> Result<()> {
             WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
         );
 
-        let keys = SetWindowsHookExW(WH_KEYBOARD_LL, Some(keyboard_hook), hinstance, 0).ok();
+        // On its own thread: a busy UI thread would get the hook removed by Windows.
+        HOST_FOR_HOOKS.store(hwnd.0 as isize, Ordering::Relaxed);
+        let keys = crate::util::HookThread::start(WH_KEYBOARD_LL, Some(keyboard_hook));
 
         let mut msg = MSG::default();
         while GetMessageW(&mut msg, HWND::default(), 0, 0).as_bool() {
@@ -476,9 +521,7 @@ pub fn run() -> Result<()> {
         }
 
         let _ = UnhookWinEvent(hook);
-        if let Some(k) = keys {
-            let _ = UnhookWindowsHookEx(k);
-        }
+        drop(keys);
     }
     Ok(())
 }
@@ -533,6 +576,15 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             SetTimer(hwnd, crate::desk::TIMER_DESK_RESCAN, 600, None);
             LRESULT(0)
         }
+        WM_TIMER if wp.0 == TIMER_WEB_AUDIO => {
+            with_app(|a| {
+                if a.wallpaper.web_active() {
+                    let spec = a.analyzer.snapshot();
+                    a.wallpaper.push_audio(&spec);
+                }
+            });
+            LRESULT(0)
+        }
         WM_TIMER if wp.0 == TIMER_VIZ => {
             with_app(|a| {
                 let spec = a.analyzer.snapshot();
@@ -553,6 +605,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         }
         WM_TIMER if wp.0 == crate::desk::TIMER_DESK_TICK => {
             with_app(|a| a.desk.as_mut().map(|d| d.tick()));
+            LRESULT(0)
+        }
+        WM_TIMER if wp.0 == crate::desk::TIMER_DESK_REAP => {
+            with_app(|a| a.desk.as_mut().map(|d| d.reap()));
             LRESULT(0)
         }
         WM_TIMER if wp.0 == crate::desk::TIMER_DESK_ANIM => {
@@ -626,6 +682,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             for (name, on) in PENDING_PINS.with(|p| std::mem::take(&mut *p.borrow_mut())) {
                 with_app(|a| a.set_start_pin(&name, on));
             }
+            LRESULT(0)
+        }
+        crate::settings::WM_SETTINGS_MSG => {
+            settings_messages(hwnd);
             LRESULT(0)
         }
         WM_MUSIC_TOGGLE => {
@@ -737,11 +797,13 @@ fn show_menu(hwnd: HWND) {
         let Ok(menu) = CreatePopupMenu() else { return };
         let Ok(sub) = CreatePopupMenu() else { return };
 
+        let _ = AppendMenuW(menu, MF_STRING, ID_SETTINGS, &crate::i18n::h("设置…"));
+        let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
         let _ = AppendMenuW(menu, MF_STRING, ID_MUSIC, w!("YouTube Music"));
         // Which app the island's music button opens.
         if let Ok(msub) = CreatePopupMenu() {
             let builtin = music_choice.is_empty() || !music_apps.iter().any(|e| e.parsing_name().eq_ignore_ascii_case(&music_choice));
-            let _ = AppendMenuW(msub, checked(builtin), ID_MUSIC_APP_BASE, w!("内置 YouTube Music"));
+            let _ = AppendMenuW(msub, checked(builtin), ID_MUSIC_APP_BASE, &crate::i18n::h("内置 YouTube Music"));
             if !music_apps.is_empty() {
                 let _ = AppendMenuW(msub, MF_SEPARATOR, 0, PCWSTR::null());
             }
@@ -750,66 +812,64 @@ fn show_menu(hwnd: HWND) {
                 let on = e.parsing_name().eq_ignore_ascii_case(&music_choice);
                 let _ = AppendMenuW(msub, checked(on), ID_MUSIC_APP_BASE + 1 + i, PCWSTR(label.as_ptr()));
             }
-            let _ = AppendMenuW(menu, MF_POPUP, msub.0 as usize, w!("灵动岛音乐按钮打开"));
+            let _ = AppendMenuW(menu, MF_POPUP, msub.0 as usize, &crate::i18n::h("灵动岛音乐按钮打开"));
         }
         let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
-        let _ = AppendMenuW(menu, MF_STRING, ID_TASKMGR, w!("任务管理器"));
-        let _ = AppendMenuW(menu, MF_STRING, ID_TASKBAR_SETTINGS, w!("任务栏设置"));
+        let _ = AppendMenuW(menu, MF_STRING, ID_TASKMGR, &crate::i18n::h("任务管理器"));
+        let _ = AppendMenuW(menu, MF_STRING, ID_TASKBAR_SETTINGS, &crate::i18n::h("任务栏设置"));
         let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
-        let _ = AppendMenuW(menu, MF_STRING, ID_PICK, w!("选择壁纸（图片 / 视频）…"));
+        let _ = AppendMenuW(menu, MF_STRING, ID_PICK, &crate::i18n::h("选择壁纸（图片 / 视频）…"));
+        let _ = AppendMenuW(menu, MF_STRING, ID_WE_LIBRARY, &crate::i18n::h("Wallpaper Engine 壁纸库…"));
+        let multi = crate::wallpaper::monitors().len() > 1;
+        let secondary = with_app(|a| a.cfg.wallpaper_secondary_animated).unwrap_or(false);
+        let _ = AppendMenuW(menu, checked(secondary) | if multi { MF_STRING } else { MF_GRAYED }, ID_SECONDARY_ANIM, &crate::i18n::h("副屏也播放动态壁纸（视频 / 网页）"));
         let clear_flags = if has_wallpaper { MF_STRING } else { MF_STRING | MF_GRAYED };
-        let _ = AppendMenuW(menu, clear_flags, ID_CLEAR, w!("恢复系统壁纸"));
+        let _ = AppendMenuW(menu, clear_flags, ID_CLEAR, &crate::i18n::h("恢复系统壁纸"));
         let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
 
-        let _ = AppendMenuW(menu, checked(bar_on), ID_BAR_TOGGLE, w!("使用 MyDock 任务栏"));
+        let _ = AppendMenuW(menu, checked(bar_on), ID_BAR_TOGGLE, &crate::i18n::h("使用 MyDock 任务栏"));
         for (i, (s, label)) in BarStyle::ALL.iter().enumerate() {
-            let label = wide(label);
+            let label = wide(crate::i18n::tr(label));
             let _ = AppendMenuW(sub, checked(*s == style), ID_STYLE_BASE + i, PCWSTR(label.as_ptr()));
         }
-        let _ = AppendMenuW(menu, MF_POPUP, sub.0 as usize, w!("任务栏样式"));
+        let _ = AppendMenuW(menu, MF_POPUP, sub.0 as usize, &crate::i18n::h("任务栏样式"));
         if let Ok(tsub) = CreatePopupMenu() {
             for (i, (level, label)) in TRANSPARENCY_LEVELS.iter().enumerate() {
-                let label = wide(label);
+                let label = wide(crate::i18n::tr(label));
                 let on = (transparency - level).abs() < 0.05;
                 let _ = AppendMenuW(tsub, checked(on), ID_TRANSPARENCY_BASE + i, PCWSTR(label.as_ptr()));
             }
-            let _ = AppendMenuW(menu, MF_POPUP, tsub.0 as usize, w!("玻璃透明度"));
+            let _ = AppendMenuW(menu, MF_POPUP, tsub.0 as usize, &crate::i18n::h("玻璃透明度"));
         }
-        let _ = AppendMenuW(menu, checked(magnify), ID_MAGNIFY, w!("图标悬停放大"));
-        let _ = AppendMenuW(menu, checked(island_on), ID_ISLAND, w!("灵动岛"));
-        let _ = AppendMenuW(menu, checked(island_on && notifications) | if island_on { MF_STRING } else { MF_GRAYED }, ID_NOTIFICATIONS, w!("灵动岛显示系统通知"));
-        let _ = AppendMenuW(menu, MF_STRING, ID_DND_SETTINGS, w!("隐藏系统通知弹窗（开启「请勿打扰」）…"));
+        let _ = AppendMenuW(menu, checked(magnify), ID_MAGNIFY, &crate::i18n::h("图标悬停放大"));
+        let _ = AppendMenuW(menu, checked(island_on), ID_ISLAND, &crate::i18n::h("灵动岛"));
+        let _ = AppendMenuW(menu, checked(island_on && notifications) | if island_on { MF_STRING } else { MF_GRAYED }, ID_NOTIFICATIONS, &crate::i18n::h("灵动岛显示系统通知"));
+        let _ = AppendMenuW(menu, MF_STRING, ID_DND_SETTINGS, &crate::i18n::h("隐藏系统通知弹窗（开启「请勿打扰」）…"));
         let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
-        let _ = AppendMenuW(menu, checked(desk.boxes), ID_DESK_BOXES, w!("桌面收纳（按类型自动整理）"));
+        let _ = AppendMenuW(menu, checked(desk.boxes), ID_DESK_BOXES, &crate::i18n::h("桌面收纳（按类型自动整理）"));
         if let Ok(wsub) = CreatePopupMenu() {
             for (i, (id, label)) in crate::desk::WIDGETS.iter().enumerate() {
-                let label = wide(label);
+                let label = wide(crate::i18n::tr(label));
                 let on = desk.widgets.iter().any(|w| w == id);
                 let _ = AppendMenuW(wsub, checked(on), ID_WIDGET_BASE + i, PCWSTR(label.as_ptr()));
             }
-            let _ = AppendMenuW(menu, MF_POPUP, wsub.0 as usize, w!("桌面组件"));
+            let _ = AppendMenuW(menu, MF_POPUP, wsub.0 as usize, &crate::i18n::h("桌面组件"));
         }
-        let _ = AppendMenuW(menu, checked(!desk.visualizer_off), ID_VIZ, w!("桌面音乐律动"));
-        let monitors = crate::desk::ordered_monitors(crate::wallpaper::monitors());
+        let _ = AppendMenuW(menu, checked(!desk.visualizer_off), ID_VIZ, &crate::i18n::h("桌面音乐律动"));
+        let monitors = monitor_labels();
         if monitors.len() > 1 {
             if let Ok(msub) = CreatePopupMenu() {
-                for (i, m) in monitors.iter().enumerate() {
-                    let label = if i == 0 {
-                        "主屏幕".to_string()
-                    } else {
-                        let side = if m.left >= monitors[0].right { "右侧" } else if m.right <= monitors[0].left { "左侧" } else if m.top >= monitors[0].bottom { "下方" } else { "上方" };
-                        format!("屏幕 {}（{side}）", i + 1)
-                    };
+                for (i, label) in monitors.iter().enumerate() {
                     let label = wide(label);
                     let _ = AppendMenuW(msub, checked(desk.monitor == i), ID_DESK_SCREEN_BASE + i, PCWSTR(label.as_ptr()));
                 }
-                let _ = AppendMenuW(menu, MF_POPUP, msub.0 as usize, w!("收纳盒、组件和律动放在"));
+                let _ = AppendMenuW(menu, MF_POPUP, msub.0 as usize, &crate::i18n::h("收纳盒、组件和律动放在"));
             }
         }
         let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
-        let _ = AppendMenuW(menu, checked(crate::autostart::is_enabled()), ID_AUTOSTART, w!("开机自动启动"));
+        let _ = AppendMenuW(menu, checked(crate::autostart::is_enabled()), ID_AUTOSTART, &crate::i18n::h("开机自动启动"));
         let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
-        let _ = AppendMenuW(menu, MF_STRING, ID_EXIT, w!("退出 MyDock"));
+        let _ = AppendMenuW(menu, MF_STRING, ID_EXIT, &crate::i18n::h("退出 MyDock"));
 
         let mut pt = POINT::default();
         let _ = GetCursorPos(&mut pt);
@@ -838,8 +898,151 @@ fn show_menu(hwnd: HWND) {
     handle_command(hwnd, cmd);
 }
 
+/// "主屏幕", "屏幕 2（右侧）"… in the order the desk uses.
+fn monitor_labels() -> Vec<String> {
+    let monitors = crate::desk::ordered_monitors(crate::wallpaper::monitors());
+    monitors
+        .iter()
+        .enumerate()
+        .map(|(i, m)| {
+            if i == 0 {
+                crate::i18n::tr("主屏幕").to_string()
+            } else {
+                use crate::i18n::tr;
+                let side = if m.left >= monitors[0].right { tr("右侧") } else if m.right <= monitors[0].left { tr("左侧") } else if m.top >= monitors[0].bottom { tr("下方") } else { tr("上方") };
+                crate::i18n::fill(tr("屏幕 {}（{}）"), &[&(i + 1), &side])
+            }
+        })
+        .collect()
+}
+
+fn open_settings() {
+    let (monitor, scale) = primary_monitor();
+    let hinstance = with_app(|a| a.hinstance).unwrap_or_default();
+    let host = HOST.with(|h| h.get());
+    unsafe {
+        crate::settings::open(hinstance, host, monitor, scale, app_icon(GetSystemMetrics(SM_CXICON)));
+    }
+}
+
+/// Everything the settings page shows (and the command ids it sends back).
+fn settings_state() -> Option<String> {
+    let labels = monitor_labels();
+    let autostart = crate::autostart::is_enabled();
+    with_app(|a| {
+        let keys = ["glass", "gradient", "acrylic", "blur", "transparent"];
+        let styles: Vec<serde_json::Value> = BarStyle::ALL
+            .iter()
+            .map(|(s, label)| {
+                let key = match s {
+                    BarStyle::Glass => keys[0],
+                    BarStyle::Gradient => keys[1],
+                    BarStyle::Acrylic => keys[2],
+                    BarStyle::Blur => keys[3],
+                    BarStyle::Transparent => keys[4],
+                };
+                serde_json::json!({ "key": key, "label": crate::i18n::tr(label) })
+            })
+            .collect();
+        let style = BarStyle::ALL.iter().position(|(s, _)| *s == a.cfg.bar.style).unwrap_or(0);
+        let transparency = TRANSPARENCY_LEVELS.iter().position(|(l, _)| (a.cfg.bar.transparency - l).abs() < 0.05).unwrap_or(2);
+        let mut apps = a.catalog.music_apps();
+        apps.truncate(MUSIC_APPS_MAX);
+        let music_apps: Vec<serde_json::Value> = apps.iter().map(|e| serde_json::json!({ "id": e.parsing_name(), "name": e.name })).collect();
+        let widgets: Vec<serde_json::Value> = crate::desk::WIDGETS
+            .iter()
+            .map(|(id, label)| serde_json::json!({ "label": crate::i18n::tr(label), "on": a.cfg.desk.widgets.iter().any(|w| w == id) }))
+            .collect();
+        let wall = a.cfg.wallpaper.clone();
+        let wall_name = wall.as_ref().map(|p| {
+            // A Wallpaper Engine wallpaper by its title.
+            crate::we::scan()
+                .into_iter()
+                .find(|i| i.wallpaper_path().as_deref() == Some(p.as_path()) || i.file.as_deref() == Some(p.as_path()))
+                .map(|i| i.title)
+                .unwrap_or_else(|| p.file_name().map(|f| f.to_string_lossy().into_owned()).unwrap_or_default())
+        });
+        serde_json::json!({
+            "version": env!("CARGO_PKG_VERSION"),
+            "ids": {
+                "bar_toggle": ID_BAR_TOGGLE, "magnify": ID_MAGNIFY, "island": ID_ISLAND, "notifications": ID_NOTIFICATIONS,
+                "dnd": ID_DND_SETTINGS, "music": ID_MUSIC_SHOW_HIDE, "pick": ID_PICK, "library": ID_WE_LIBRARY,
+                "secondary": ID_SECONDARY_ANIM, "clear": ID_CLEAR, "boxes": ID_DESK_BOXES, "viz": ID_VIZ,
+                "autostart": ID_AUTOSTART, "exit": ID_EXIT, "taskmgr": ID_TASKMGR, "taskbar_settings": ID_TASKBAR_SETTINGS,
+                "style_base": ID_STYLE_BASE, "transparency_base": ID_TRANSPARENCY_BASE,
+                "widget_base": ID_WIDGET_BASE, "desk_screen_base": ID_DESK_SCREEN_BASE,
+            },
+            "bar": {
+                "enabled": a.cfg.bar.enabled, "magnify": a.cfg.bar.magnify,
+                "styles": styles, "style": style,
+                "levels": TRANSPARENCY_LEVELS.iter().map(|(_, l)| crate::i18n::tr(l)).collect::<Vec<_>>(), "transparency": transparency,
+            },
+            "island": {
+                "enabled": a.cfg.island.enabled, "notifications": a.cfg.island.notifications,
+                "music_app": a.cfg.island.music_app, "music_apps": music_apps,
+                "music_open": crate::musicpanel::MusicPanel::is_open(),
+            },
+            "wallpaper": {
+                "path": wall.as_ref().map(|p| p.display().to_string()), "name": wall_name,
+                "secondary": a.cfg.wallpaper_secondary_animated, "multi": labels.len() > 1,
+            },
+            "desk": {
+                "boxes": a.cfg.desk.boxes, "viz": !a.cfg.desk.visualizer_off, "widgets": widgets,
+                "monitor": a.cfg.desk.monitor, "monitors": labels,
+            },
+            "autostart": autostart,
+            "lang": crate::i18n::tag(),
+            "language": a.cfg.language,
+            "languages": crate::i18n::CHOICES.iter().map(|(id, name)| serde_json::json!({ "id": id, "name": crate::i18n::tr(name) })).collect::<Vec<_>>(),
+        })
+        .to_string()
+    })
+}
+
+/// Run what the settings page asked for, then show it the new state.
+fn settings_messages(host: HWND) {
+    let mut changed = false;
+    for msg in crate::settings::take_messages() {
+        let Ok(v) = serde_json::from_str::<serde_json::Value>(&msg) else { continue };
+        if let Some(id) = v.get("id").and_then(|x| x.as_u64()) {
+            handle_command(host, id as usize);
+            changed = true;
+        } else if let Some(app) = v.get("music_app").and_then(|x| x.as_str()) {
+            with_app(|a| {
+                a.cfg.island.music_app = app.to_string();
+                a.cfg.save();
+            });
+            changed = true;
+        } else if let Some(lang) = v.get("language").and_then(|x| x.as_str()) {
+            crate::i18n::set(lang);
+            with_app(|a| {
+                a.cfg.language = lang.to_string();
+                a.cfg.save();
+                // Menus and popups are built when opened; the widgets show text all the time.
+                if let Some(d) = &mut a.desk {
+                    d.redraw();
+                }
+            });
+            crate::settings::retitle();
+            changed = true;
+        } else if v.get("open").and_then(|x| x.as_str()) == Some("github") {
+            unsafe {
+                let _ = windows::Win32::UI::Shell::ShellExecuteW(HWND::default(), w!("open"), w!("https://github.com/tdjunwei/MyDock"), PCWSTR::null(), PCWSTR::null(), SW_SHOWNORMAL);
+            }
+        } else if v.get("ready").is_some() {
+            changed = true;
+        }
+    }
+    if changed && crate::settings::is_open() {
+        if let Some(state) = settings_state() {
+            crate::settings::push_state(&state);
+        }
+    }
+}
+
 fn handle_command(hwnd: HWND, cmd: usize) {
     match cmd {
+        ID_SETTINGS => open_settings(),
         ID_TASKMGR => {
             // Task Manager asks for admin rights: a plain CreateProcess fails with "elevation
             // required"; ShellExecute lets Windows elevate it.
@@ -853,21 +1056,21 @@ fn handle_command(hwnd: HWND, cmd: usize) {
         ID_PICK => {
             // No borrow is held while the modal dialog runs.
             if let Some(path) = pick_image(hwnd) {
-                with_app(|a| {
-                    a.cfg.wallpaper = Some(path.clone());
-                    a.cfg.save();
-                    a.wallpaper.set(Some(path));
-                    a.sync_desk();
-                });
+                with_app(|a| a.set_wallpaper(Some(path)));
             }
         }
-        ID_CLEAR => {
+        ID_WE_LIBRARY => open_wallpaper_library(),
+        ID_SECONDARY_ANIM => {
             with_app(|a| {
-                a.cfg.wallpaper = None;
+                a.cfg.wallpaper_secondary_animated = !a.cfg.wallpaper_secondary_animated;
                 a.cfg.save();
-                a.wallpaper.set(None);
+                a.wallpaper.set_animate_secondary(a.cfg.wallpaper_secondary_animated);
                 a.sync_desk();
+                a.sync_web_audio();
             });
+        }
+        ID_CLEAR => {
+            with_app(|a| a.set_wallpaper(None));
         }
         ID_BAR_TOGGLE => {
             with_app(|a| {
@@ -903,6 +1106,12 @@ fn handle_command(hwnd: HWND, cmd: usize) {
         }
         ID_MUSIC => {
             with_app(|a| a.toggle_music());
+        }
+        ID_MUSIC_SHOW_HIDE => {
+            with_app(|a| match &a.music {
+                Some(m) if crate::musicpanel::MusicPanel::is_open() => m.hide(),
+                _ => a.toggle_music(),
+            });
         }
         ID_NOTIFICATIONS => {
             with_app(|a| {
@@ -975,9 +1184,13 @@ fn handle_command(hwnd: HWND, cmd: usize) {
 
 fn pick_image(owner: HWND) -> Option<PathBuf> {
     // Filter is a sequence of null-separated pairs, terminated by a double null.
-    let filter: Vec<u16> = "图片和视频\0*.jpg;*.jpeg;*.png;*.bmp;*.gif;*.webp;*.heic;*.jxr;*.tif;*.tiff;*.mp4;*.m4v;*.mkv;*.webm;*.mov;*.avi;*.wmv\0图片\0*.jpg;*.jpeg;*.png;*.bmp;*.gif;*.webp;*.heic;*.jxr;*.tif;*.tiff\0视频\0*.mp4;*.m4v;*.mkv;*.webm;*.mov;*.avi;*.wmv\0所有文件\0*.*\0\0"
+    use crate::i18n::tr;
+    const IMAGES: &str = "*.jpg;*.jpeg;*.png;*.bmp;*.gif;*.webp;*.heic;*.jxr;*.tif;*.tiff";
+    const VIDEOS: &str = "*.mp4;*.m4v;*.mkv;*.webm;*.mov;*.avi;*.wmv";
+    let filter: Vec<u16> = format!("{}\0{IMAGES};{VIDEOS}\0{}\0{IMAGES}\0{}\0{VIDEOS}\0{}\0*.*\0\0", tr("图片和视频"), tr("图片"), tr("视频"), tr("所有文件"))
         .encode_utf16()
         .collect();
+    let title = crate::i18n::h("选择壁纸");
     let mut buf = vec![0u16; 4096];
     let mut ofn = OPENFILENAMEW {
         lStructSize: std::mem::size_of::<OPENFILENAMEW>() as u32,
@@ -985,7 +1198,7 @@ fn pick_image(owner: HWND) -> Option<PathBuf> {
         lpstrFilter: PCWSTR(filter.as_ptr()),
         lpstrFile: PWSTR(buf.as_mut_ptr()),
         nMaxFile: buf.len() as u32,
-        lpstrTitle: w!("选择壁纸"),
+        lpstrTitle: PCWSTR(title.as_ptr()),
         Flags: OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_EXPLORER | OFN_NOCHANGEDIR,
         ..Default::default()
     };
@@ -1020,6 +1233,28 @@ fn open_start_menu(bar: RECT, scale: f32) {
                 }
             }
             Err(e) => log!("start menu failed: {e}"),
+        }
+    });
+}
+
+/// The Wallpaper Engine library popup, centered on the primary monitor.
+fn open_wallpaper_library() {
+    with_app(|a| {
+        if matches!(a.popup, Some(ActivePopup::Library(_))) {
+            a.popup = None;
+            return;
+        }
+        a.popup = None;
+        let items = crate::we::scan();
+        let (monitor, scale) = primary_monitor();
+        let rect = crate::walllib::rect_for(monitor, scale);
+        match Popup::new(&a.comp, a.hinstance, rect, scale, a.bars.look(), crate::walllib::radius()) {
+            Ok(popup) => {
+                let lib = crate::walllib::WallLib::new(popup, &a.gfx, items, a.cfg.wallpaper.clone());
+                lib.draw(&a.gfx);
+                a.popup = Some(ActivePopup::Library(lib));
+            }
+            Err(e) => log!("wallpaper library failed: {e}"),
         }
     });
 }
@@ -1085,6 +1320,7 @@ pub fn popup_event(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESU
         WM_MOUSEMOVE | WM_LBUTTONUP | WM_RBUTTONUP | WM_MOUSEWHEEL | WM_CHAR | WM_KEYDOWN | WM_TIMER => {
             let mut power = false;
             let mut app_menu: Option<crate::apps::AppEntry> = None;
+            let mut picked: Option<PathBuf> = None;
             let handled = with_app(|a| {
                 let App { popup, gfx, catalog, .. } = a;
                 let Some(p) = popup.as_mut() else { return };
@@ -1123,6 +1359,32 @@ pub fn popup_event(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESU
                             startmenu::Action::Nothing => {}
                         }
                     }
+                    ActivePopup::Library(l) => {
+                        use crate::walllib::Action;
+                        let action = match msg {
+                            WM_MOUSEMOVE => {
+                                let (x, y) = pos();
+                                l.on_mouse_move(gfx, x, y)
+                            }
+                            WM_TIMER if wp.0 == crate::walllib::TIMER_PREVIEW => l.tick(gfx),
+                            WM_LBUTTONUP => {
+                                let (x, y) = pos();
+                                l.on_click(x, y)
+                            }
+                            WM_MOUSEWHEEL => l.on_wheel((wp.0 >> 16) as u16 as i16),
+                            WM_KEYDOWN if wp.0 as u16 == 0x1B => Action::Close,
+                            _ => Action::Nothing,
+                        };
+                        match action {
+                            Action::Redraw => l.draw(gfx),
+                            Action::Close => post_close_popup(),
+                            Action::Pick(p) => {
+                                picked = Some(p);
+                                post_close_popup();
+                            }
+                            Action::Nothing => {}
+                        }
+                    }
                     ActivePopup::Overflow(o) => match msg {
                         WM_MOUSEMOVE => {
                             let (x, y) = pos();
@@ -1147,6 +1409,9 @@ pub fn popup_event(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESU
             });
             if power {
                 show_power_menu(hwnd);
+            }
+            if let Some(p) = picked {
+                with_app(|a| a.set_wallpaper(Some(p)));
             }
             if let Some(entry) = app_menu {
                 show_app_menu(hwnd, &entry);
@@ -1190,12 +1455,12 @@ const PWR_SHUTDOWN: usize = 5;
 fn show_power_menu(owner: HWND) {
     let cmd = unsafe {
         let Ok(menu) = CreatePopupMenu() else { return };
-        let _ = AppendMenuW(menu, MF_STRING, PWR_LOCK, w!("锁定"));
-        let _ = AppendMenuW(menu, MF_STRING, PWR_SLEEP, w!("睡眠"));
-        let _ = AppendMenuW(menu, MF_STRING, PWR_SIGNOUT, w!("注销"));
+        let _ = AppendMenuW(menu, MF_STRING, PWR_LOCK, &crate::i18n::h("锁定"));
+        let _ = AppendMenuW(menu, MF_STRING, PWR_SLEEP, &crate::i18n::h("睡眠"));
+        let _ = AppendMenuW(menu, MF_STRING, PWR_SIGNOUT, &crate::i18n::h("注销"));
         let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
-        let _ = AppendMenuW(menu, MF_STRING, PWR_RESTART, w!("重启"));
-        let _ = AppendMenuW(menu, MF_STRING, PWR_SHUTDOWN, w!("关机"));
+        let _ = AppendMenuW(menu, MF_STRING, PWR_RESTART, &crate::i18n::h("重启"));
+        let _ = AppendMenuW(menu, MF_STRING, PWR_SHUTDOWN, &crate::i18n::h("关机"));
         let mut pt = POINT::default();
         let _ = GetCursorPos(&mut pt);
         let cmd = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_BOTTOMALIGN | TPM_RIGHTALIGN, pt.x, pt.y, 0, owner, None);
@@ -1227,7 +1492,11 @@ fn show_power_menu(owner: HWND) {
 
 /// Low-level keyboard hook: a Win key pressed and released on its own opens our start menu
 /// instead of Windows'. Win+<key> shortcuts are untouched.
+/// The host window, for hooks running on other threads.
+static HOST_FOR_HOOKS: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
+
 unsafe extern "system" fn keyboard_hook(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    let host = HWND(HOST_FOR_HOOKS.load(Ordering::Relaxed) as *mut _);
     use std::cell::Cell;
     use windows::Win32::UI::Input::KeyboardAndMouse::*;
     thread_local! {
@@ -1260,7 +1529,7 @@ unsafe extern "system" fn keyboard_hook(code: i32, wp: WPARAM, lp: LPARAM) -> LR
                         },
                     };
                     SendInput(&[dummy(false), dummy(true)], std::mem::size_of::<INPUT>() as i32);
-                    let _ = PostMessageW(HOST.with(|h| h.get()), WM_OPEN_START, WPARAM(0), LPARAM(0));
+                    let _ = PostMessageW(host, WM_OPEN_START, WPARAM(0), LPARAM(0));
                 }
                 WIN_DOWN.with(|w| w.set(false));
             } else if down && WIN_DOWN.with(|w| w.get()) {
@@ -1270,7 +1539,7 @@ unsafe extern "system" fn keyboard_hook(code: i32, wp: WPARAM, lp: LPARAM) -> LR
             let vk = k.vkCode;
             let toggles = vk == VK_LSHIFT.0 as u32 || vk == VK_RSHIFT.0 as u32 || vk == VK_SHIFT.0 as u32 || vk == VK_SPACE.0 as u32 || vk == VK_CAPITAL.0 as u32;
             if !down && toggles {
-                let _ = PostMessageW(HOST.with(|h| h.get()), WM_IME_CHECK, WPARAM(0), LPARAM(0));
+                let _ = PostMessageW(host, WM_IME_CHECK, WPARAM(0), LPARAM(0));
             }
         }
     }

@@ -5,13 +5,13 @@ use std::path::PathBuf;
 #[serde(rename_all = "snake_case")]
 pub enum BarStyle {
     /// iOS-style liquid glass: see-through, specular rim, adjustable transparency.
-    #[default]
     Glass,
     Acrylic,
     Blur,
     Transparent,
     /// No capsules or border: the bar's upper half is clear, the lower half fades in from the
-    /// screen edge (blur + shade, strongest at the bottom).
+    /// screen edge (blur + shade, strongest at the bottom). The default.
+    #[default]
     Gradient,
 }
 
@@ -44,7 +44,8 @@ pub const TRANSPARENCY_LEVELS: [(f32, &str); 5] =
 
 impl Default for BarConfig {
     fn default() -> Self {
-        Self { enabled: false, style: BarStyle::default(), magnify: true, magnify_scale: 1.8, transparency: 0.7 }
+        // A fresh install starts with MyDock's own taskbar, in the gradient style.
+        Self { enabled: true, style: BarStyle::default(), magnify: true, magnify_scale: 1.8, transparency: 0.7 }
     }
 }
 
@@ -55,6 +56,8 @@ pub struct Config {
     pub bar: BarConfig,
     pub island: IslandConfig,
     pub desk: DeskConfig,
+    /// Video / web wallpapers also play on the secondary screens (else they show a still).
+    pub wallpaper_secondary_animated: bool,
     /// Start menu pins kept by MyDock itself (Windows 11 refuses "Pin to Start" from other
     /// apps): parsing names added to / removed from the Windows pins.
     pub start_pins_added: Vec<String>,
@@ -62,6 +65,8 @@ pub struct Config {
     /// The user's original "auto-hide taskbar" setting, saved while our bar replaces the
     /// system taskbar. `Some` means it still has to be restored (also after a crash).
     pub taskbar_autohide_backup: Option<bool>,
+    /// UI language: "" follows Windows, else "en", "zh-Hans" or "zh-Hant".
+    pub language: String,
 }
 
 impl Config {

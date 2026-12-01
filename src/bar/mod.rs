@@ -221,7 +221,10 @@ impl Bars {
 
     /// Apply new settings; window geometry changes (magnification) need a rebuild.
     pub fn update_settings(&mut self, settings: Settings) {
-        let rebuild = settings.magnify != self.settings.magnify || settings.magnify_scale != self.settings.magnify_scale;
+        // Only a new magnification size needs new windows (their headroom); switching it on or
+        // off just re-lays out the icons in place.
+        let rebuild = settings.magnify_scale != self.settings.magnify_scale;
+        let magnify_changed = settings.magnify != self.settings.magnify;
         self.settings = settings;
         if !self.is_enabled() {
             return;
@@ -231,6 +234,17 @@ impl Bars {
                 log!("bar rebuild failed: {e}");
             }
             return;
+        }
+        if magnify_changed {
+            for i in 0..self.panels.len() {
+                let p = &mut self.panels[i];
+                p.mouse_x = None;
+                p.hover_icon = None;
+                p.pressed_icon = false;
+                p.set_hover(None, false);
+                p.set_expanded(false);
+                self.layout(i);
+            }
         }
         for p in &mut self.panels {
             let _ = p.apply_look(settings.look());
@@ -536,6 +550,25 @@ impl Bars {
                         let _ = TrackMouseEvent(&mut tme);
                         p.tracking_mouse = true;
                     }
+                    // The dock item under the mouse (highlight + lift without magnification).
+                    {
+                        let (x, y) = pos();
+                        let hit = p.hit(x, y);
+                        let idx = hit.and_then(|h| p.items.iter().position(|it| it.hit == h));
+                        if idx != p.hover_icon {
+                            p.hover_icon = idx;
+                            p.pressed_icon = false;
+                            if !magnify {
+                                match hit.filter(|_| idx.is_some()) {
+                                    Some(h) => p.set_hover(p.slot_rect(h), false),
+                                    None if self.tray_hover.is_none() => p.set_hover(None, false),
+                                    None => {}
+                                }
+                                self.layout(i);
+                            }
+                        }
+                    }
+                    let p = &mut self.panels[i];
                     if magnify {
                         let (x, y) = pos();
                         let _ = KillTimer(hwnd, TIMER_COLLAPSE);
@@ -563,11 +596,28 @@ impl Bars {
                     self.panels[i].set_hover(None, false);
                     let p = &mut self.panels[i];
                     p.tracking_mouse = false;
+                    if p.hover_icon.take().is_some() {
+                        p.pressed_icon = false;
+                        self.layout(i);
+                    }
+                    let p = &mut self.panels[i];
                     if p.mouse_x.take().is_some() {
                         self.layout(i);
                     }
                     // Shrink the click region once the icons have animated back down.
                     SetTimer(hwnd, TIMER_COLLAPSE, 220, None);
+                    BarResult::Handled
+                }
+                WM_LBUTTONDOWN | WM_RBUTTONDOWN if self.panels[i].hover_icon.is_some() => {
+                    // Press feedback on a dock icon.
+                    let p = &mut self.panels[i];
+                    p.pressed_icon = true;
+                    if !self.settings.magnify {
+                        if let Some(h) = p.hover_icon.and_then(|k| p.items.get(k)).map(|it| it.hit) {
+                            p.set_hover(p.slot_rect(h), true);
+                        }
+                    }
+                    self.layout(i);
                     BarResult::Handled
                 }
                 WM_LBUTTONDOWN | WM_RBUTTONDOWN => {
@@ -578,6 +628,18 @@ impl Bars {
                         p.set_hover(p.slot_rect(hit), true);
                     }
                     BarResult::Handled
+                }
+                WM_LBUTTONUP | WM_RBUTTONUP if self.panels[i].pressed_icon => {
+                    let p = &mut self.panels[i];
+                    p.pressed_icon = false;
+                    if !self.settings.magnify {
+                        if let Some(h) = p.hover_icon.and_then(|k| p.items.get(k)).map(|it| it.hit) {
+                            p.set_hover(p.slot_rect(h), false);
+                        }
+                    }
+                    self.layout(i);
+                    // Then the click itself, as usual.
+                    self.handle(hwnd, msg, wp, lp)
                 }
                 WM_LBUTTONUP => {
                     if self.tray_pressed {
@@ -848,7 +910,7 @@ pub fn task_menu(owner: HWND, task: HWND) {
         .as_deref()
         .and_then(jumplist::app_name)
         .or_else(|| tasks::exe_path(task).and_then(|p| std::path::Path::new(&p).file_stem().map(|s| s.to_string_lossy().into_owned())))
-        .unwrap_or_else(|| "打开新窗口".to_string());
+        .unwrap_or_else(|| crate::i18n::tr("打开新窗口").to_string());
     let mut targets = Vec::new();
     let mut bitmaps = Vec::new();
     unsafe {
@@ -893,7 +955,7 @@ pub fn task_menu(owner: HWND, task: HWND) {
             .and_then(jumplist::icon_for_parsing_name)
             .or_else(|| tasks::exe_path(task).as_deref().and_then(jumplist::icon_for_parsing_name));
         set_bitmap(NEW, app_icon, &mut bitmaps);
-        let _ = AppendMenuW(menu, MF_STRING, CLOSE, w!("关闭窗口"));
+        let _ = AppendMenuW(menu, MF_STRING, CLOSE, &crate::i18n::h("关闭窗口"));
 
         let mut pt = POINT::default();
         let _ = GetCursorPos(&mut pt);
@@ -971,11 +1033,11 @@ fn window_menu(owner: HWND, task: HWND) {
         let iconic = IsIconic(task).as_bool();
         let zoomed = IsZoomed(task).as_bool();
         let flag = |on: bool| if on { MF_STRING } else { MF_STRING | MF_GRAYED };
-        let _ = AppendMenuW(menu, flag(iconic || zoomed), RESTORE, w!("还原"));
-        let _ = AppendMenuW(menu, flag(!iconic), MINIMIZE, w!("最小化"));
-        let _ = AppendMenuW(menu, flag(!zoomed), MAXIMIZE, w!("最大化"));
+        let _ = AppendMenuW(menu, flag(iconic || zoomed), RESTORE, &crate::i18n::h("还原"));
+        let _ = AppendMenuW(menu, flag(!iconic), MINIMIZE, &crate::i18n::h("最小化"));
+        let _ = AppendMenuW(menu, flag(!zoomed), MAXIMIZE, &crate::i18n::h("最大化"));
         let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
-        let _ = AppendMenuW(menu, MF_STRING, CLOSE, w!("关闭窗口"));
+        let _ = AppendMenuW(menu, MF_STRING, CLOSE, &crate::i18n::h("关闭窗口"));
         let mut pt = POINT::default();
         let _ = GetCursorPos(&mut pt);
         let _ = SetForegroundWindow(owner);

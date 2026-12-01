@@ -1,0 +1,411 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>MyDock 设置</title>
+<style>
+  :root {
+    --text: rgba(255, 255, 255, 0.96);
+    --dim: rgba(255, 255, 255, 0.62);
+    --faint: rgba(255, 255, 255, 0.40);
+    --card: rgba(255, 255, 255, 0.055);
+    --card-hover: rgba(255, 255, 255, 0.085);
+    --line: rgba(255, 255, 255, 0.09);
+    --accent: #7b5cff;
+    --accent2: #ff4fa0;
+    --radius: 14px;
+  }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; height: 100%; }
+  body {
+    font-family: "Segoe UI Variable Text", "Segoe UI", "Microsoft YaHei UI", sans-serif;
+    color: var(--text);
+    /* The window's acrylic shows through; this keeps text readable over bright desktops. */
+    background: linear-gradient(160deg, rgba(26, 20, 44, 0.86), rgba(14, 12, 22, 0.90));
+    display: flex;
+    overflow: hidden;
+    user-select: none;
+    -webkit-font-smoothing: antialiased;
+  }
+  nav {
+    width: 228px;
+    padding: 22px 12px;
+    border-right: 1px solid var(--line);
+    background: rgba(0, 0, 0, 0.22);
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+  }
+  .brand { display: flex; align-items: center; gap: 12px; padding: 4px 12px 22px; }
+  .logo {
+    width: 36px; height: 36px; border-radius: 11px;
+    background: linear-gradient(135deg, #4a3aff 0%, #9637f5 50%, #ff4096 100%);
+    box-shadow: 0 6px 18px rgba(150, 55, 245, 0.45), inset 0 1px 0 rgba(255, 255, 255, 0.35);
+    position: relative;
+  }
+  .logo::before { content: ""; position: absolute; left: 9px; right: 9px; top: 8px; height: 7px; border-radius: 4px; background: #0c0a12; }
+  .logo::after { content: ""; position: absolute; left: 6px; right: 6px; bottom: 6px; height: 9px; border-radius: 4px; background: rgba(255, 255, 255, 0.55); }
+  .brand b { font-size: 17px; font-weight: 600; letter-spacing: 0.2px; }
+  .brand span { display: block; font-size: 12px; color: var(--faint); margin-top: 1px; }
+  nav a {
+    display: flex; align-items: center; gap: 12px;
+    padding: 10px 12px; border-radius: 10px;
+    color: var(--dim); text-decoration: none; font-size: 14px;
+    cursor: pointer; transition: background .15s, color .15s;
+    position: relative;
+  }
+  nav a:hover { background: rgba(255, 255, 255, 0.06); color: var(--text); }
+  nav a.on { background: rgba(255, 255, 255, 0.10); color: var(--text); }
+  nav a.on::before {
+    content: ""; position: absolute; left: 0; top: 10px; bottom: 10px; width: 3px; border-radius: 3px;
+    background: linear-gradient(var(--accent), var(--accent2));
+  }
+  nav .ico { font-family: "Segoe Fluent Icons", "Segoe MDL2 Assets"; font-size: 16px; width: 18px; text-align: center; }
+  main { flex: 1; overflow-y: auto; padding: 28px 36px 40px; scroll-behavior: smooth; }
+  main::-webkit-scrollbar { width: 10px; }
+  main::-webkit-scrollbar-thumb { background: rgba(255, 255, 255, 0.14); border-radius: 10px; border: 3px solid transparent; background-clip: content-box; }
+  section { display: none; animation: in .22s ease-out; }
+  section.on { display: block; }
+  @keyframes in { from { opacity: 0; transform: translateY(6px); } to { opacity: 1; transform: none; } }
+  h1 { font-size: 26px; font-weight: 600; margin: 0 0 4px; letter-spacing: 0.2px; }
+  .lead { color: var(--dim); font-size: 13px; margin: 0 0 22px; }
+  h2 { font-size: 13px; font-weight: 600; color: var(--faint); margin: 24px 4px 8px; letter-spacing: 0.4px; }
+  .group { background: var(--card); border: 1px solid var(--line); border-radius: var(--radius); overflow: hidden; }
+  .row {
+    display: flex; align-items: center; gap: 16px;
+    min-height: 62px; padding: 12px 18px;
+    border-top: 1px solid var(--line); transition: background .15s;
+  }
+  .row:first-child { border-top: none; }
+  .row:hover { background: var(--card-hover); }
+  .row .txt { flex: 1; min-width: 0; }
+  .row .t { font-size: 14px; }
+  .row .d { font-size: 12px; color: var(--dim); margin-top: 3px; line-height: 1.45; }
+  .row.disabled { opacity: 0.45; pointer-events: none; }
+  /* Switch */
+  .sw { position: relative; width: 44px; height: 24px; flex: none; cursor: pointer; }
+  .sw input { display: none; }
+  .sw i {
+    position: absolute; inset: 0; border-radius: 12px;
+    background: rgba(255, 255, 255, 0.16); border: 1px solid rgba(255, 255, 255, 0.18);
+    transition: background .2s, border-color .2s;
+  }
+  .sw i::after {
+    content: ""; position: absolute; top: 3px; left: 3px; width: 16px; height: 16px; border-radius: 50%;
+    background: rgba(255, 255, 255, 0.85); box-shadow: 0 1px 3px rgba(0, 0, 0, 0.35);
+    transition: transform .22s cubic-bezier(.3, 1.4, .5, 1), width .15s;
+  }
+  .sw:active i::after { width: 20px; }
+  .sw input:checked + i { background: linear-gradient(90deg, var(--accent), var(--accent2)); border-color: transparent; }
+  .sw input:checked + i::after { transform: translateX(20px); background: #fff; }
+  .sw:active input:checked + i::after { transform: translateX(16px); }
+  /* Buttons */
+  button {
+    font: inherit; font-size: 13px; color: var(--text);
+    padding: 7px 16px; border-radius: 9px; cursor: pointer;
+    background: rgba(255, 255, 255, 0.10); border: 1px solid rgba(255, 255, 255, 0.14);
+    transition: background .15s, transform .08s;
+    white-space: nowrap;
+  }
+  button:hover { background: rgba(255, 255, 255, 0.16); }
+  button:active { transform: scale(0.97); }
+  button.primary { background: linear-gradient(90deg, var(--accent), var(--accent2)); border-color: transparent; }
+  button.primary:hover { filter: brightness(1.08); }
+  button.danger:hover { background: rgba(255, 80, 100, 0.28); }
+  /* Select */
+  select {
+    font: inherit; font-size: 13px; color: var(--text);
+    padding: 7px 34px 7px 12px; border-radius: 9px; cursor: pointer; max-width: 280px;
+    background: rgba(255, 255, 255, 0.10) url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='10' height='6'%3E%3Cpath d='M1 1l4 4 4-4' stroke='white' stroke-opacity='.7' fill='none' stroke-width='1.4'/%3E%3C/svg%3E") no-repeat right 12px center;
+    border: 1px solid rgba(255, 255, 255, 0.14); appearance: none; outline: none;
+  }
+  select:hover { background-color: rgba(255, 255, 255, 0.16); }
+  select option { background: #221f2e; color: #fff; }
+  /* Style chips */
+  .chips { display: flex; flex-wrap: wrap; gap: 10px; padding: 14px 18px 16px; }
+  .chip {
+    width: 132px; border-radius: 12px; padding: 8px; cursor: pointer;
+    background: rgba(255, 255, 255, 0.05); border: 1.5px solid rgba(255, 255, 255, 0.10);
+    transition: border-color .15s, background .15s, transform .1s;
+  }
+  .chip:hover { background: rgba(255, 255, 255, 0.09); }
+  .chip:active { transform: scale(0.98); }
+  .chip.on { border-color: var(--accent2); background: rgba(255, 79, 160, 0.10); }
+  .chip .pv { height: 56px; border-radius: 8px; position: relative; overflow: hidden; background: linear-gradient(135deg, #3b2f8f, #8a3ab8 55%, #d9467e); }
+  .chip .pv b { position: absolute; left: 10px; right: 10px; bottom: 7px; height: 16px; border-radius: 6px; }
+  .chip .lbl { font-size: 12px; margin-top: 7px; text-align: center; color: var(--dim); }
+  .chip.on .lbl { color: var(--text); }
+  .pv.glass b { background: rgba(255, 255, 255, 0.28); border: 1px solid rgba(255, 255, 255, 0.55); backdrop-filter: blur(4px); }
+  .pv.gradient b { left: 0; right: 0; bottom: 0; height: 24px; border-radius: 0; background: linear-gradient(transparent, rgba(0, 0, 0, 0.75)); }
+  .pv.acrylic b { background: rgba(28, 28, 32, 0.78); }
+  .pv.blur b { background: rgba(0, 0, 0, 0.22); backdrop-filter: blur(6px); }
+  .pv.transparent b { background: transparent; border: 1px dashed rgba(255, 255, 255, 0.45); }
+  /* Slider */
+  .slider { width: 240px; display: flex; flex-direction: column; gap: 6px; }
+  input[type=range] { -webkit-appearance: none; width: 100%; height: 4px; border-radius: 2px; background: rgba(255, 255, 255, 0.18); outline: none; }
+  input[type=range]::-webkit-slider-thumb {
+    -webkit-appearance: none; width: 18px; height: 18px; border-radius: 50%; cursor: pointer;
+    background: #fff; box-shadow: 0 1px 4px rgba(0, 0, 0, 0.4), 0 0 0 4px rgba(123, 92, 255, 0.35);
+  }
+  .ticks { display: flex; justify-content: space-between; font-size: 11px; color: var(--faint); }
+  .ticks span.on { color: var(--text); }
+  /* Wallpaper card */
+  .wall { display: flex; align-items: center; gap: 16px; padding: 16px 18px; }
+  .wall .thumb {
+    width: 150px; height: 84px; border-radius: 10px; flex: none;
+    background: linear-gradient(135deg, #2a2440, #3e2a52); display: grid; place-items: center;
+    font-family: "Segoe Fluent Icons"; font-size: 26px; color: var(--faint);
+    border: 1px solid var(--line);
+  }
+  .wall .name { font-size: 14px; word-break: break-all; }
+  .wall .path { font-size: 11px; color: var(--faint); margin-top: 4px; word-break: break-all; }
+  .actions { display: flex; gap: 8px; flex-wrap: wrap; margin-top: 10px; }
+  /* Widgets */
+  .checks { display: flex; gap: 10px; padding: 0 18px 16px; flex-wrap: wrap; }
+  .check {
+    display: flex; align-items: center; gap: 8px; cursor: pointer;
+    padding: 8px 14px; border-radius: 10px; font-size: 13px;
+    background: rgba(255, 255, 255, 0.06); border: 1px solid rgba(255, 255, 255, 0.10);
+    transition: background .15s, border-color .15s;
+  }
+  .check:hover { background: rgba(255, 255, 255, 0.10); }
+  .check.on { border-color: var(--accent); background: rgba(123, 92, 255, 0.16); }
+  .check .box { width: 16px; height: 16px; border-radius: 5px; border: 1.5px solid rgba(255, 255, 255, 0.5); display: grid; place-items: center; font-family: "Segoe Fluent Icons"; font-size: 10px; }
+  .check.on .box { background: var(--accent); border-color: var(--accent); }
+  .about { display: flex; gap: 18px; align-items: center; padding: 18px; }
+  .about .logo { width: 56px; height: 56px; border-radius: 16px; }
+  .about .logo::before { left: 14px; right: 14px; top: 12px; height: 10px; }
+  .about .logo::after { left: 9px; right: 9px; bottom: 9px; height: 14px; }
+  .about b { font-size: 18px; }
+  .about .v { color: var(--dim); font-size: 12px; margin-top: 4px; }
+  a.link { color: #b9a8ff; cursor: pointer; text-decoration: none; }
+  a.link:hover { text-decoration: underline; }
+</style>
+</head>
+<body>
+<nav>
+  <div class="brand"><div class="logo"></div><div><b>MyDock</b><span id="ver">设置</span></div></div>
+  <a data-tab="look" class="on"><span class="ico">&#xE790;</span>任务栏与外观</a>
+  <a data-tab="island"><span class="ico">&#xE8D6;</span>灵动岛</a>
+  <a data-tab="wall"><span class="ico">&#xE91B;</span>壁纸</a>
+  <a data-tab="desk"><span class="ico">&#xE8A9;</span>桌面</a>
+  <a data-tab="general"><span class="ico">&#xE713;</span>通用</a>
+</nav>
+<main>
+  <section id="look" class="on">
+    <h1>任务栏与外观</h1>
+    <p class="lead">MyDock 的任务栏、玻璃材质和图标效果。</p>
+    <div class="group">
+      <div class="row"><div class="txt"><div class="t">使用 MyDock 任务栏</div><div class="d">用 MyDock 的 dock 替代 Windows 任务栏（关闭后恢复系统任务栏）</div></div>
+        <label class="sw"><input type="checkbox" data-bind="bar.enabled" data-id="bar_toggle"><i></i></label></div>
+      <div class="row" data-needs="bar.enabled"><div class="txt"><div class="t">图标悬停放大</div><div class="d">鼠标经过时图标像 macOS 一样平滑放大</div></div>
+        <label class="sw"><input type="checkbox" data-bind="bar.magnify" data-id="magnify"><i></i></label></div>
+    </div>
+    <h2>任务栏样式</h2>
+    <div class="group"><div class="chips" id="styles"></div></div>
+    <h2>玻璃透明度</h2>
+    <div class="group">
+      <div class="row"><div class="txt"><div class="t">透明度</div><div class="d">影响任务栏、开始菜单、灵动岛和桌面卡片的玻璃材质</div></div>
+        <div class="slider"><input type="range" id="transparency" min="0" max="4" step="1"><div class="ticks" id="levels"></div></div></div>
+    </div>
+    <h2>Windows</h2>
+    <div class="group">
+      <div class="row"><div class="txt"><div class="t">Windows 任务栏设置</div><div class="d">打开系统的任务栏设置页面</div></div><button data-id="taskbar_settings">打开</button></div>
+      <div class="row"><div class="txt"><div class="t">任务管理器</div></div><button data-id="taskmgr">打开</button></div>
+    </div>
+  </section>
+
+  <section id="island">
+    <h1>灵动岛</h1>
+    <p class="lead">屏幕顶部的灵动岛：正在播放的音乐、音量和系统通知。</p>
+    <div class="group">
+      <div class="row"><div class="txt"><div class="t">灵动岛</div><div class="d">在屏幕顶部显示灵动岛</div></div>
+        <label class="sw"><input type="checkbox" data-bind="island.enabled" data-id="island"><i></i></label></div>
+      <div class="row" data-needs="island.enabled"><div class="txt"><div class="t">显示系统通知</div><div class="d">Discord、浏览器等的通知出现在灵动岛上，点击打开应用，带提示音</div></div>
+        <label class="sw"><input type="checkbox" data-bind="island.notifications" data-id="notifications"><i></i></label></div>
+      <div class="row"><div class="txt"><div class="t">隐藏系统通知弹窗</div><div class="d">打开 Windows 的「请勿打扰」后，系统不再弹窗，通知只出现在灵动岛</div></div><button data-id="dnd">打开通知设置</button></div>
+    </div>
+    <h2>音乐</h2>
+    <div class="group">
+      <div class="row"><div class="txt"><div class="t">音乐按钮打开</div><div class="d">灵动岛展开后的 ♪ 按钮打开哪个音乐软件</div></div>
+        <select id="musicApp"></select></div>
+      <div class="row"><div class="txt"><div class="t">内置 YouTube Music</div><div class="d">在灵动岛下方的面板里直接听 YouTube Music</div></div><button data-id="music" id="musicBtn">打开</button></div>
+    </div>
+  </section>
+
+  <section id="wall">
+    <h1>壁纸</h1>
+    <p class="lead">图片、视频，以及 Wallpaper Engine 的视频、网页和场景壁纸。</p>
+    <div class="group">
+      <div class="wall"><div class="thumb">&#xE91B;</div><div class="txt">
+        <div class="name" id="wallName">系统壁纸</div><div class="path" id="wallPath"></div>
+        <div class="actions">
+          <button class="primary" data-id="library">Wallpaper Engine 壁纸库…</button>
+          <button data-id="pick">选择图片 / 视频…</button>
+          <button data-id="clear" id="clearBtn">恢复系统壁纸</button>
+        </div></div></div>
+    </div>
+    <h2>性能</h2>
+    <div class="group">
+      <div class="row" id="secondaryRow"><div class="txt"><div class="t">副屏也播放动态壁纸</div><div class="d">关闭时副屏显示主屏壁纸的静态画面，可省下约一半的 CPU 和内存（网页壁纸尤其明显）</div></div>
+        <label class="sw"><input type="checkbox" data-bind="wallpaper.secondary" data-id="secondary"><i></i></label></div>
+    </div>
+  </section>
+
+  <section id="desk">
+    <h1>桌面</h1>
+    <p class="lead">桌面收纳盒、小组件和随音乐跳动的律动效果。</p>
+    <div class="group">
+      <div class="row"><div class="txt"><div class="t">桌面收纳</div><div class="d">按类型自动整理桌面图标到玻璃收纳盒里（整理时隐藏原桌面图标）</div></div>
+        <label class="sw"><input type="checkbox" data-bind="desk.boxes" data-id="boxes"><i></i></label></div>
+      <div class="row"><div class="txt"><div class="t">桌面音乐律动</div><div class="d">播放音乐时，桌面底部的频谱随节奏跳动</div></div>
+        <label class="sw"><input type="checkbox" data-bind="desk.viz" data-id="viz"><i></i></label></div>
+      <div class="row" id="monitorRow"><div class="txt"><div class="t">放在哪个屏幕</div><div class="d">收纳盒、组件和律动显示的屏幕</div></div>
+        <select id="deskMonitor"></select></div>
+    </div>
+    <h2>桌面组件</h2>
+    <div class="group"><div class="row" style="border:none"><div class="txt"><div class="d">点选要显示的组件</div></div></div><div class="checks" id="widgets"></div></div>
+  </section>
+
+  <section id="general">
+    <h1>通用</h1>
+    <p class="lead">语言、启动方式和关于 MyDock。</p>
+    <div class="group">
+      <div class="row"><div class="txt"><div class="t">语言</div><div class="d">界面显示的语言（默认跟随 Windows 的显示语言）</div></div>
+        <select id="language"></select></div>
+      <div class="row"><div class="txt"><div class="t">开机自动启动</div><div class="d">登录 Windows 时自动运行 MyDock</div></div>
+        <label class="sw"><input type="checkbox" data-bind="autostart" data-id="autostart"><i></i></label></div>
+    </div>
+    <h2>关于</h2>
+    <div class="group">
+      <div class="about"><div class="logo"></div><div style="flex:1"><b>MyDock</b><div class="v" id="aboutVer"></div>
+        <div class="v">Windows 桌面美化一体化 · <a class="link" id="github">GitHub</a></div></div>
+        <button class="danger" data-id="exit">退出 MyDock</button></div>
+    </div>
+  </section>
+</main>
+<script>
+  const send = (m) => window.chrome.webview.postMessage(JSON.stringify(m));
+  let S = null;
+
+  // Translations: Simplified Chinese (as written here) -> [English, Traditional]. Filled in by
+  // MyDock from assets/lang.json.
+  const LANG = /*LANG_TABLE*/null;
+  let lang = 'zh-Hans';
+  const T = (zh) => {
+    if (lang === 'zh-Hans' || !LANG || !LANG[zh]) return zh;
+    return LANG[zh][lang === 'en' ? 0 : 1];
+  };
+  // The page's own text, remembered in Chinese so it can switch back and forth.
+  const statics = [];
+  (function collect(node) {
+    if (node.nodeType === 3) {
+      const t = node.nodeValue.trim();
+      if (/[一-鿿]/.test(t)) statics.push([node, t]);
+    } else if (node.nodeName !== 'SCRIPT') node.childNodes.forEach(collect);
+  })(document.body);
+  let applied = null;
+  function applyLang(next) {
+    if (next === applied) return;
+    applied = lang = next;
+    document.documentElement.lang = next === 'en' ? 'en' : next === 'zh-Hant' ? 'zh-TW' : 'zh-CN';
+    statics.forEach(([node, zh]) => {
+      const lead = node.nodeValue.match(/^\s*/)[0], tail = node.nodeValue.match(/\s*$/)[0];
+      node.nodeValue = lead + T(zh) + tail;
+    });
+    document.title = T('MyDock 设置');
+  }
+  const get = (path) => path.split('.').reduce((o, k) => (o == null ? o : o[k]), S);
+
+  // Sidebar.
+  document.querySelectorAll('nav a').forEach(a => a.addEventListener('click', () => {
+    document.querySelectorAll('nav a').forEach(x => x.classList.toggle('on', x === a));
+    document.querySelectorAll('section').forEach(s => s.classList.toggle('on', s.id === a.dataset.tab));
+    document.querySelector('main').scrollTop = 0;
+  }));
+
+  // Switches and buttons send the same command ids as the right-click menu.
+  document.querySelectorAll('[data-id]').forEach(el => {
+    const fire = () => S && send({ id: S.ids[el.dataset.id] });
+    if (el.tagName === 'INPUT') el.addEventListener('change', fire); else el.addEventListener('click', fire);
+  });
+  document.getElementById('transparency').addEventListener('change', e => send({ id: S.ids.transparency_base + Number(e.target.value) }));
+  document.getElementById('musicApp').addEventListener('change', e => send({ music_app: e.target.value }));
+  document.getElementById('deskMonitor').addEventListener('change', e => send({ id: S.ids.desk_screen_base + Number(e.target.value) }));
+  document.getElementById('language').addEventListener('change', e => send({ language: e.target.value }));
+  document.getElementById('github').addEventListener('click', () => send({ open: 'github' }));
+
+  const styleClass = ['glass', 'gradient', 'acrylic', 'blur', 'transparent'];
+
+  function render(state) {
+    S = state;
+    applyLang(S.lang);
+    document.getElementById('ver').textContent = T('设置 · v') + S.version;
+    document.getElementById('aboutVer').textContent = T('版本 ') + S.version;
+    document.querySelectorAll('[data-bind]').forEach(el => { el.checked = !!get(el.dataset.bind); });
+    document.querySelectorAll('[data-needs]').forEach(el => el.classList.toggle('disabled', !get(el.dataset.needs)));
+
+    // Styles.
+    const chips = document.getElementById('styles');
+    chips.innerHTML = '';
+    S.bar.styles.forEach((s, i) => {
+      const c = document.createElement('div');
+      c.className = 'chip' + (i === S.bar.style ? ' on' : '');
+      c.innerHTML = `<div class="pv ${s.key}"><b></b></div><div class="lbl"></div>`;
+      c.querySelector('.lbl').textContent = s.label;
+      c.addEventListener('click', () => send({ id: S.ids.style_base + i }));
+      chips.appendChild(c);
+    });
+
+    // Transparency.
+    document.getElementById('transparency').value = S.bar.transparency;
+    document.getElementById('levels').innerHTML = S.bar.levels.map((l, i) => `<span class="${i === S.bar.transparency ? 'on' : ''}">${l}</span>`).join('');
+
+    // Music app.
+    const ma = document.getElementById('musicApp');
+    ma.innerHTML = '';
+    [{ id: '', name: T('内置 YouTube Music') }].concat(S.island.music_apps).forEach(a => {
+      const o = document.createElement('option'); o.value = a.id; o.textContent = a.name; ma.appendChild(o);
+    });
+    ma.value = S.island.music_app;
+    if (ma.value !== S.island.music_app) ma.value = '';
+    document.querySelector('#island .group:nth-of-type(2) .row:first-child')?.classList.toggle('disabled', !S.island.enabled);
+
+    document.getElementById('musicBtn').textContent = S.island.music_open ? T('收起') : T('打开');
+
+    // Wallpaper.
+    document.getElementById('wallName').textContent = S.wallpaper.name || T('系统壁纸');
+    document.getElementById('wallPath').textContent = S.wallpaper.path || T('使用 Windows 自己的壁纸');
+    document.getElementById('clearBtn').disabled = !S.wallpaper.path;
+    document.getElementById('clearBtn').style.opacity = S.wallpaper.path ? 1 : 0.4;
+    document.getElementById('secondaryRow').classList.toggle('disabled', !S.wallpaper.multi);
+
+    // Language.
+    const lg = document.getElementById('language');
+    lg.innerHTML = '';
+    S.languages.forEach(l => { const o = document.createElement('option'); o.value = l.id; o.textContent = l.name; lg.appendChild(o); });
+    lg.value = S.language;
+    if (lg.value !== S.language) lg.value = '';
+
+    // Desk.
+    const dm = document.getElementById('deskMonitor');
+    dm.innerHTML = S.desk.monitors.map((m, i) => `<option value="${i}">${m}</option>`).join('');
+    dm.value = String(S.desk.monitor);
+    document.getElementById('monitorRow').classList.toggle('disabled', S.desk.monitors.length < 2);
+    const ws = document.getElementById('widgets');
+    ws.innerHTML = '';
+    S.desk.widgets.forEach((w, i) => {
+      const c = document.createElement('div');
+      c.className = 'check' + (w.on ? ' on' : '');
+      c.innerHTML = `<span class="box">${w.on ? '&#xE73E;' : ''}</span><span></span>`;
+      c.lastChild.textContent = w.label;
+      c.addEventListener('click', () => send({ id: S.ids.widget_base + i }));
+      ws.appendChild(c);
+    });
+  }
+
+  window.chrome.webview.addEventListener('message', e => render(e.data));
+  send({ ready: true });
+</script>
+</body>
+</html>

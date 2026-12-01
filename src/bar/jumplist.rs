@@ -146,8 +146,8 @@ pub fn load(app_id: &str) -> Vec<Section> {
                 for cat in cats {
                     match cat {
                         Category::Custom(s) => sections.push(s),
-                        Category::Known(1) => sections.extend(documents(app_id, ADLT_FREQUENT, "常用")),
-                        Category::Known(_) => sections.extend(documents(app_id, ADLT_RECENT, "最近")),
+                        Category::Known(1) => sections.extend(documents(app_id, ADLT_FREQUENT, crate::i18n::tr("常用"))),
+                        Category::Known(_) => sections.extend(documents(app_id, ADLT_RECENT, crate::i18n::tr("最近"))),
                         Category::Tasks(s) => tasks = Some(s),
                     }
                 }
@@ -156,7 +156,7 @@ pub fn load(app_id: &str) -> Vec<Section> {
     }
     // Apps without their own list get the default "Recent" category.
     if !has_custom_list {
-        sections.extend(documents(app_id, ADLT_RECENT, "最近"));
+        sections.extend(documents(app_id, ADLT_RECENT, crate::i18n::tr("最近")));
     }
     sections.extend(tasks);
     sections.retain(|s| s.entries.iter().any(|e| matches!(e, Entry::Item { .. })));
@@ -187,7 +187,7 @@ unsafe fn parse_custom(data: &[u8]) -> Result<Vec<Category>> {
                 out.push(Category::Custom(Section { name, entries }));
             }
             1 => out.push(Category::Known(read_u32(&stream)?)),
-            2 => out.push(Category::Tasks(Section { name: "任务".into(), entries: read_entries(&stream)? })),
+            2 => out.push(Category::Tasks(Section { name: crate::i18n::tr("任务").into(), entries: read_entries(&stream)? })),
             _ => break,
         }
         if read_u32(&stream)? != FOOTER {

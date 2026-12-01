@@ -201,6 +201,9 @@ pub struct Island {
     root: ContainerVisual,
     backdrop: SpriteVisual,
     tint_brush: CompositionColorBrush,
+    /// The current material and how much it is darkened for a bright backdrop.
+    look: std::cell::Cell<Look>,
+    dim: std::cell::Cell<f32>,
     rim: ShapeVisual,
     /// "Size" (Vector2) and "Radius" (scalar) of the capsule, sprung between shapes.
     props: CompositionPropertySet,
@@ -467,6 +470,8 @@ impl Island {
                 root,
                 backdrop,
                 tint_brush,
+                look: std::cell::Cell::new(look),
+                dim: std::cell::Cell::new(0.0),
                 rim,
                 props,
                 compact,
@@ -512,11 +517,40 @@ impl Island {
 
     /// Follow the dock's material (style + transparency).
     pub fn set_look(&self, look: Look) {
+        self.look.set(look);
         let m = comp::Material::of(look);
         let _ = self.backdrop.SetIsVisible(m.backdrop);
         let _ = self.backdrop.SetOpacity(m.backdrop_opacity);
-        let _ = self.tint_brush.SetColor(m.tint);
+        self.apply_tint();
         let _ = self.rim.SetOpacity(m.rim);
+    }
+
+    /// The glass wash: the material's own tint, or black when the desktop behind is bright
+    /// (white text would vanish on a white page otherwise).
+    fn apply_tint(&self) {
+        let dim = self.dim.get();
+        let c = if dim > 0.02 { color((dim * 255.0) as u8, 0, 0, 0) } else { comp::Material::of(self.look.get()).tint };
+        let _ = self.tint_brush.SetColor(c);
+    }
+
+    /// Sample how bright the desktop is beside the island (its own pixels would count
+    /// otherwise) and adapt the wash.
+    fn adapt_to_backdrop(&self) {
+        let mut r = RECT::default();
+        unsafe {
+            let _ = GetWindowRect(self.hwnd, &mut r);
+        }
+        let (_, h, _) = self.mode.shape();
+        let band = (h * self.s) as i32;
+        let side = (140.0 * self.s) as i32;
+        let top = r.top + (TOP * self.s) as i32;
+        let left = comp::screen_luminance(RECT { left: r.left - side, top, right: r.left, bottom: top + band });
+        let right = comp::screen_luminance(RECT { left: r.right, top, right: r.right + side, bottom: top + band });
+        let dim = comp::dim_for(left.max(right));
+        if (dim - self.dim.get()).abs() > 0.03 {
+            self.dim.set(dim);
+            self.apply_tint();
+        }
     }
 
     fn watch_audio(&mut self) {
@@ -600,6 +634,7 @@ impl Island {
                 self.shown = true;
             }
         }
+        self.adapt_to_backdrop();
         let _ = self.root.SetOpacity(1.0);
         let _ = self.spring(comp, mode.shape());
         let media = matches!(mode, Mode::Compact | Mode::Expanded);
@@ -1039,6 +1074,9 @@ impl Island {
 
     /// Foreground changed: only hide/show for fullscreen apps.
     pub fn on_foreground(&mut self, _comp: &Comp, _gfx: &Gfx) {
+        if self.shown {
+            self.adapt_to_backdrop();
+        }
         if !self.shown {
             return;
         }

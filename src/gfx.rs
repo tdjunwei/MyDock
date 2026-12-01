@@ -197,7 +197,7 @@ impl Gfx {
             let family = windows::core::HSTRING::from(family);
             let f = self
                 .dwrite
-                .CreateTextFormat(&family, None, weight, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, size, windows::core::w!("zh-CN"))
+                .CreateTextFormat(&family, None, weight, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, size, crate::i18n::font_locale())
                 .ok()?;
             let _ = f.SetTextAlignment(align);
             let _ = f.SetParagraphAlignment(if wrap { DWRITE_PARAGRAPH_ALIGNMENT_NEAR } else { DWRITE_PARAGRAPH_ALIGNMENT_CENTER });

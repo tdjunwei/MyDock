@@ -9,7 +9,7 @@
 use std::cell::RefCell;
 use std::collections::HashMap;
 
-use windows::core::{w, Interface, HSTRING, PCSTR, PCWSTR};
+use windows::core::{Interface, HSTRING, PCSTR, PCWSTR};
 use windows::Win32::Foundation::*;
 use windows::Win32::System::Com::*;
 use windows::Win32::UI::Shell::PropertiesSystem::PROPERTYKEY;
@@ -88,7 +88,7 @@ unsafe fn adjust_pins(cm: &IContextMenu, menu: HMENU, pinned: bool) {
     if has_unpin && ours {
         let _ = DeleteMenu(menu, UNPIN_OWN, MF_BYCOMMAND);
     } else if !has_unpin && !ours {
-        let _ = InsertMenuW(menu, pin_at.unwrap_or(0), MF_BYPOSITION | MF_STRING, UNPIN_OWN as usize, w!("从“开始”屏幕取消固定"));
+        let _ = InsertMenuW(menu, pin_at.unwrap_or(0), MF_BYPOSITION | MF_STRING, UNPIN_OWN as usize, &crate::i18n::h("从“开始”屏幕取消固定"));
     }
 }
 
@@ -151,7 +151,7 @@ pub fn show_pins(owner: HWND, parsing_name: &str, pt: POINT, nested: bool, pinne
             .filter(|t| !t.is_empty());
         if target.is_some() {
             let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
-            let _ = AppendMenuW(menu, MF_STRING, PROPERTIES as usize, w!("属性"));
+            let _ = AppendMenuW(menu, MF_STRING, PROPERTIES as usize, &crate::i18n::h("属性"));
         }
 
         ACTIVE.with(|a| *a.borrow_mut() = Some(cm.clone()));

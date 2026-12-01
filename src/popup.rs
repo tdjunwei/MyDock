@@ -63,6 +63,9 @@ impl Popup {
             let root = c.CreateContainerVisual()?;
             target.SetRoot(&root)?;
             let glass = Glass::new(comp, look, w, h, radius * s, s, false)?;
+            // Over a bright page (white website, light app) white text would vanish: darken
+            // the glass by how bright the area is (sampled before the popup covers it).
+            let _ = glass.set_dim(comp::dim_for(comp::screen_luminance(rect)));
             root.Children()?.InsertAtTop(&glass.root)?;
 
             let surface = comp.surface(w, h)?;

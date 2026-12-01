@@ -13,7 +13,6 @@
 //! desktop gets no clicks for them, so a low-level mouse hook routes the mouse to us — only
 //! while the pointer is over a card on the desktop itself.
 
-use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -30,7 +29,6 @@ use windows::Win32::Graphics::DirectComposition::*;
 use windows::Win32::Graphics::DirectWrite::*;
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_ALPHA_MODE_PREMULTIPLIED, DXGI_FORMAT_B8G8R8A8_UNORM};
 use windows::Win32::Storage::FileSystem::*;
-use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::SystemInformation::{GetLocalTime, GlobalMemoryStatusEx, MEMORYSTATUSEX};
 use windows::Win32::System::Threading::{GetSystemTimes, WaitForMultipleObjects};
 use windows::Win32::UI::Shell::*;
@@ -56,7 +54,15 @@ pub const TIMER_DESK_TICK: usize = 8;
 pub const TIMER_DESK_RESCAN: usize = 9;
 /// Fold / unfold animation finished: settle final sizes.
 pub const TIMER_DESK_ANIM: usize = 10;
+/// Drop the visuals of removed cards once they have faded out.
+pub const TIMER_DESK_REAP: usize = 11;
+/// New cards fade in, removed ones fade out (instead of popping).
+const FADE_IN_MS: f32 = 220.0;
+const FADE_OUT_MS: f32 = 160.0;
 /// Fold / unfold animation length.
+/// Wallpaper brightness sample size.
+const SAMPLE_W: u32 = 48;
+const SAMPLE_H: u32 = 27;
 const ANIM_MS: f32 = 240.0;
 /// Hover highlight glide length.
 const GLIDE_MS: f32 = 120.0;
@@ -98,6 +104,7 @@ enum Cat {
 impl Cat {
     const ALL: [Cat; 8] = [Cat::System, Cat::Apps, Cat::Folders, Cat::Docs, Cat::Images, Cat::Media, Cat::Archives, Cat::Other];
 
+    /// Also the card's config id ("box:系统"): keep these as they are; [`crate::i18n::tr`] for display.
     fn name(self) -> &'static str {
         match self {
             Cat::System => "系统",
@@ -209,14 +216,14 @@ struct Drag {
     moved: bool,
 }
 
-thread_local! {
-    static HIT: RefCell<Vec<RECT>> = const { RefCell::new(Vec::new()) };
-    static HOOK_HOST: Cell<isize> = const { Cell::new(0) };
-    /// A press/drag is in progress: route every mouse event to us.
-    static CAPTURE: Cell<bool> = const { Cell::new(false) };
-    /// Something is hovered: keep sending moves so we notice leaving.
-    static HOVERING: Cell<bool> = const { Cell::new(false) };
-}
+// Shared with the mouse hook, which runs on its own thread (see util::HookThread).
+/// Card rectangles (screen px).
+static HIT: std::sync::Mutex<Vec<RECT>> = std::sync::Mutex::new(Vec::new());
+static HOOK_HOST: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
+/// A press/drag is in progress: route every mouse event to us.
+static CAPTURE: AtomicBool = AtomicBool::new(false);
+/// Something is hovered: keep sending moves so we notice leaving.
+static HOVERING: AtomicBool = AtomicBool::new(false);
 
 pub struct Desk {
     gfx: Rc<Gfx>,
@@ -229,6 +236,10 @@ pub struct Desk {
     /// Per screen: the wallpaper image pre-blurred at reduced size, and the scale from
     /// monitor pixels to it. Cards paint their frosted glass from it (anti-aliased corners).
     backdrops: Vec<Option<(ID2D1Bitmap1, f32)>>,
+    /// Removed cards fading out (dropped by `reap`).
+    dying: Vec<View>,
+    /// Per screen: the wallpaper at 48×27 (BGRA), to judge how bright it is behind a card.
+    brightness: Vec<Option<Vec<u8>>>,
     items: Vec<Item>,
     cards: Vec<Card>,
     loader: IconLoader,
@@ -247,7 +258,8 @@ pub struct Desk {
     ticks: u32,
     icons_hidden: Option<HWND>,
     stop: Arc<AtomicBool>,
-    hook: HHOOK,
+    /// The mouse hook (unhooked on drop).
+    _hook: crate::util::HookThread,
 }
 
 impl Desk {
@@ -256,11 +268,8 @@ impl Desk {
         let loader = IconLoader::start(move || unsafe {
             let _ = PostMessageW(HWND(notify_host as *mut _), WM_DESK_ICONS, WPARAM(0), LPARAM(0));
         });
-        HOOK_HOST.with(|h| h.set(host.0 as isize));
-        let hook = unsafe {
-            let module: HINSTANCE = GetModuleHandleW(PCWSTR::null()).map(Into::into).unwrap_or_default();
-            SetWindowsHookExW(WH_MOUSE_LL, Some(mouse_hook), module, 0).unwrap_or_default()
-        };
+        HOOK_HOST.store(host.0 as isize, Ordering::Relaxed);
+        let hook = crate::util::HookThread::start(WH_MOUSE_LL, Some(mouse_hook));
         let stop = Arc::new(AtomicBool::new(false));
         watch_desktop(host, stop.clone());
         unsafe {
@@ -275,6 +284,8 @@ impl Desk {
             dirty: false,
             screens: Vec::new(),
             backdrops: Vec::new(),
+            dying: Vec::new(),
+            brightness: Vec::new(),
             items: Vec::new(),
             cards: Vec::new(),
             loader,
@@ -292,7 +303,7 @@ impl Desk {
             ticks: 0,
             icons_hidden: None,
             stop,
-            hook,
+            _hook: hook,
         };
         desk.sample_cpu();
         desk.scan();
@@ -317,6 +328,38 @@ impl Desk {
     }
 
     /// (Re)attach to the wallpaper windows (after the wallpaper was rebuilt).
+    /// Whether `screens` are the ones the cards already live on (then a config change needs
+    /// no rebuild — rebuilding every card is what made them flash).
+    pub fn same_screens(&self, screens: &[DeskScreen]) -> bool {
+        let raw = |u: &Option<windows::core::IUnknown>| u.as_ref().map(|x| x.as_raw());
+        self.screens.len() == screens.len()
+            && self.screens.iter().zip(screens).all(|(a, b)| {
+                a.monitor == b.monitor && a.overlay.as_raw() == b.overlay.as_raw() && a.image == b.image && a.thumbnail == b.thumbnail && raw(&a.background) == raw(&b.background)
+            })
+    }
+
+    /// Drop the visuals of cards that finished fading out.
+    pub fn reap(&mut self) {
+        unsafe {
+            let _ = windows::Win32::UI::WindowsAndMessaging::KillTimer(self.host, TIMER_DESK_REAP);
+        }
+        for v in std::mem::take(&mut self.dying) {
+            self.drop_view(Some(v));
+        }
+        self.commit();
+    }
+
+    /// Fade a card's visuals (card + shadow) between opacities.
+    fn fade_view(&self, v: &View, from: f32, to: f32, ms: f32) {
+        for visual in [&v.root, &v.shadow] {
+            if let (Ok(v3), Some(a)) = (visual.cast::<IDCompositionVisual3>(), self.ease(from, to, ms)) {
+                unsafe {
+                    let _ = v3.SetOpacity(&a);
+                }
+            }
+        }
+    }
+
     pub fn attach(&mut self, screens: Vec<DeskScreen>) {
         // Take the old visuals out of the old overlays (the windows may still exist: leaving
         // them would leave frozen copies of the cards behind the new ones).
@@ -327,6 +370,7 @@ impl Desk {
         self.commit();
         self.screens = screens;
         self.backdrops = (0..self.screens.len()).map(|i| self.make_backdrop(i)).collect();
+        self.brightness = (0..self.screens.len()).map(|i| self.wallpaper_sample(i)).collect();
         self.refresh_all();
         log!(
             "desk: {} card(s) on {} screen(s), background: {:?}, items: {}",
@@ -335,6 +379,43 @@ impl Desk {
             self.screens.iter().map(|s| s.background.is_some()).collect::<Vec<_>>(),
             self.items.len()
         );
+    }
+
+    /// The screen's wallpaper shrunk to 48×27 BGRA pixels (for brightness under a card). For
+    /// a video wallpaper: its thumbnail frame.
+    fn wallpaper_sample(&self, screen: usize) -> Option<Vec<u8>> {
+        let sc = self.screens.get(screen)?;
+        if sc.image.is_none() {
+            let thumb = sc.thumbnail.as_ref()?;
+            return unsafe { crate::iconloader::thumbnail_pixels(&self.gfx.wic, thumb, SAMPLE_W, SAMPLE_H).ok() };
+        }
+        let path = sc.image.as_ref()?;
+        unsafe {
+            let src = self.gfx.load_cover(path, SAMPLE_W, SAMPLE_H).ok()?;
+            let mut px = vec![0u8; (SAMPLE_W * SAMPLE_H * 4) as usize];
+            src.CopyPixels(std::ptr::null(), SAMPLE_W * 4, &mut px).ok()?;
+            Some(px)
+        }
+    }
+
+    /// How much to darken card `i`'s glass for the wallpaper behind it.
+    fn card_dim(&self, i: usize, w: f32, h: f32) -> f32 {
+        let card = &self.cards[i];
+        let Some(v) = &card.view else { return 0.0 };
+        let (Some(Some(px)), Some(sc)) = (self.brightness.get(v.screen), self.screens.get(v.screen)) else { return 0.0 };
+        let m = sc.monitor;
+        let (mw, mh) = ((m.right - m.left).max(1) as f32, (m.bottom - m.top).max(1) as f32);
+        let cell = |x: f32, y: f32| (((x / mw) * SAMPLE_W as f32) as i32, ((y / mh) * SAMPLE_H as f32) as i32);
+        let (x0, y0) = cell((card.x - m.left) as f32, (card.y - m.top) as f32);
+        let (x1, y1) = cell((card.x - m.left) as f32 + w, (card.y - m.top) as f32 + h);
+        let mut sub = Vec::new();
+        for y in y0.max(0)..=y1.min(SAMPLE_H as i32 - 1) {
+            for x in x0.max(0)..=x1.min(SAMPLE_W as i32 - 1) {
+                let k = ((y as u32 * SAMPLE_W + x as u32) * 4) as usize;
+                sub.extend_from_slice(&px[k..k + 4]);
+            }
+        }
+        crate::comp::dim_for(crate::comp::luminance(&sub))
     }
 
     /// Blur the screen's wallpaper image once (at half size: cheaper and smoother).
@@ -395,6 +476,14 @@ impl Desk {
                 }
             }
         }
+        for i in 0..self.cards.len() {
+            self.draw(i);
+        }
+        self.commit();
+    }
+
+    /// Paint every card again (the UI language changed).
+    pub fn redraw(&mut self) {
         for i in 0..self.cards.len() {
             self.draw(i);
         }
@@ -475,7 +564,9 @@ impl Desk {
             };
             cards.push(Card { kind, x: i32::MIN, y: 0, w: 0, h: 0, scroll: 0.0, collapsed: false, items: Vec::new(), view: None });
         }
-        for card in &mut cards {
+        // Cards that come back at a remembered spot (not already on screen).
+        let mut restored = Vec::new();
+        for (k, card) in cards.iter_mut().enumerate() {
             let (w, h) = size_of(card, s, drives);
             card.w = w;
             card.h = h;
@@ -488,11 +579,35 @@ impl Desk {
             } else if let Some([x, y]) = self.cfg.positions.get(&card.kind.id()) {
                 card.x = *x;
                 card.y = *y;
+                restored.push(k);
             }
         }
-        // Old views are dropped; remove their visuals from the overlay.
+        // Cards never overlap: a card coming back whose remembered spot is now taken (another
+        // card was moved there meanwhile) gets a free spot instead (layout_defaults). Cards
+        // already on screen keep theirs; among the returning ones, the first wins.
+        for (n, &k) in restored.iter().enumerate() {
+            let c = &cards[k];
+            let taken = cards.iter().enumerate().any(|(j, o)| {
+                j != k && o.x != i32::MIN && (!restored.contains(&j) || restored[..n].contains(&j)) && rects_overlap((c.x, c.y, c.w, c.h), (o.x, o.y, o.w, o.h))
+            });
+            if taken {
+                cards[k].x = i32::MIN;
+            }
+        }
+        // Removed cards fade out, then their visuals are dropped.
+        let mut fading = false;
         for card in old {
-            self.drop_view(card.view);
+            if let Some(v) = card.view {
+                self.fade_view(&v, 1.0, 0.0, FADE_OUT_MS);
+                self.dying.push(v);
+                fading = true;
+            }
+        }
+        if fading {
+            self.commit();
+            unsafe {
+                windows::Win32::UI::WindowsAndMessaging::SetTimer(self.host, TIMER_DESK_REAP, (FADE_OUT_MS + 60.0) as u32, None);
+            }
         }
         self.cards = cards;
         self.hover = None;
@@ -691,7 +806,11 @@ impl Desk {
         }
         if self.cards[i].view.is_none() {
             match self.make_view(screen) {
-                Ok(v) => self.cards[i].view = Some(v),
+                Ok(v) => {
+                    // Appear softly.
+                    self.fade_view(&v, 0.0, 1.0, FADE_IN_MS);
+                    self.cards[i].view = Some(v);
+                }
                 Err(e) => {
                     log!("desk view failed: {e}");
                     return;
@@ -950,7 +1069,9 @@ impl Desk {
 
     fn update_hit(&self) {
         let rects: Vec<RECT> = self.cards.iter().map(|c| RECT { left: c.x, top: c.y, right: c.x + c.w, bottom: c.y + c.h }).collect();
-        HIT.with(|h| *h.borrow_mut() = rects);
+        if let Ok(mut h) = HIT.lock() {
+            *h = rects;
+        }
     }
 
     // ---------------------------------------------------------------- drawing
@@ -1021,6 +1142,13 @@ impl Desk {
                 }
             }
         }
+        // A bright wallpaper behind: darken so the white labels stay readable.
+        let dim = self.card_dim(i, w, h);
+        if dim > 0.0 {
+            if let Ok(b) = dc.CreateSolidColorBrush(&D2D1_COLOR_F { r: 0.0, g: 0.0, b: 0.0, a: dim }, None) {
+                dc.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: rect(0.0, 0.0, w, h), radiusX: RADIUS * s, radiusY: RADIUS * s }, &b);
+            }
+        }
         glass(dc, w, h, RADIUS * s, s, self.look);
         let p = Painter { dc, gfx: &self.gfx, s };
         // Hover / drag feedback: widgets light up as a whole, boxes on their header.
@@ -1037,9 +1165,8 @@ impl Desk {
             Kind::Box(cat) => self.paint_box(&p, i, cat, w, h),
             Kind::Clock => {
                 let st = GetLocalTime();
-                const DAYS: [&str; 7] = ["星期日", "星期一", "星期二", "星期三", "星期四", "星期五", "星期六"];
                 p.text(&format!("{:02}:{:02}", st.wHour, st.wMinute), "Segoe UI Variable Display", 58.0, DWRITE_FONT_WEIGHT_SEMI_LIGHT, DWRITE_TEXT_ALIGNMENT_CENTER, rect(0.0, 10.0 * s, w, 92.0 * s), 0.97);
-                p.text(&format!("{}月{}日  {}", st.wMonth, st.wDay, DAYS[st.wDayOfWeek as usize % 7]), "Segoe UI Variable Text", 15.0, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_CENTER, rect(0.0, 90.0 * s, w, 120.0 * s), 0.75);
+                p.text(&crate::i18n::clock_date(st.wMonth, st.wDay, st.wDayOfWeek), "Segoe UI Variable Text", 15.0, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_CENTER, rect(0.0, 90.0 * s, w, 120.0 * s), 0.75);
             }
             Kind::Calendar => self.paint_calendar(&p, w),
             Kind::System => self.paint_system(&p, w),
@@ -1050,7 +1177,7 @@ impl Desk {
         let s = self.s;
         let card = &self.cards[i];
         let header = HEADER * s;
-        p.text(cat.name(), "Segoe UI Variable Text", 13.5, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_LEADING, rect(16.0 * s, 0.0, w - 70.0 * s, header), 0.97);
+        p.text(crate::i18n::tr(cat.name()), "Segoe UI Variable Text", 13.5, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_LEADING, rect(16.0 * s, 0.0, w - 70.0 * s, header), 0.97);
         p.text(&format!("{}", card.items.len()), "Segoe UI Variable Text", 12.0, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_TRAILING, rect(w - 90.0 * s, 0.0, w - 40.0 * s, header), 0.6);
         p.text(if card.collapsed { "\u{E70D}" } else { "\u{E70E}" }, "Segoe Fluent Icons", 11.0, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_CENTER, rect(w - 36.0 * s, 0.0, w - 10.0 * s, header), 0.8);
         if card.collapsed {
@@ -1095,11 +1222,11 @@ impl Desk {
     unsafe fn paint_calendar(&self, p: &Painter, w: f32) {
         let s = self.s;
         let st = GetLocalTime();
-        p.text(&format!("{}年{}月", st.wYear, st.wMonth), "Segoe UI Variable Text", 15.0, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_LEADING, rect(18.0 * s, 8.0 * s, w, 40.0 * s), 0.97);
+        p.text(&crate::i18n::month_title(st.wYear, st.wMonth), "Segoe UI Variable Text", 15.0, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_LEADING, rect(18.0 * s, 8.0 * s, w, 40.0 * s), 0.97);
         let cw = (w - 24.0 * s) / 7.0;
         let ch = 28.0 * s;
         let top = 44.0 * s;
-        for (k, d) in ["日", "一", "二", "三", "四", "五", "六"].iter().enumerate() {
+        for (k, d) in crate::i18n::weekday_heads().iter().enumerate() {
             p.text(d, "Segoe UI Variable Text", 11.5, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_CENTER, rect(12.0 * s + k as f32 * cw, top, 12.0 * s + (k + 1) as f32 * cw, top + 20.0 * s), 0.55);
         }
         let first = (st.wDayOfWeek as i32 - (st.wDay as i32 - 1) % 7 + 7) % 7;
@@ -1130,14 +1257,14 @@ impl Desk {
         const GB: f64 = 1073741824.0;
         let mut rows: Vec<(String, f32, String)> = vec![
             ("CPU".into(), self.cpu.clamp(0.0, 1.0), String::new()),
-            ("内存".into(), mem_load, format!("{:.1} / {:.0} GB", (mem.ullTotalPhys - mem.ullAvailPhys) as f64 / GB, mem.ullTotalPhys as f64 / GB)),
+            (crate::i18n::tr("内存").into(), mem_load, format!("{:.1} / {:.0} GB", (mem.ullTotalPhys - mem.ullAvailPhys) as f64 / GB, mem.ullTotalPhys as f64 / GB)),
         ];
         for (letter, label) in self.visible_drives() {
             let (mut total, mut free) = (0u64, 0u64);
             let root = HSTRING::from(format!("{letter}\\"));
             if GetDiskFreeSpaceExW(&root, None, Some(&mut total), Some(&mut free)).is_ok() && total > 0 {
                 let used = total - free;
-                let name = if label.is_empty() { format!("磁盘 {letter}") } else { format!("{label} ({letter})") };
+                let name = if label.is_empty() { crate::i18n::fill(crate::i18n::tr("磁盘 {}"), &[&letter]) } else { format!("{label} ({letter})") };
                 let size = |b: u64| if b as f64 >= 1024.0 * GB { format!("{:.1} TB", b as f64 / GB / 1024.0) } else { format!("{:.0} GB", b as f64 / GB) };
                 rows.push((name, used as f32 / total as f32, format!("{} / {}", size(used), size(total))));
             }
@@ -1259,13 +1386,13 @@ impl Desk {
                     }
                     self.commit();
                 }
-                HOVERING.with(|h| h.set(self.hover.is_some()));
+                HOVERING.store(self.hover.is_some(), Ordering::Relaxed);
             }
             WM_LBUTTONDOWN => {
                 let Some(i) = self.card_at(pt) else { return };
                 let item = self.item_at(i, pt);
                 self.press = Some((i, item));
-                CAPTURE.with(|c| c.set(true));
+                CAPTURE.store(true, Ordering::Relaxed);
                 if item.is_none() && self.in_header(i, pt) {
                     self.drag = Some(Drag { card: i, from: pt, origin: (self.cards[i].x, self.cards[i].y), moved: false });
                 } else if let Some(n) = item {
@@ -1279,10 +1406,18 @@ impl Desk {
                 }
             }
             WM_LBUTTONUP => {
-                CAPTURE.with(|c| c.set(false));
+                CAPTURE.store(false, Ordering::Relaxed);
                 if let Some(d) = self.drag.take() {
                     let i = d.card;
                     if d.moved {
+                        // Dropped onto another card: slide to the nearest free spot (or back).
+                        let (x, y) = (self.cards[i].x, self.cards[i].y);
+                        if self.overlaps(i, x, y) {
+                            let (tx, ty) = self.free_spot_near(i, x, y).unwrap_or(d.origin);
+                            self.cards[i].x = tx;
+                            self.cards[i].y = ty;
+                            self.slide_card(i, x, y);
+                        }
                         let id = self.cards[i].kind.id();
                         self.cfg.positions.insert(id, [self.cards[i].x, self.cards[i].y]);
                         self.dirty = true;
@@ -1306,7 +1441,7 @@ impl Desk {
                 }
             }
             WM_RBUTTONUP => {
-                CAPTURE.with(|c| c.set(false));
+                CAPTURE.store(false, Ordering::Relaxed);
                 let Some(i) = self.card_at(pt) else { return };
                 if let Some(n) = self.item_at(i, pt) {
                     let path = self.items[self.cards[i].items[n]].path.to_string_lossy().into_owned();
@@ -1337,6 +1472,83 @@ impl Desk {
             self.highlight(i, None);
             self.draw(i);
             self.commit();
+        }
+    }
+
+    /// Whether card `i` placed at (x, y) would overlap another card.
+    fn overlaps(&self, i: usize, x: i32, y: i32) -> bool {
+        let me = (x, y, self.cards[i].w, self.cards[i].h);
+        self.cards.iter().enumerate().any(|(k, c)| k != i && c.x != i32::MIN && rects_overlap(me, (c.x, c.y, c.w, c.h)))
+    }
+
+    /// The free spot for card `i` closest to (x, y): beside / above / below the other cards
+    /// (one gap apart) or at the monitor's margins, on the monitor it was dropped on.
+    fn free_spot_near(&self, i: usize, x: i32, y: i32) -> Option<(i32, i32)> {
+        let s = self.s;
+        let (w, h) = (self.cards[i].w, self.cards[i].h);
+        let (margin, gap) = ((MARGIN * s) as i32, (GAP * s) as i32);
+        let center = (x + w / 2, y + h / 2);
+        let m = self
+            .screens
+            .iter()
+            .map(|s| s.monitor)
+            .find(|m| center.0 >= m.left && center.0 < m.right && center.1 >= m.top && center.1 < m.bottom)
+            .or_else(|| self.screens.first().map(|s| s.monitor))?;
+        let mut xs = vec![x, m.left + margin, m.right - margin - w];
+        let mut ys = vec![y, m.top + margin, m.bottom - margin - h];
+        for (k, c) in self.cards.iter().enumerate() {
+            if k == i || c.x == i32::MIN {
+                continue;
+            }
+            xs.extend([c.x, c.x + c.w - w, c.x + c.w + gap, c.x - gap - w]);
+            ys.extend([c.y, c.y + c.h - h, c.y + c.h + gap, c.y - gap - h]);
+        }
+        let inside = |cx: i32, cy: i32| cx >= m.left + margin && cy >= m.top + margin && cx + w <= m.right - margin && cy + h <= m.bottom - margin;
+        let mut best: Option<(i64, (i32, i32))> = None;
+        for &cx in &xs {
+            for &cy in &ys {
+                if !inside(cx, cy) || self.overlaps(i, cx, cy) {
+                    continue;
+                }
+                let d = ((cx - x) as i64).pow(2) + ((cy - y) as i64).pow(2);
+                if best.map_or(true, |(bd, _)| d < bd) {
+                    best = Some((d, (cx, cy)));
+                }
+            }
+        }
+        best.map(|(_, p)| p)
+    }
+
+    /// Animate card `i` from window position (fx, fy) to where it is now.
+    fn slide_card(&self, i: usize, fx: i32, fy: i32) {
+        let card = &self.cards[i];
+        let Some(v) = &card.view else { return };
+        let Some(sc) = self.screens.get(v.screen) else { return };
+        let (x0, y0) = ((fx - sc.monitor.left) as f32, (fy - sc.monitor.top) as f32);
+        let (x1, y1) = ((card.x - sc.monitor.left) as f32, (card.y - sc.monitor.top) as f32);
+        let m = SHADOW * self.s;
+        let ms = 240.0;
+        unsafe {
+            if let (Some(ax), Some(ay)) = (self.ease(x0, x1, ms), self.ease(y0, y1, ms)) {
+                let _ = v.root.SetOffsetX(&ax);
+                let _ = v.root.SetOffsetY(&ay);
+            }
+            if let (Some(ax), Some(ay)) = (self.ease(x0 - m, x1 - m, ms), self.ease(y0 - m + 5.0 * self.s, y1 - m + 5.0 * self.s, ms)) {
+                let _ = v.shadow.SetOffsetX(&ax);
+                let _ = v.shadow.SetOffsetY(&ay);
+            }
+            if let Some((_, shift, _)) = &v.copy {
+                if let (Some(ax), Some(ay)) = (self.ease(-x0, -x1, ms), self.ease(-y0, -y1, ms)) {
+                    let _ = shift.SetOffsetX(&ax);
+                    let _ = shift.SetOffsetY(&ay);
+                }
+            }
+        }
+        self.update_hit();
+        self.commit();
+        // Settle exactly (and re-clip the background copy) once the slide ends.
+        unsafe {
+            SetTimer(self.host, TIMER_DESK_ANIM, ms as u32 + 30, None);
         }
     }
 
@@ -1433,14 +1645,14 @@ impl Desk {
         let cmd = unsafe {
             let Ok(menu) = CreatePopupMenu() else { return };
             if let Kind::Box(_) = kind {
-                let _ = AppendMenuW(menu, MF_STRING, FOLD, if self.cards[i].collapsed { w!("展开") } else { w!("折叠") });
+                let _ = AppendMenuW(menu, MF_STRING, FOLD, &crate::i18n::h(if self.cards[i].collapsed { "展开" } else { "折叠" }));
                 let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
-                let _ = AppendMenuW(menu, MF_STRING, CLOSE_BOXES, w!("关闭桌面收纳"));
+                let _ = AppendMenuW(menu, MF_STRING, CLOSE_BOXES, &crate::i18n::h("关闭桌面收纳"));
             } else {
                 if kind == Kind::System {
                     // Which disks to list.
                     for (k, (letter, label)) in fixed_drives().iter().enumerate() {
-                        let text = if label.is_empty() { format!("显示 {letter}") } else { format!("显示 {label} ({letter})") };
+                        let text = if label.is_empty() { crate::i18n::fill(crate::i18n::tr("显示 {}"), &[&letter]) } else { crate::i18n::fill(crate::i18n::tr("显示 {} ({})"), &[label, &letter]) };
                         let text = HSTRING::from(text);
                         let shown = !self.cfg.hidden_drives.iter().any(|d| d.eq_ignore_ascii_case(letter));
                         let flags = if shown { MF_STRING | MF_CHECKED } else { MF_STRING };
@@ -1448,7 +1660,7 @@ impl Desk {
                     }
                     let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
                 }
-                let _ = AppendMenuW(menu, MF_STRING, CLOSE_WIDGET, w!("关闭此组件"));
+                let _ = AppendMenuW(menu, MF_STRING, CLOSE_WIDGET, &crate::i18n::h("关闭此组件"));
             }
             let _ = SetForegroundWindow(self.host);
             let cmd = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON, pt.x, pt.y, 0, self.host, None);
@@ -1511,12 +1723,13 @@ impl Drop for Desk {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
         unsafe {
-            let _ = UnhookWindowsHookEx(self.hook);
             let _ = KillTimer(self.host, TIMER_DESK_TICK);
         }
-        HIT.with(|h| h.borrow_mut().clear());
-        CAPTURE.with(|c| c.set(false));
-        HOVERING.with(|c| c.set(false));
+        if let Ok(mut h) = HIT.lock() {
+            h.clear();
+        }
+        CAPTURE.store(false, Ordering::Relaxed);
+        HOVERING.store(false, Ordering::Relaxed);
         self.show_desktop_icons(true);
         for card in std::mem::take(&mut self.cards) {
             self.drop_view(card.view);
@@ -1840,11 +2053,11 @@ unsafe extern "system" fn mouse_hook(code: i32, wp: WPARAM, lp: LPARAM) -> LRESU
         let info = &*(lp.0 as *const MSLLHOOKSTRUCT);
         let pt = info.pt;
         let msg = wp.0 as u32;
-        let capture = CAPTURE.with(|c| c.get());
-        let inside = HIT.with(|h| h.borrow().iter().any(|r| pt.x >= r.left && pt.x < r.right && pt.y >= r.top && pt.y < r.bottom));
+        let capture = CAPTURE.load(Ordering::Relaxed);
+        let inside = HIT.lock().is_ok_and(|h| h.iter().any(|r| pt.x >= r.left && pt.x < r.right && pt.y >= r.top && pt.y < r.bottom));
         let route = capture || (inside && on_desktop(pt));
-        if route || (msg == WM_MOUSEMOVE && HOVERING.with(|h| h.get())) {
-            let host = HWND(HOOK_HOST.with(|h| h.get()) as *mut _);
+        if route || (msg == WM_MOUSEMOVE && HOVERING.load(Ordering::Relaxed)) {
+            let host = HWND(HOOK_HOST.load(Ordering::Relaxed) as *mut _);
             if msg == WM_MOUSEWHEEL {
                 let delta = (info.mouseData >> 16) as u16 as i16;
                 let _ = PostMessageW(host, WM_DESK_WHEEL, WPARAM(delta as u16 as usize), pack(pt));
@@ -1859,3 +2072,9 @@ unsafe extern "system" fn mouse_hook(code: i32, wp: WPARAM, lp: LPARAM) -> LRESU
     }
     CallNextHookEx(HHOOK::default(), code, wp, lp)
 }
+
+/// Two rectangles (x, y, w, h) overlap (touching edges don't count).
+fn rects_overlap(a: (i32, i32, i32, i32), b: (i32, i32, i32, i32)) -> bool {
+    a.0 < b.0 + b.2 && a.0 + a.2 > b.0 && a.1 < b.1 + b.3 && a.1 + a.3 > b.1
+}
+

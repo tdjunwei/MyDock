@@ -212,6 +212,7 @@ pub struct Look {
 ///  ├─ shadow   soft drop shadow in the shape of the glass (optional)
 ///  ├─ body     clipped to a rounded rect
 ///  │   ├─ backdrop  DWM-blurred desktop (opacity = how frosted)
+///  │   ├─ dim       black, stronger the brighter the desktop behind (keeps text readable)
 ///  │   ├─ tint      faint white wash
 ///  │   └─ noise     grain
 ///  └─ rim      specular edge + top sheen ("liquid glass" highlight)
@@ -222,6 +223,7 @@ pub struct Glass {
     shadow: Option<SpriteVisual>,
     shadow_mask: Option<CompositionDrawingSurface>,
     backdrop: SpriteVisual,
+    dim: SpriteVisual,
     tint: SpriteVisual,
     noise: SpriteVisual,
     rim: SpriteVisual,
@@ -251,6 +253,9 @@ impl Glass {
         let backdrop = c.CreateSpriteVisual()?;
         backdrop.SetBrush(&c.CreateHostBackdropBrush()?)?;
         body_children.InsertAtTop(&backdrop)?;
+        let dim = comp.sprite_with_color(color(255, 0, 0, 0))?;
+        dim.SetOpacity(0.0)?;
+        body_children.InsertAtTop(&dim)?;
         let tint = comp.sprite_with_color(color(0, 0, 0, 0))?;
         body_children.InsertAtTop(&tint)?;
         let noise = c.CreateSpriteVisual()?;
@@ -266,6 +271,7 @@ impl Glass {
             shadow: shadow_sprite,
             shadow_mask: None,
             backdrop,
+            dim,
             tint,
             noise,
             rim,
@@ -286,7 +292,7 @@ impl Glass {
             return Ok(());
         }
         self.size = (w, h);
-        for v in [&self.backdrop, &self.tint, &self.noise, &self.rim] {
+        for v in [&self.backdrop, &self.dim, &self.tint, &self.noise, &self.rim] {
             v.SetSize(v2(w, h))?;
         }
         self.body.SetSize(v2(w, h))?;
@@ -329,6 +335,11 @@ impl Glass {
         Ok(())
     }
 
+    /// Darken for a bright backdrop (see [`dim_for`]).
+    pub fn set_dim(&self, amount: f32) -> Result<()> {
+        self.dim.SetOpacity(amount.clamp(0.0, 1.0))
+    }
+
     pub fn set_look(&self, look: Look) -> Result<()> {
         let m = Material::of(look);
         self.backdrop.SetIsVisible(m.backdrop)?;
@@ -338,6 +349,66 @@ impl Glass {
         self.rim.SetOpacity(m.rim)?;
         Ok(())
     }
+}
+
+/// Perceived brightness (0..1) of a set of BGRA pixels: the 80th percentile, so a bright patch
+/// (where white text would vanish) counts even when the rest is dark.
+pub fn luminance(bgra: &[u8]) -> f32 {
+    let mut v: Vec<f32> = bgra
+        .chunks_exact(4)
+        .map(|p| (0.0722 * p[0] as f32 + 0.7152 * p[1] as f32 + 0.2126 * p[2] as f32) / 255.0)
+        .collect();
+    if v.is_empty() {
+        return 0.0;
+    }
+    v.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    v[(v.len() * 4 / 5).min(v.len() - 1)]
+}
+
+/// Brightness of what the screen shows inside `r` (sampled at 8×8). Take it before our own
+/// window covers the area.
+pub fn screen_luminance(r: windows::Win32::Foundation::RECT) -> f32 {
+    use windows::Win32::Graphics::Gdi::*;
+    let (w, h) = (r.right - r.left, r.bottom - r.top);
+    if w <= 0 || h <= 0 {
+        return 0.0;
+    }
+    unsafe {
+        let screen = GetDC(windows::Win32::Foundation::HWND::default());
+        let mem = CreateCompatibleDC(screen);
+        let bmp = CreateCompatibleBitmap(screen, 8, 8);
+        let old = SelectObject(mem, bmp);
+        SetStretchBltMode(mem, HALFTONE);
+        let _ = StretchBlt(mem, 0, 0, 8, 8, screen, r.left, r.top, w, h, SRCCOPY);
+        let mut info = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: 8,
+                biHeight: -8,
+                biPlanes: 1,
+                biBitCount: 32,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut px = vec![0u8; 8 * 8 * 4];
+        let got = GetDIBits(mem, bmp, 0, 8, Some(px.as_mut_ptr() as *mut _), &mut info, DIB_RGB_COLORS);
+        SelectObject(mem, old);
+        let _ = DeleteObject(bmp);
+        let _ = DeleteDC(mem);
+        ReleaseDC(windows::Win32::Foundation::HWND::default(), screen);
+        if got == 0 {
+            return 0.0;
+        }
+        luminance(&px)
+    }
+}
+
+/// How much black to lay under the glass so white text stays readable over a backdrop this
+/// bright (0 on dark backdrops, up to 0.6 on white). Mid-grey already needs some: white text
+/// on grey is hard to read long before the background is white.
+pub fn dim_for(lum: f32) -> f32 {
+    ((lum - 0.25) / 0.5).clamp(0.0, 1.0) * 0.6
 }
 
 /// The parameters of the shared glass material for a look (so other surfaces, e.g. the

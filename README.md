@@ -6,7 +6,7 @@
 1. 打开 [Releases](https://github.com/tdjunwei/MyDock/releases)，下载最新的 `MyDock-vX.Y.Z-win-x64.zip`。
 2. 解压到任意文件夹，双击 `mydock.exe`。
 3. 首次运行如果出现 Windows SmartScreen"已保护你的电脑"：点"更多信息" →"仍要运行"（exe 未做付费代码签名）。
-4. 右键 Dock 空白处打开 MyDock 菜单，可设置壁纸、样式、灵动岛、桌面收纳等；菜单里可开启"开机自动启动"。
+4. 右键 Dock 空白处打开 MyDock 菜单，点"设置…"打开设置窗口（任务栏、灵动岛、壁纸、桌面、语言），也可以直接在菜单里切换；"开机自动启动"由你自己决定是否开启。
 5. 退出：MyDock 菜单 →"退出 MyDock"，系统任务栏会自动恢复。
 
 系统要求：Windows 10/11 64 位。内置 YouTube Music 需要 Microsoft Edge WebView2 运行时（Windows 11 自带）。
@@ -22,6 +22,9 @@ cargo build --release
 - 配置文件：`%APPDATA%\MyDock\config.json`
 
 ## 功能
+- **设置窗口**：任务栏与外观 / 灵动岛 / 壁纸 / 桌面 / 通用，和右键菜单始终同步（WebView2，只在打开时占用资源）。
+- **界面语言**：English / 简体中文 / 繁體中文，默认跟随 Windows 显示语言（其他语言用英文），可在设置 → 通用里切换，即时生效。翻译表在 `assets/lang.json`。
+- **Wallpaper Engine 壁纸库**：自动找到 Steam 创意工坊里下载的 Wallpaper Engine 壁纸；视频、网页壁纸直接动态播放（网页壁纸支持音频律动 API），场景壁纸提取高清静态图；鼠标悬停卡片平滑预览动态效果。副屏可选择是否也播放动态壁纸（关闭时显示静态画面，省 CPU 和内存）。
 - **壁纸**：图片或视频（mp4 / mkv / webm / mov…），铺满并居中裁剪，兼容 Win11 24H2 新桌面层级。视频用 Media Foundation 硬件解码，交换链直接交给 DWM 合成（几乎不占 CPU），静音循环；全屏程序在前台、所有屏幕都被最大化窗口盖住、或使用电池时自动暂停。
 - **Dock 任务栏**（替换系统任务栏，AppBar 占位；全屏 / 无边框全屏程序在前台时，该屏的 Dock 和灵动岛自动隐藏）
   - Liquid Glass 材质：DWM 模糊背景 + 可调透明度 + 双层高光边 + 投影；样式可选液态玻璃 / 渐变（无边框）/ 深色亚克力 / 模糊 / 全透明
@@ -49,7 +52,8 @@ cargo build --release
 - `src/bar/jumplist.rs`：任务右键的跳转列表；`src/shellmenu.rs`：系统原生右键菜单；`src/bar/ime.rs`：输入法指示
 - `src/desk.rs`：桌面收纳与组件；`src/wallpaper/video.rs`：视频壁纸
 - `src/audio.rs`：实时频谱；`src/viz.rs`：桌面律动；`src/musicpanel.rs`：YouTube Music 面板
-- `src/wallpaper/`：壁纸
+- `src/wallpaper/`：壁纸（`web.rs` 网页壁纸）；`src/we.rs`、`src/we_scene.rs`、`src/walllib.rs`、`src/wallpreview.rs`：Wallpaper Engine 壁纸库
+- `src/settings.rs` + `assets/settings.html`：设置窗口；`src/i18n.rs` + `assets/lang.json`：界面语言
 - `src/autostart.rs`：开机自启与守护进程
 - `assets/`：应用图标（`mydock.ico` 由 `make_icon.py` 生成，构建时嵌入 exe）
 

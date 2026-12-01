@@ -50,6 +50,15 @@ impl Viz {
     }
 
     /// Attach to `screen` (the wallpaper window of the chosen monitor), or detach (None).
+    /// Already showing on this screen (re-attaching would rebuild it: a visible flash).
+    pub fn attached_to(&self, screen: Option<&DeskScreen>) -> bool {
+        match (screen, &self.overlay) {
+            (Some(sc), Some(o)) => windows::core::Interface::as_raw(&sc.overlay) == windows::core::Interface::as_raw(o),
+            (None, None) => true,
+            _ => false,
+        }
+    }
+
     pub fn attach(&mut self, screen: Option<&DeskScreen>) {
         self.detach();
         let Some(sc) = screen else { return };

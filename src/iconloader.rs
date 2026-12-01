@@ -146,6 +146,25 @@ unsafe fn framed(image: &IWICBitmapSource) -> bool {
     edge.iter().all(|&a| a > 150) && inside.iter().all(|&a| a < 40)
 }
 
+/// A file's thumbnail (a video's frame) as `w`×`h` premultiplied BGRA pixels (stretched).
+pub unsafe fn thumbnail_pixels(wic: &IWICImagingFactory, path: &std::path::Path, w: u32, h: u32) -> Result<Vec<u8>> {
+    use windows::Win32::UI::Shell::SIIGBF_THUMBNAILONLY;
+    let item: IShellItem = SHCreateItemFromParsingName(&HSTRING::from(path.as_os_str()), None)?;
+    let factory: IShellItemImageFactory = item.cast()?;
+    let hbm = factory.GetImage(SIZE { cx: 256, cy: 256 }, SIIGBF_THUMBNAILONLY | SIIGBF_BIGGERSIZEOK)?;
+    let result = (|| -> Result<Vec<u8>> {
+        let b = wic.CreateBitmapFromHBITMAP(hbm, None, WICBitmapUseAlpha)?;
+        let scaler = wic.CreateBitmapScaler()?;
+        scaler.Initialize(&b, w, h, WICBitmapInterpolationModeFant)?;
+        let conv = pbgra(wic, &scaler.cast()?)?;
+        let mut out = vec![0u8; (w * h * 4) as usize];
+        conv.CopyPixels(std::ptr::null(), w * 4, &mut out)?;
+        Ok(out)
+    })();
+    let _ = DeleteObject(hbm);
+    result
+}
+
 unsafe fn shell_image(wic: &IWICImagingFactory, path: &str, size: u32) -> Result<IWICBitmapSource> {
     let item: IShellItem = SHCreateItemFromParsingName(&HSTRING::from(path), None)?;
     let factory: IShellItemImageFactory = item.cast()?;
@@ -307,6 +326,3 @@ unsafe fn trim(wic: &IWICImagingFactory, src: &IWICBitmapSource) -> Result<IWICB
     clip.Initialize(src, &WICRect { X: left as i32, Y: top as i32, Width: side as i32, Height: side as i32 })?;
     clip.cast()
 }
-
-
-

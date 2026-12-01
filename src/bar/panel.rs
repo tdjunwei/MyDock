@@ -79,6 +79,10 @@ pub struct Panel {
     /// Hit-test rectangles (window coordinates) from the latest layout.
     pub slots: Vec<(D2D_RECT_F, Hit)>,
     pub mouse_x: Option<f32>,
+    /// Dock item under the mouse (hover feedback without magnification) and whether the
+    /// mouse button is down on it.
+    pub hover_icon: Option<usize>,
+    pub pressed_icon: bool,
     /// Window top-left in screen coordinates.
     origin: POINT,
     pub expanded: bool,
@@ -93,7 +97,9 @@ impl Panel {
     pub fn new(comp: &Comp, gfx: &Gfx, hinstance: HINSTANCE, class: windows::core::PCWSTR, mon: RECT, scale: f32, settings: &Settings) -> Result<Self> {
         let s = scale;
         let bar_h = (BAR_HEIGHT * s).round();
-        let max_scale = if settings.magnify { settings.magnify_scale.max(1.0) } else { 1.0 };
+        // Headroom for magnified icons, kept even while magnification is off (it is outside the
+        // window region then): toggling magnification needs no new window, so no flash.
+        let max_scale = settings.magnify_scale.max(1.0);
         let extra = if max_scale > 1.0 { (ICON * s * (max_scale - 1.0) + 6.0 * s).ceil() } else { 0.0 };
         let w = (mon.right - mon.left) as f32;
         let total_h = (bar_h + extra) as i32;
@@ -243,6 +249,8 @@ impl Panel {
                 hover,
                 hover_brush,
                 items: Vec::new(),
+                hover_icon: None,
+                pressed_icon: false,
                 tray_slots: Vec::new(),
                 slots: Vec::new(),
                 mouse_x: None,
@@ -421,7 +429,17 @@ impl Panel {
         let icon_bottom = cap_top + (cap_h + icon) / 2.0 - 1.0 * s;
 
         let mut slots = Vec::with_capacity(n + 1 + self.tray_slots.len());
-        for (item, sc) in self.items.iter_mut().zip(&scales) {
+        let (hover_icon, pressed) = (self.hover_icon, self.pressed_icon);
+        let magnify = max_scale > 1.0;
+        for (idx, (item, sc)) in self.items.iter_mut().zip(&scales).enumerate() {
+            // Without magnification the hovered icon still answers: it lifts and grows a
+            // little (Windows 11 taskbar style); pressed, it dips. Both ease via the implicit
+            // Offset / Scale animations.
+            let (react, lift) = match hover_icon {
+                Some(h) if h == idx && pressed => (0.88, 0.0),
+                Some(h) if h == idx && !magnify => (1.1, 2.0 * s),
+                _ => (1.0, 0.0),
+            };
             let width = slot * sc;
             let center = x + width / 2.0;
             if !item.placed {
@@ -430,8 +448,8 @@ impl Panel {
                 item.dot.SetImplicitAnimations(&comp.implicit_ease(&["Offset"], ANIM_MS)?)?;
                 item.placed = true;
             }
-            item.visual.SetOffset(v3(center - icon / 2.0, icon_bottom - icon, 0.0))?;
-            item.visual.SetScale(v3(*sc, *sc, 1.0))?;
+            item.visual.SetOffset(v3(center - icon / 2.0, icon_bottom - icon - lift, 0.0))?;
+            item.visual.SetScale(v3(sc * react, sc * react, 1.0))?;
 
             let d = (4.0 * s).round();
             let (open, is_active) = match item.hit {
@@ -557,7 +575,7 @@ pub fn text_format(gfx: &Gfx, size: f32, weight: DWRITE_FONT_WEIGHT) -> Option<I
     unsafe {
         let f = gfx
             .dwrite
-            .CreateTextFormat(w!("Segoe UI Variable Text"), None, weight, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, size, w!("zh-CN"))
+            .CreateTextFormat(w!("Segoe UI Variable Text"), None, weight, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, size, crate::i18n::font_locale())
             .ok()?;
         let _ = f.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
         let _ = f.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);

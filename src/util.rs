@@ -16,3 +16,41 @@ macro_rules! log {
     }};
 }
 pub(crate) use log;
+
+/// A low-level (WH_MOUSE_LL / WH_KEYBOARD_LL) hook on a thread of its own.
+///
+/// Windows silently and permanently removes a low-level hook whose thread doesn't answer in
+/// time. On the UI thread any busy moment (building a wallpaper, scanning apps) would do that,
+/// so the hook gets a thread that does nothing but pump messages. Dropping it unhooks.
+pub struct HookThread {
+    thread: u32,
+}
+
+impl HookThread {
+    pub fn start(kind: windows::Win32::UI::WindowsAndMessaging::WINDOWS_HOOK_ID, proc: windows::Win32::UI::WindowsAndMessaging::HOOKPROC) -> Self {
+        use windows::Win32::UI::WindowsAndMessaging::*;
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || unsafe {
+            let module: windows::Win32::Foundation::HINSTANCE = windows::Win32::System::LibraryLoader::GetModuleHandleW(None).map(Into::into).unwrap_or_default();
+            let hook = SetWindowsHookExW(kind, proc, module, 0).ok();
+            let _ = tx.send(windows::Win32::System::Threading::GetCurrentThreadId());
+            let mut msg = MSG::default();
+            while GetMessageW(&mut msg, windows::Win32::Foundation::HWND::default(), 0, 0).as_bool() {
+                let _ = TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+            if let Some(h) = hook {
+                let _ = UnhookWindowsHookEx(h);
+            }
+        });
+        Self { thread: rx.recv().unwrap_or(0) }
+    }
+}
+
+impl Drop for HookThread {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = windows::Win32::UI::WindowsAndMessaging::PostThreadMessageW(self.thread, windows::Win32::UI::WindowsAndMessaging::WM_QUIT, windows::Win32::Foundation::WPARAM(0), windows::Win32::Foundation::LPARAM(0));
+        }
+    }
+}

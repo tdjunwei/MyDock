@@ -449,9 +449,9 @@ impl StartMenu {
         let toggle = self.toggle_rect();
         let power = self.power_rect();
         let (title, button) = match self.view {
-            View::Pinned => ("已固定".to_string(), Some("所有应用  \u{203A}")),
-            View::All => ("所有应用".to_string(), Some("\u{2039}  返回")),
-            View::Search => (format!("搜索结果 · {}", self.entries.len()), None),
+            View::Pinned => (crate::i18n::tr("已固定").to_string(), Some(crate::i18n::tr("所有应用  \u{203A}"))),
+            View::All => (crate::i18n::tr("所有应用").to_string(), Some(crate::i18n::tr("\u{2039}  返回"))),
+            View::Search => (crate::i18n::fill(crate::i18n::tr("搜索结果 · {}"), &[&self.entries.len()]), None),
         };
         let query = self.query.clone();
         let user = self.user.clone();
@@ -490,7 +490,7 @@ impl StartMenu {
             let body = gfx.text_format(UI_FONT, 14.0 * s, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_LEADING, false);
             let field_text = D2D_RECT_F { left: field.left + 44.0 * s, right: field.right - 16.0 * s, ..field };
             if query.is_empty() {
-                text("搜索应用、设置和文档", &body, field_text, ink(0.6));
+                text(crate::i18n::tr("搜索应用、设置和文档"), &body, field_text, ink(0.6));
             } else {
                 text(&query, &body, field_text, ink(0.95));
             }
