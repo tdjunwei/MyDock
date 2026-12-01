@@ -117,6 +117,16 @@ impl MusicPanel {
         }
     }
 
+    /// Shown and not tucking away (callable from anywhere).
+    pub fn is_open() -> bool {
+        unsafe {
+            match FindWindowW(CLASS, PCWSTR::null()) {
+                Ok(h) if !h.is_invalid() => IsWindowVisible(h).as_bool() && HIDING.with(|x| x.get().0) == 0,
+                _ => false,
+            }
+        }
+    }
+
     pub fn is_visible(&self) -> bool {
         unsafe { IsWindowVisible(self.hwnd).as_bool() }
     }

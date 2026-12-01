@@ -942,7 +942,9 @@ impl Island {
                         let mut tme = TRACKMOUSEEVENT { cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32, dwFlags: TME_LEAVE, hwndTrack: self.hwnd, dwHoverTime: 0 };
                         let _ = TrackMouseEvent(&mut tme);
                         self.tracking = true;
-                        if self.mode == Mode::Compact {
+                        // While the music panel is open it sits right under the island: expanding
+                        // would cover its header (and the hide button), so stay compact.
+                        if self.mode == Mode::Compact && !crate::musicpanel::MusicPanel::is_open() {
                             self.set_mode(comp, gfx, Mode::Expanded);
                         }
                     }
@@ -972,7 +974,8 @@ impl Island {
                     }
                 }
                 WM_SETCURSOR => {
-                    let cursor = if self.hover.is_some() { IDC_HAND } else { IDC_ARROW };
+                    let open = self.mode == Mode::Compact && crate::musicpanel::MusicPanel::is_open();
+                    let cursor = if self.hover.is_some() || open { IDC_HAND } else { IDC_ARROW };
                     if let Ok(c) = LoadCursorW(HINSTANCE::default(), cursor) {
                         SetCursor(c);
                     }
@@ -987,6 +990,11 @@ impl Island {
                 }
                 WM_LBUTTONUP => {
                     let (x, y) = pos();
+                    // Compact island while the panel is open: a click tucks the panel away.
+                    if self.mode == Mode::Compact && crate::musicpanel::MusicPanel::is_open() {
+                        crate::app::post_music_toggle();
+                        return true;
+                    }
                     match self.hit(x, y) {
                         Some(Hit::Prev) => self.worker.send(Cmd::Prev),
                         Some(Hit::Next) => self.worker.send(Cmd::Next),
