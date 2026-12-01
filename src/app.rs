@@ -1,0 +1,1181 @@
+//! Host window, tray icon, menu and the main message loop.
+//!
+//! Everything runs on one UI thread. State lives in a thread-local `App`; all access goes
+//! through `with_app`, which uses `try_borrow_mut` so a re-entrant message (e.g. one
+//! dispatched inside a modal loop) can never panic — it is simply skipped.
+
+use std::cell::RefCell;
+use std::ffi::OsString;
+use std::os::windows::ffi::OsStringExt;
+use std::path::PathBuf;
+use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::time::Instant;
+
+use windows::core::{w, Error, Result, PCWSTR, PWSTR};
+use windows::Win32::Foundation::*;
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::UI::Accessibility::{SetWinEventHook, UnhookWinEvent, HWINEVENTHOOK};
+use windows::Win32::UI::Controls::Dialogs::*;
+use windows::Win32::UI::Shell::*;
+use windows::Win32::UI::WindowsAndMessaging::*;
+
+use crate::apps::Catalog;
+use crate::bar::{self, BarResult, Bars};
+use crate::comp::Comp;
+use crate::config::{BarStyle, Config, TRANSPARENCY_LEVELS};
+use crate::overflow::Overflow;
+use crate::popup::Popup;
+use crate::startmenu::{self, StartMenu};
+use crate::gfx::Gfx;
+use crate::island::Island;
+use crate::util::{log, wide};
+use crate::wallpaper::Wallpaper;
+
+const WM_TRAY: u32 = WM_APP + 1;
+const TRAY_ID: u32 = 1;
+
+const TIMER_REBUILD: usize = 2; // debounced rebuild after display/Explorer changes
+const TIMER_CLOSING: usize = 3; // drop popups after their fade-out
+const TIMER_ICONS: usize = 4; // coalesce "icons decoded" notifications
+const TIMER_WARM: usize = 5; // preload start-menu icons a few seconds after start
+/// Posted by the icon loader thread.
+const WM_ICONS: u32 = WM_APP + 32;
+
+const ID_PICK: usize = 1;
+const ID_CLEAR: usize = 2;
+const ID_BAR_TOGGLE: usize = 3;
+const ID_MAGNIFY: usize = 4;
+const ID_AUTOSTART: usize = 5;
+const ID_ISLAND: usize = 6;
+const ID_TASKMGR: usize = 7;
+const ID_TASKBAR_SETTINGS: usize = 8;
+const ID_DESK_BOXES: usize = 40;
+const ID_WIDGET_BASE: usize = 50;
+const ID_DESK_SCREEN_BASE: usize = 60;
+const ID_VIZ: usize = 41;
+/// Desktop visualizer frames (fast while music plays, slow polling otherwise).
+const TIMER_VIZ: usize = 12;
+const ID_EXIT: usize = 99;
+const ID_STYLE_BASE: usize = 10;
+const ID_TRANSPARENCY_BASE: usize = 30;
+
+/// Close the open popup (posted, so it never happens inside the popup's own handler).
+const WM_CLOSE_POPUP: u32 = WM_APP + 30;
+/// The Win key was tapped on its own: open our start menu.
+const WM_OPEN_START: u32 = WM_APP + 31;
+/// Posted by the keyboard hook after keys that may switch the input method.
+const WM_IME_CHECK: u32 = WM_APP + 33;
+/// Show / hide the YouTube Music panel.
+const WM_MUSIC_TOGGLE: u32 = WM_APP + 34;
+const ID_MUSIC: usize = 42;
+
+static MSG_TASKBAR_CREATED: AtomicU32 = AtomicU32::new(0);
+/// Our taskbar is active (the Win-key hook only acts then).
+static BAR_ON: AtomicBool = AtomicBool::new(false);
+
+enum ActivePopup {
+    Start(StartMenu),
+    Overflow(Overflow),
+}
+
+impl ActivePopup {
+    fn popup(&self) -> &Popup {
+        match self {
+            ActivePopup::Start(m) => &m.popup,
+            ActivePopup::Overflow(o) => &o.popup,
+        }
+    }
+
+    fn hwnd(&self) -> HWND {
+        self.popup().hwnd
+    }
+}
+
+struct App {
+    hinstance: HINSTANCE,
+    cfg: Config,
+    gfx: Rc<Gfx>,
+    comp: Rc<Comp>,
+    wallpaper: Wallpaper,
+    bars: Bars,
+    catalog: Catalog,
+    popup: Option<ActivePopup>,
+    start_closed_at: Option<Instant>,
+    island: Option<Island>,
+    /// Desktop boxes and widgets (on the wallpaper layer).
+    desk: Option<crate::desk::Desk>,
+    /// Built-in YouTube Music panel (created on first use; kept so the music keeps playing).
+    music: Option<crate::musicpanel::MusicPanel>,
+    /// Live spectrum of the playing audio (island, desktop visualizer).
+    analyzer: crate::audio::Analyzer,
+    /// Desktop music visualizer (on the wallpaper layer), and whether it is animating.
+    viz: Option<crate::viz::Viz>,
+    viz_fast: bool,
+    /// Popups playing their exit fade.
+    closing: Vec<ActivePopup>,
+}
+
+impl App {
+    fn enable_bar(&mut self) {
+        if self.cfg.taskbar_autohide_backup.is_none() {
+            // Save the user's setting *before* touching it.
+            self.cfg.taskbar_autohide_backup = Some(bar::system_autohide());
+            self.cfg.save();
+        }
+        if let Err(e) = self.bars.enable(bar::Settings::from(&self.cfg.bar)) {
+            log!("bar failed: {e}");
+            self.disable_bar();
+            return;
+        }
+        BAR_ON.store(true, Ordering::Relaxed);
+    }
+
+    fn disable_bar(&mut self) {
+        BAR_ON.store(false, Ordering::Relaxed);
+        self.popup = None;
+        self.bars.disable();
+        if let Some(was_autohide) = self.cfg.taskbar_autohide_backup.take() {
+            bar::restore_system_taskbar(was_autohide);
+            self.cfg.save();
+        }
+    }
+
+    /// (Re)create everything that depends on Explorer windows or monitor layout.
+    fn rebuild(&mut self) {
+        self.wallpaper.rebuild();
+        if self.cfg.bar.enabled {
+            self.enable_bar();
+        }
+        self.set_island(self.cfg.island.enabled);
+        self.sync_desk();
+    }
+
+    /// Create / update / remove desktop boxes and widgets to match the config, and attach
+    /// them to the (possibly rebuilt) wallpaper windows.
+    fn sync_desk(&mut self) {
+        let want = self.cfg.desk.any();
+        let viz_on = !self.cfg.desk.visualizer_off;
+        self.wallpaper.set_overlay_wanted(want || viz_on);
+        self.attach_viz();
+        if !want {
+            self.desk = None;
+            return;
+        }
+        let look = bar::Settings::from(&self.cfg.bar).look();
+        match &mut self.desk {
+            Some(d) => {
+                d.set_config(self.cfg.desk.clone());
+                d.attach(self.wallpaper.screens());
+            }
+            None => {
+                let (_, scale) = primary_monitor();
+                let mut d = crate::desk::Desk::new(self.gfx.clone(), HOST.with(|h| h.get()), self.cfg.desk.clone(), look, scale);
+                d.attach(self.wallpaper.screens());
+                self.desk = Some(d);
+            }
+        }
+        // Keep the positions chosen for new cards.
+        self.save_desk();
+    }
+
+    /// Show / hide the YouTube Music panel (created on first use).
+    fn toggle_music(&mut self) {
+        if self.music.is_none() {
+            let (monitor, scale) = primary_monitor();
+            match crate::musicpanel::MusicPanel::new(self.hinstance, monitor, scale) {
+                Ok(m) => {
+                    m.show();
+                    self.music = Some(m);
+                }
+                Err(e) => log!("music panel failed: {e}"),
+            }
+            return;
+        }
+        if let Some(m) = &self.music {
+            m.toggle();
+        }
+    }
+
+    /// Create / attach / remove the desktop music visualizer (on the cards' monitor).
+    fn attach_viz(&mut self) {
+        let host = HOST.with(|h| h.get());
+        if self.cfg.desk.visualizer_off {
+            self.viz = None;
+            unsafe {
+                let _ = KillTimer(host, TIMER_VIZ);
+            }
+            return;
+        }
+        let screens = self.wallpaper.screens();
+        let monitors = crate::desk::ordered_monitors(screens.iter().map(|s| s.monitor).collect());
+        let target = monitors.get(self.cfg.desk.monitor).or(monitors.first()).copied();
+        let screen = target.and_then(|m| screens.iter().find(|s| s.monitor.left == m.left && s.monitor.top == m.top));
+        let (_, scale) = primary_monitor();
+        let viz = self.viz.get_or_insert_with(|| crate::viz::Viz::new(self.gfx.clone(), scale));
+        viz.attach(screen);
+        self.viz_fast = false;
+        unsafe {
+            SetTimer(host, TIMER_VIZ, 300, None);
+        }
+    }
+
+    /// Save desk changes made by the user (dragging, folding, closing from its menu).
+    fn save_desk(&mut self) {
+        let Some(d) = &mut self.desk else { return };
+        if !d.take_dirty() {
+            return;
+        }
+        self.cfg.desk = d.cfg.clone();
+        self.cfg.save();
+        if !self.cfg.desk.any() {
+            self.desk = None;
+            self.wallpaper.set_overlay_wanted(false);
+        }
+    }
+
+    /// Create (on the primary monitor) or remove the dynamic island.
+    fn set_island(&mut self, on: bool) {
+        self.island = None;
+        if !on {
+            return;
+        }
+        let (monitor, scale) = primary_monitor();
+        let look = bar::Settings::from(&self.cfg.bar).look();
+        match Island::new(&self.comp, self.hinstance, monitor, scale, look, self.analyzer.latest.clone()) {
+            Ok(i) => self.island = Some(i),
+            Err(e) => log!("island failed: {e}"),
+        }
+    }
+
+    fn apply_look(&mut self) {
+        let settings = bar::Settings::from(&self.cfg.bar);
+        self.bars.update_settings(settings);
+        if let Some(i) = &self.island {
+            i.set_look(settings.look());
+        }
+        if let Some(d) = &mut self.desk {
+            d.set_look(settings.look());
+        }
+    }
+}
+
+thread_local! {
+    static APP: RefCell<Option<App>> = const { RefCell::new(None) };
+    static HOST: std::cell::Cell<HWND> = const { std::cell::Cell::new(HWND(std::ptr::null_mut())) };
+    /// Explorer's taskbar window; a change means Explorer really restarted (as opposed to
+    /// the "TaskbarCreated" broadcast our own tray host sends to collect icons).
+    static EXPLORER: std::cell::Cell<HWND> = const { std::cell::Cell::new(HWND(std::ptr::null_mut())) };
+}
+
+fn with_app<R>(f: impl FnOnce(&mut App) -> R) -> Option<R> {
+    APP.with(|cell| cell.try_borrow_mut().ok().and_then(|mut g| g.as_mut().map(f)))
+}
+
+/// Messages for our bar windows are routed here so they can reach the shared app state.
+pub fn bar_event(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
+    match with_app(|a| a.bars.handle(hwnd, msg, wp, lp))? {
+        BarResult::Unhandled => None,
+        BarResult::Handled => Some(LRESULT(0)),
+        BarResult::ShowMenu => {
+            show_menu(HOST.with(|h| h.get()));
+            Some(LRESULT(0))
+        }
+        BarResult::StartMenu(bar_rect, scale) => {
+            open_start_menu(bar_rect, scale);
+            Some(LRESULT(0))
+        }
+        BarResult::TrayOverflow(anchor, scale) => {
+            open_tray_overflow(anchor, scale);
+            Some(LRESULT(0))
+        }
+        BarResult::TaskMenu(task) => {
+            crate::bar::task_menu(hwnd, task);
+            Some(LRESULT(0))
+        }
+    }
+}
+
+pub fn run() -> Result<()> {
+    unsafe {
+        let hinstance: HINSTANCE = GetModuleHandleW(PCWSTR::null())?.into();
+        let class = w!("MyDock.Host");
+        let wc = WNDCLASSW {
+            lpfnWndProc: Some(wndproc),
+            hInstance: hinstance,
+            lpszClassName: class,
+            hIcon: app_icon(GetSystemMetrics(SM_CXICON)),
+            ..Default::default()
+        };
+        if RegisterClassW(&wc) == 0 {
+            return Err(Error::from_win32());
+        }
+        // A hidden top-level window (not message-only) so we receive broadcasts such as
+        // WM_DISPLAYCHANGE and "TaskbarCreated".
+        let hwnd = CreateWindowExW(
+            WS_EX_TOOLWINDOW,
+            class,
+            w!("MyDock"),
+            WS_POPUP,
+            0,
+            0,
+            0,
+            0,
+            HWND::default(),
+            HMENU::default(),
+            hinstance,
+            None,
+        )?;
+        HOST.with(|h| h.set(hwnd));
+        EXPLORER.with(|e| e.set(bar::explorer_tray().unwrap_or_default()));
+        MSG_TASKBAR_CREATED.store(RegisterWindowMessageW(w!("TaskbarCreated")), Ordering::Relaxed);
+
+        let gfx = Rc::new(Gfx::new()?);
+        let cfg = Config::load();
+        let wallpaper = Wallpaper::new(hinstance, gfx.clone())?;
+        let comp = Rc::new(Comp::new(&gfx)?);
+        let bars = Bars::new(hinstance, gfx.clone(), comp.clone())?;
+        crate::popup::register(hinstance);
+        APP.with(|c| {
+            *c.borrow_mut() = Some(App {
+                hinstance,
+                cfg,
+                gfx,
+                comp,
+                wallpaper,
+                bars,
+                catalog: Catalog::new({
+                    let host = hwnd.0 as isize;
+                    move || {
+                        let _ = PostMessageW(HWND(host as *mut _), WM_ICONS, WPARAM(0), LPARAM(0));
+                    }
+                }),
+                popup: None,
+                start_closed_at: None,
+                island: None,
+                desk: None,
+                music: None,
+                analyzer: crate::audio::Analyzer::start(),
+                viz: None,
+                viz_fast: false,
+                closing: Vec::new(),
+            })
+        });
+
+        add_tray(hwnd);
+        with_app(|a| {
+            let path = a.cfg.wallpaper.clone();
+            a.wallpaper.set(path);
+            if a.cfg.bar.enabled {
+                a.enable_bar();
+            } else if a.cfg.taskbar_autohide_backup.is_some() {
+                // Previous run was killed while the system taskbar was hidden.
+                a.disable_bar();
+            }
+            crate::island::COMP.with(|c| *c.borrow_mut() = Some(a.comp.clone()));
+            // Fetch the user's Windows Start pins in the background so the menu opens ready,
+            // then preload icons a few seconds later.
+            a.catalog.request_pins();
+            SetTimer(hwnd, TIMER_WARM, 5000, None);
+            let on = a.cfg.island.enabled;
+            a.set_island(on);
+            a.sync_desk();
+        });
+
+        let hook = SetWinEventHook(
+            EVENT_SYSTEM_FOREGROUND,
+            EVENT_SYSTEM_FOREGROUND,
+            HMODULE::default(),
+            Some(on_foreground),
+            0,
+            0,
+            WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
+        );
+
+        let keys = SetWindowsHookExW(WH_KEYBOARD_LL, Some(keyboard_hook), hinstance, 0).ok();
+
+        let mut msg = MSG::default();
+        while GetMessageW(&mut msg, HWND::default(), 0, 0).as_bool() {
+            let _ = TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+
+        let _ = UnhookWinEvent(hook);
+        if let Some(k) = keys {
+            let _ = UnhookWindowsHookEx(k);
+        }
+    }
+    Ok(())
+}
+
+unsafe extern "system" fn on_foreground(
+    _hook: HWINEVENTHOOK,
+    _event: u32,
+    _hwnd: HWND,
+    _obj: i32,
+    _child: i32,
+    _thread: u32,
+    _time: u32,
+) {
+    with_app(|a| {
+        a.bars.keep_system_hidden();
+        a.bars.refresh(false);
+        a.bars.check_fullscreen();
+        a.bars.schedule_ime();
+        a.wallpaper.update_pause();
+        let App { island, comp, gfx, .. } = a;
+        if let Some(i) = island {
+            i.on_foreground(comp, gfx);
+        }
+    });
+}
+
+unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    if let Some(r) = crate::shellmenu::forward(msg, wp, lp) {
+        return r;
+    }
+    match msg {
+        crate::desk::WM_DESK_MOUSE => {
+            let pt = crate::desk::unpack(lp);
+            with_app(|a| {
+                if let Some(d) = &mut a.desk {
+                    d.mouse(wp.0 as u32, pt);
+                }
+                a.save_desk();
+            });
+            LRESULT(0)
+        }
+        crate::desk::WM_DESK_WHEEL => {
+            let pt = crate::desk::unpack(lp);
+            with_app(|a| a.desk.as_mut().map(|d| d.wheel(wp.0 as u16 as i16, pt)));
+            LRESULT(0)
+        }
+        crate::desk::WM_DESK_ICONS => {
+            with_app(|a| a.desk.as_mut().map(|d| d.icons_arrived()));
+            LRESULT(0)
+        }
+        crate::desk::WM_DESK_CHANGED => {
+            SetTimer(hwnd, crate::desk::TIMER_DESK_RESCAN, 600, None);
+            LRESULT(0)
+        }
+        WM_TIMER if wp.0 == TIMER_VIZ => {
+            with_app(|a| {
+                let spec = a.analyzer.snapshot();
+                let accent = a.island.as_ref().map(|i| i.accent());
+                let Some(v) = &mut a.viz else { return };
+                if let Some(c) = accent {
+                    v.set_accent(c);
+                }
+                let fast = v.tick(&spec);
+                if fast != a.viz_fast {
+                    a.viz_fast = fast;
+                    unsafe {
+                        SetTimer(hwnd, TIMER_VIZ, if fast { 33 } else { 300 }, None);
+                    }
+                }
+            });
+            LRESULT(0)
+        }
+        WM_TIMER if wp.0 == crate::desk::TIMER_DESK_TICK => {
+            with_app(|a| a.desk.as_mut().map(|d| d.tick()));
+            LRESULT(0)
+        }
+        WM_TIMER if wp.0 == crate::desk::TIMER_DESK_ANIM => {
+            with_app(|a| a.desk.as_mut().map(|d| d.finish_animation()));
+            LRESULT(0)
+        }
+        WM_TIMER if wp.0 == crate::desk::TIMER_DESK_RESCAN => {
+            let _ = KillTimer(hwnd, crate::desk::TIMER_DESK_RESCAN);
+            with_app(|a| a.desk.as_mut().map(|d| d.rescan()));
+            LRESULT(0)
+        }
+        WM_TRAY => {
+            let event = (lp.0 as u32) & 0xFFFF;
+            if event == WM_RBUTTONUP || event == WM_LBUTTONUP {
+                show_menu(hwnd);
+            }
+            LRESULT(0)
+        }
+        WM_TIMER if wp.0 == TIMER_REBUILD => {
+            let _ = KillTimer(hwnd, TIMER_REBUILD);
+            with_app(|a| a.rebuild());
+            LRESULT(0)
+        }
+        WM_CLOSE_POPUP => {
+            with_app(|a| {
+                if let Some(p) = a.popup.take() {
+                    if matches!(p, ActivePopup::Start(_)) {
+                        a.start_closed_at = Some(Instant::now());
+                    }
+                    p.popup().fade_out(&a.comp);
+                    a.closing.push(p);
+                    SetTimer(hwnd, TIMER_CLOSING, 140, None);
+                }
+            });
+            LRESULT(0)
+        }
+        WM_ICONS => {
+            SetTimer(hwnd, TIMER_ICONS, 60, None);
+            LRESULT(0)
+        }
+        WM_TIMER if wp.0 == TIMER_ICONS => {
+            let _ = KillTimer(hwnd, TIMER_ICONS);
+            with_app(|a| {
+                if a.catalog.accept_icons(&a.gfx) > 0 {
+                    if let Some(ActivePopup::Start(m)) = &mut a.popup {
+                        m.icons_arrived();
+                    }
+                }
+            });
+            LRESULT(0)
+        }
+        WM_TIMER if wp.0 == TIMER_WARM => {
+            let _ = KillTimer(hwnd, TIMER_WARM);
+            with_app(|a| {
+                a.catalog.refresh();
+                a.catalog.warm_icons();
+            });
+            LRESULT(0)
+        }
+        WM_TIMER if wp.0 == TIMER_CLOSING => {
+            let _ = KillTimer(hwnd, TIMER_CLOSING);
+            with_app(|a| a.closing.clear());
+            LRESULT(0)
+        }
+        WM_POWERBROADCAST => {
+            with_app(|a| a.wallpaper.update_pause());
+            LRESULT(1)
+        }
+        WM_MUSIC_TOGGLE => {
+            with_app(|a| a.toggle_music());
+            LRESULT(0)
+        }
+        WM_IME_CHECK => {
+            with_app(|a| a.bars.schedule_ime());
+            LRESULT(0)
+        }
+        WM_OPEN_START => {
+            // In a fullscreen game the bar is hidden: bring it up with the menu, like Windows.
+            with_app(|a| a.bars.reveal());
+            if let Some(Some((rect, s))) = with_app(|a| a.bars.bar_at_cursor()) {
+                open_start_menu(rect, s);
+            }
+            LRESULT(0)
+        }
+        WM_DISPLAYCHANGE => {
+            SetTimer(hwnd, TIMER_REBUILD, 500, None);
+            LRESULT(0)
+        }
+        WM_DESTROY => {
+            remove_tray(hwnd);
+            if let Some(mut app) = APP.with(|c| c.try_borrow_mut().ok().and_then(|mut g| g.take())) {
+                app.island = None;
+                app.popup = None;
+                app.wallpaper.set(None);
+                app.disable_bar(); // config keeps bar.enabled for next start
+            }
+            PostQuitMessage(0);
+            LRESULT(0)
+        }
+        m if m != 0 && m == MSG_TASKBAR_CREATED.load(Ordering::Relaxed) => {
+            add_tray(hwnd);
+            let explorer = bar::explorer_tray().unwrap_or_default();
+            if explorer != EXPLORER.with(|e| e.get()) {
+                // Explorer restarted: desktop windows and taskbar are all new.
+                log!("explorer restarted");
+                EXPLORER.with(|e| e.set(explorer));
+                SetTimer(hwnd, TIMER_REBUILD, 1500, None);
+            }
+            LRESULT(0)
+        }
+        _ => DefWindowProcW(hwnd, msg, wp, lp),
+    }
+}
+
+// ---------------------------------------------------------------------------------------
+// Tray icon & menu
+// ---------------------------------------------------------------------------------------
+
+fn tray_data(hwnd: HWND) -> NOTIFYICONDATAW {
+    NOTIFYICONDATAW {
+        cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
+        hWnd: hwnd,
+        uID: TRAY_ID,
+        ..Default::default()
+    }
+}
+
+fn add_tray(hwnd: HWND) {
+    unsafe {
+        let mut nid = tray_data(hwnd);
+        nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
+        nid.uCallbackMessage = WM_TRAY;
+        nid.hIcon = app_icon(GetSystemMetrics(SM_CXSMICON));
+        let tip: Vec<u16> = "MyDock".encode_utf16().collect();
+        nid.szTip[..tip.len()].copy_from_slice(&tip);
+        let _ = Shell_NotifyIconW(NIM_ADD, &nid);
+    }
+}
+
+/// MyDock's icon (resource 1) at `size` px; the system default if missing.
+pub fn app_icon(size: i32) -> HICON {
+    unsafe {
+        let module: HINSTANCE = GetModuleHandleW(PCWSTR::null()).map(Into::into).unwrap_or_default();
+        LoadImageW(module, PCWSTR(1 as *const u16), IMAGE_ICON, size, size, LR_DEFAULTCOLOR)
+            .map(|h| HICON(h.0))
+            .unwrap_or_else(|_| LoadIconW(HINSTANCE::default(), IDI_APPLICATION).unwrap_or_default())
+    }
+}
+
+fn remove_tray(hwnd: HWND) {
+    unsafe {
+        let _ = Shell_NotifyIconW(NIM_DELETE, &tray_data(hwnd));
+    }
+}
+
+fn show_menu(hwnd: HWND) {
+    let Some((has_wallpaper, bar_on, style, magnify, transparency, island_on, desk)) = with_app(|a| {
+        (a.cfg.wallpaper.is_some(), a.cfg.bar.enabled, a.cfg.bar.style, a.cfg.bar.magnify, a.cfg.bar.transparency, a.cfg.island.enabled, a.cfg.desk.clone())
+    }) else {
+        return;
+    };
+    let checked = |on: bool| if on { MF_STRING | MF_CHECKED } else { MF_STRING };
+    let cmd = unsafe {
+        let Ok(menu) = CreatePopupMenu() else { return };
+        let Ok(sub) = CreatePopupMenu() else { return };
+
+        let _ = AppendMenuW(menu, MF_STRING, ID_MUSIC, w!("YouTube Music"));
+        let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
+        let _ = AppendMenuW(menu, MF_STRING, ID_TASKMGR, w!("任务管理器"));
+        let _ = AppendMenuW(menu, MF_STRING, ID_TASKBAR_SETTINGS, w!("任务栏设置"));
+        let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
+        let _ = AppendMenuW(menu, MF_STRING, ID_PICK, w!("选择壁纸（图片 / 视频）…"));
+        let clear_flags = if has_wallpaper { MF_STRING } else { MF_STRING | MF_GRAYED };
+        let _ = AppendMenuW(menu, clear_flags, ID_CLEAR, w!("恢复系统壁纸"));
+        let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
+
+        let _ = AppendMenuW(menu, checked(bar_on), ID_BAR_TOGGLE, w!("使用 MyDock 任务栏"));
+        for (i, (s, label)) in BarStyle::ALL.iter().enumerate() {
+            let label = wide(label);
+            let _ = AppendMenuW(sub, checked(*s == style), ID_STYLE_BASE + i, PCWSTR(label.as_ptr()));
+        }
+        let _ = AppendMenuW(menu, MF_POPUP, sub.0 as usize, w!("任务栏样式"));
+        if let Ok(tsub) = CreatePopupMenu() {
+            for (i, (level, label)) in TRANSPARENCY_LEVELS.iter().enumerate() {
+                let label = wide(label);
+                let on = (transparency - level).abs() < 0.05;
+                let _ = AppendMenuW(tsub, checked(on), ID_TRANSPARENCY_BASE + i, PCWSTR(label.as_ptr()));
+            }
+            let _ = AppendMenuW(menu, MF_POPUP, tsub.0 as usize, w!("玻璃透明度"));
+        }
+        let _ = AppendMenuW(menu, checked(magnify), ID_MAGNIFY, w!("图标悬停放大"));
+        let _ = AppendMenuW(menu, checked(island_on), ID_ISLAND, w!("灵动岛"));
+        let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
+        let _ = AppendMenuW(menu, checked(desk.boxes), ID_DESK_BOXES, w!("桌面收纳（按类型自动整理）"));
+        if let Ok(wsub) = CreatePopupMenu() {
+            for (i, (id, label)) in crate::desk::WIDGETS.iter().enumerate() {
+                let label = wide(label);
+                let on = desk.widgets.iter().any(|w| w == id);
+                let _ = AppendMenuW(wsub, checked(on), ID_WIDGET_BASE + i, PCWSTR(label.as_ptr()));
+            }
+            let _ = AppendMenuW(menu, MF_POPUP, wsub.0 as usize, w!("桌面组件"));
+        }
+        let _ = AppendMenuW(menu, checked(!desk.visualizer_off), ID_VIZ, w!("桌面音乐律动"));
+        let monitors = crate::desk::ordered_monitors(crate::wallpaper::monitors());
+        if monitors.len() > 1 {
+            if let Ok(msub) = CreatePopupMenu() {
+                for (i, m) in monitors.iter().enumerate() {
+                    let label = if i == 0 {
+                        "主屏幕".to_string()
+                    } else {
+                        let side = if m.left >= monitors[0].right { "右侧" } else if m.right <= monitors[0].left { "左侧" } else if m.top >= monitors[0].bottom { "下方" } else { "上方" };
+                        format!("屏幕 {}（{side}）", i + 1)
+                    };
+                    let label = wide(label);
+                    let _ = AppendMenuW(msub, checked(desk.monitor == i), ID_DESK_SCREEN_BASE + i, PCWSTR(label.as_ptr()));
+                }
+                let _ = AppendMenuW(menu, MF_POPUP, msub.0 as usize, w!("收纳盒、组件和律动放在"));
+            }
+        }
+        let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
+        let _ = AppendMenuW(menu, checked(crate::autostart::is_enabled()), ID_AUTOSTART, w!("开机自动启动"));
+        let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
+        let _ = AppendMenuW(menu, MF_STRING, ID_EXIT, w!("退出 MyDock"));
+
+        let mut pt = POINT::default();
+        let _ = GetCursorPos(&mut pt);
+        let _ = SetForegroundWindow(hwnd);
+        let cmd = TrackPopupMenu(
+            menu,
+            TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_BOTTOMALIGN,
+            pt.x,
+            pt.y,
+            0,
+            hwnd,
+            None,
+        );
+        let _ = DestroyMenu(menu); // also destroys the submenu
+        let _ = PostMessageW(hwnd, WM_NULL, WPARAM(0), LPARAM(0));
+        cmd.0 as usize
+    };
+    handle_command(hwnd, cmd);
+}
+
+fn handle_command(hwnd: HWND, cmd: usize) {
+    match cmd {
+        ID_TASKMGR => {
+            let _ = std::process::Command::new("taskmgr.exe").spawn();
+        }
+        ID_TASKBAR_SETTINGS => unsafe {
+            let _ = windows::Win32::UI::Shell::ShellExecuteW(HWND::default(), w!("open"), w!("ms-settings:taskbar"), PCWSTR::null(), PCWSTR::null(), SW_SHOWNORMAL);
+        },
+        ID_PICK => {
+            // No borrow is held while the modal dialog runs.
+            if let Some(path) = pick_image(hwnd) {
+                with_app(|a| {
+                    a.cfg.wallpaper = Some(path.clone());
+                    a.cfg.save();
+                    a.wallpaper.set(Some(path));
+                    a.sync_desk();
+                });
+            }
+        }
+        ID_CLEAR => {
+            with_app(|a| {
+                a.cfg.wallpaper = None;
+                a.cfg.save();
+                a.wallpaper.set(None);
+                a.sync_desk();
+            });
+        }
+        ID_BAR_TOGGLE => {
+            with_app(|a| {
+                a.cfg.bar.enabled = !a.cfg.bar.enabled;
+                a.cfg.save();
+                if a.cfg.bar.enabled {
+                    a.enable_bar();
+                } else {
+                    a.disable_bar();
+                }
+            });
+        }
+        ID_MAGNIFY => {
+            with_app(|a| {
+                a.cfg.bar.magnify = !a.cfg.bar.magnify;
+                a.cfg.save();
+                a.bars.update_settings(bar::Settings::from(&a.cfg.bar));
+            });
+        }
+        ID_AUTOSTART => crate::autostart::set_enabled(!crate::autostart::is_enabled()),
+        c if (ID_DESK_SCREEN_BASE..ID_DESK_SCREEN_BASE + 8).contains(&c) => {
+            let index = c - ID_DESK_SCREEN_BASE;
+            with_app(|a| {
+                a.cfg.desk.monitor = index;
+                a.cfg.desk.positions.clear();
+                if let Some(d) = &mut a.desk {
+                    d.move_to_monitor(index);
+                }
+                a.save_desk();
+                a.cfg.save();
+                a.attach_viz();
+            });
+        }
+        ID_MUSIC => {
+            with_app(|a| a.toggle_music());
+        }
+        ID_VIZ => {
+            with_app(|a| {
+                a.cfg.desk.visualizer_off = !a.cfg.desk.visualizer_off;
+                a.cfg.save();
+                a.sync_desk();
+            });
+        }
+        ID_DESK_BOXES => {
+            with_app(|a| {
+                a.cfg.desk.boxes = !a.cfg.desk.boxes;
+                a.cfg.save();
+                a.sync_desk();
+            });
+        }
+        c if (ID_WIDGET_BASE..ID_WIDGET_BASE + crate::desk::WIDGETS.len()).contains(&c) => {
+            let id = crate::desk::WIDGETS[c - ID_WIDGET_BASE].0.to_string();
+            with_app(|a| {
+                let w = &mut a.cfg.desk.widgets;
+                if w.contains(&id) {
+                    w.retain(|x| *x != id);
+                } else {
+                    w.push(id);
+                }
+                a.cfg.save();
+                a.sync_desk();
+            });
+        }
+        ID_ISLAND => {
+            with_app(|a| {
+                a.cfg.island.enabled = !a.cfg.island.enabled;
+                a.cfg.save();
+                let on = a.cfg.island.enabled;
+                a.set_island(on);
+            });
+        }
+        ID_EXIT => unsafe {
+            let _ = DestroyWindow(hwnd);
+        },
+        c if (ID_TRANSPARENCY_BASE..ID_TRANSPARENCY_BASE + TRANSPARENCY_LEVELS.len()).contains(&c) => {
+            let level = TRANSPARENCY_LEVELS[c - ID_TRANSPARENCY_BASE].0;
+            with_app(|a| {
+                a.cfg.bar.transparency = level;
+                a.cfg.save();
+                a.apply_look();
+            });
+        }
+        c if (ID_STYLE_BASE..ID_STYLE_BASE + BarStyle::ALL.len()).contains(&c) => {
+            let style = BarStyle::ALL[c - ID_STYLE_BASE].0;
+            with_app(|a| {
+                a.cfg.bar.style = style;
+                a.cfg.save();
+                a.apply_look();
+            });
+        }
+        _ => {}
+    }
+}
+
+fn pick_image(owner: HWND) -> Option<PathBuf> {
+    // Filter is a sequence of null-separated pairs, terminated by a double null.
+    let filter: Vec<u16> = "图片和视频\0*.jpg;*.jpeg;*.png;*.bmp;*.gif;*.webp;*.heic;*.jxr;*.tif;*.tiff;*.mp4;*.m4v;*.mkv;*.webm;*.mov;*.avi;*.wmv\0图片\0*.jpg;*.jpeg;*.png;*.bmp;*.gif;*.webp;*.heic;*.jxr;*.tif;*.tiff\0视频\0*.mp4;*.m4v;*.mkv;*.webm;*.mov;*.avi;*.wmv\0所有文件\0*.*\0\0"
+        .encode_utf16()
+        .collect();
+    let mut buf = vec![0u16; 4096];
+    let mut ofn = OPENFILENAMEW {
+        lStructSize: std::mem::size_of::<OPENFILENAMEW>() as u32,
+        hwndOwner: owner,
+        lpstrFilter: PCWSTR(filter.as_ptr()),
+        lpstrFile: PWSTR(buf.as_mut_ptr()),
+        nMaxFile: buf.len() as u32,
+        lpstrTitle: w!("选择壁纸"),
+        Flags: OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_EXPLORER | OFN_NOCHANGEDIR,
+        ..Default::default()
+    };
+    unsafe {
+        if !GetOpenFileNameW(&mut ofn).as_bool() {
+            return None;
+        }
+    }
+    let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+    Some(PathBuf::from(OsString::from_wide(&buf[..len])))
+}
+
+fn open_start_menu(bar: RECT, scale: f32) {
+    with_app(|a| {
+        // Clicking the start button while the menu is open: the click first deactivates
+        // (closes) the menu — don't immediately reopen it.
+        if matches!(a.popup, Some(ActivePopup::Start(_))) || a.start_closed_at.is_some_and(|t| t.elapsed().as_millis() < 350) {
+            a.popup = None;
+            a.start_closed_at = None;
+            return;
+        }
+        a.catalog.refresh();
+        let rect = startmenu::rect_for(bar, scale);
+        match Popup::new(&a.comp, a.hinstance, rect, scale, a.bars.look(), startmenu::radius()) {
+            Ok(popup) => {
+                match StartMenu::new(popup, a.comp.clone(), &mut a.catalog) {
+                    Ok(menu) => {
+                        menu.draw(&a.gfx);
+                        a.popup = Some(ActivePopup::Start(menu));
+                    }
+                    Err(e) => log!("start menu failed: {e}"),
+                }
+            }
+            Err(e) => log!("start menu failed: {e}"),
+        }
+    });
+}
+
+fn open_tray_overflow(anchor: POINT, scale: f32) {
+    with_app(|a| {
+        if matches!(a.popup, Some(ActivePopup::Overflow(_))) {
+            a.popup = None;
+            return;
+        }
+        let (_, hidden) = bar::tray_partition();
+        if hidden.is_empty() {
+            return;
+        }
+        let rect = crate::overflow::rect_for(anchor, hidden.len(), scale);
+        match Popup::new(&a.comp, a.hinstance, rect, scale, a.bars.look(), 12.0) {
+            Ok(popup) => {
+                let o = Overflow::new(popup, hidden);
+                o.draw(&a.gfx);
+                a.popup = Some(ActivePopup::Overflow(o));
+            }
+            Err(e) => log!("overflow failed: {e}"),
+        }
+    });
+}
+
+fn post_close_popup() {
+    unsafe {
+        let _ = PostMessageW(HOST.with(|h| h.get()), WM_CLOSE_POPUP, WPARAM(0), LPARAM(0));
+    }
+}
+
+/// Input for our popup windows.
+pub fn popup_event(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
+    let pos = || ((lp.0 & 0xFFFF) as i16 as f32, ((lp.0 >> 16) & 0xFFFF) as i16 as f32);
+    match msg {
+        WM_ACTIVATE => {
+            if (wp.0 & 0xFFFF) as u32 == WA_INACTIVE {
+                post_close_popup();
+            }
+            None
+        }
+        WM_MOUSEACTIVATE => Some(LRESULT(MA_ACTIVATE as isize)),
+        // Text cursor over the start menu's search field.
+        WM_SETCURSOR if (lp.0 & 0xFFFF) as u32 == HTCLIENT => {
+            let mut pt = POINT::default();
+            unsafe {
+                let _ = GetCursorPos(&mut pt);
+                let _ = windows::Win32::Graphics::Gdi::ScreenToClient(hwnd, &mut pt);
+            }
+            let text = with_app(|a| match &a.popup {
+                Some(ActivePopup::Start(m)) if m.popup.hwnd == hwnd => m.wants_text_cursor(pt.x as f32, pt.y as f32),
+                _ => false,
+            })
+            .unwrap_or(false);
+            unsafe {
+                if let Ok(c) = LoadCursorW(HINSTANCE::default(), if text { IDC_IBEAM } else { IDC_ARROW }) {
+                    SetCursor(c);
+                }
+            }
+            Some(LRESULT(1))
+        }
+        WM_MOUSEMOVE | WM_LBUTTONUP | WM_RBUTTONUP | WM_MOUSEWHEEL | WM_CHAR | WM_KEYDOWN | WM_TIMER => {
+            let mut power = false;
+            let mut app_menu: Option<crate::apps::AppEntry> = None;
+            let handled = with_app(|a| {
+                let App { popup, gfx, catalog, .. } = a;
+                let Some(p) = popup.as_mut() else { return };
+                if p.hwnd() != hwnd {
+                    return;
+                }
+                match p {
+                    ActivePopup::Start(m) => {
+                        let action = match msg {
+                            WM_MOUSEMOVE => {
+                                let (x, y) = pos();
+                                m.on_mouse_move(x, y)
+                            }
+                            WM_LBUTTONUP => {
+                                let (x, y) = pos();
+                                m.on_click(x, y, catalog)
+                            }
+                            WM_RBUTTONUP => {
+                                let (x, y) = pos();
+                                m.on_right_click(x, y)
+                            }
+                            WM_MOUSEWHEEL => m.on_wheel((wp.0 >> 16) as u16 as i16),
+                            WM_CHAR => char::from_u32(wp.0 as u32).map(|c| m.on_char(c, catalog)).unwrap_or(startmenu::Action::Nothing),
+                            WM_KEYDOWN if wp.0 as u16 == 0x1B => startmenu::Action::Close,
+                            WM_TIMER if wp.0 == startmenu::TIMER_ROWS => {
+                                m.tick(gfx, catalog);
+                                startmenu::Action::Nothing
+                            }
+                            _ => startmenu::Action::Nothing,
+                        };
+                        match action {
+                            startmenu::Action::Redraw => m.draw(gfx),
+                            startmenu::Action::Close => post_close_popup(),
+                            startmenu::Action::PowerMenu => power = true,
+                            startmenu::Action::AppMenu(e) => app_menu = Some(e),
+                            startmenu::Action::Nothing => {}
+                        }
+                    }
+                    ActivePopup::Overflow(o) => match msg {
+                        WM_MOUSEMOVE => {
+                            let (x, y) = pos();
+                            if o.on_mouse_move(x, y) {
+                                o.draw(gfx);
+                            }
+                        }
+                        WM_LBUTTONUP | WM_RBUTTONUP => {
+                            let (x, y) = pos();
+                            let mut pt = POINT::default();
+                            unsafe {
+                                let _ = GetCursorPos(&mut pt);
+                            }
+                            if o.on_click(x, y, msg == WM_RBUTTONUP, pt) {
+                                post_close_popup();
+                            }
+                        }
+                        WM_KEYDOWN if wp.0 as u16 == 0x1B => post_close_popup(),
+                        _ => {}
+                    },
+                }
+            });
+            if power {
+                show_power_menu(hwnd);
+            }
+            if let Some(entry) = app_menu {
+                show_app_menu(hwnd, &entry);
+            }
+            handled.map(|_| LRESULT(0))
+        }
+        _ => None,
+    }
+}
+
+/// Right-click menu for an app in the start menu.
+/// Right-click on an app in the start menu: the system's own menu (Pin to Start, Open file
+/// location, Run as administrator, Uninstall, Properties…).
+fn show_app_menu(owner: HWND, entry: &crate::apps::AppEntry) {
+    let mut pt = POINT::default();
+    unsafe {
+        let _ = GetCursorPos(&mut pt);
+    }
+    if crate::shellmenu::show(owner, &entry.parsing_name(), pt, false) {
+        post_close_popup();
+    }
+}
+
+const PWR_LOCK: usize = 1;
+const PWR_SLEEP: usize = 2;
+const PWR_SIGNOUT: usize = 3;
+const PWR_RESTART: usize = 4;
+const PWR_SHUTDOWN: usize = 5;
+
+fn show_power_menu(owner: HWND) {
+    let cmd = unsafe {
+        let Ok(menu) = CreatePopupMenu() else { return };
+        let _ = AppendMenuW(menu, MF_STRING, PWR_LOCK, w!("锁定"));
+        let _ = AppendMenuW(menu, MF_STRING, PWR_SLEEP, w!("睡眠"));
+        let _ = AppendMenuW(menu, MF_STRING, PWR_SIGNOUT, w!("注销"));
+        let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
+        let _ = AppendMenuW(menu, MF_STRING, PWR_RESTART, w!("重启"));
+        let _ = AppendMenuW(menu, MF_STRING, PWR_SHUTDOWN, w!("关机"));
+        let mut pt = POINT::default();
+        let _ = GetCursorPos(&mut pt);
+        let cmd = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_BOTTOMALIGN | TPM_RIGHTALIGN, pt.x, pt.y, 0, owner, None);
+        let _ = DestroyMenu(menu);
+        cmd.0 as usize
+    };
+    if cmd == 0 {
+        return;
+    }
+    post_close_popup();
+    let run = |args: &[&str]| {
+        let _ = std::process::Command::new("shutdown.exe").args(args).spawn();
+    };
+    unsafe {
+        match cmd {
+            PWR_LOCK => {
+                let _ = windows::Win32::System::Shutdown::LockWorkStation();
+            }
+            PWR_SLEEP => {
+                let _ = windows::Win32::System::Power::SetSuspendState(false, false, false);
+            }
+            PWR_SIGNOUT => run(&["/l"]),
+            PWR_RESTART => run(&["/r", "/t", "0"]),
+            PWR_SHUTDOWN => run(&["/s", "/t", "0"]),
+            _ => {}
+        }
+    }
+}
+
+/// Low-level keyboard hook: a Win key pressed and released on its own opens our start menu
+/// instead of Windows'. Win+<key> shortcuts are untouched.
+unsafe extern "system" fn keyboard_hook(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    use std::cell::Cell;
+    use windows::Win32::UI::Input::KeyboardAndMouse::*;
+    thread_local! {
+        static WIN_DOWN: Cell<bool> = const { Cell::new(false) };
+        static COMBO: Cell<bool> = const { Cell::new(false) };
+    }
+    if code >= 0 && BAR_ON.load(Ordering::Relaxed) {
+        let k = &*(lp.0 as *const KBDLLHOOKSTRUCT);
+        let injected = k.flags.0 & LLKHF_INJECTED.0 != 0;
+        let is_win = k.vkCode == VK_LWIN.0 as u32 || k.vkCode == VK_RWIN.0 as u32;
+        let down = wp.0 as u32 == WM_KEYDOWN || wp.0 as u32 == WM_SYSKEYDOWN;
+        if !injected {
+            if is_win && down {
+                if !WIN_DOWN.with(|w| w.get()) {
+                    WIN_DOWN.with(|w| w.set(true));
+                    COMBO.with(|c| c.set(false));
+                }
+            } else if is_win {
+                if WIN_DOWN.with(|w| w.get()) && !COMBO.with(|c| c.get()) {
+                    // A dummy key makes Windows see "Win+<something>", so its own Start
+                    // menu stays closed; the Win key-up then passes through normally.
+                    let dummy = |up: bool| INPUT {
+                        r#type: INPUT_KEYBOARD,
+                        Anonymous: INPUT_0 {
+                            ki: KEYBDINPUT {
+                                wVk: VIRTUAL_KEY(0xE8),
+                                dwFlags: if up { KEYEVENTF_KEYUP } else { KEYBD_EVENT_FLAGS(0) },
+                                ..Default::default()
+                            },
+                        },
+                    };
+                    SendInput(&[dummy(false), dummy(true)], std::mem::size_of::<INPUT>() as i32);
+                    let _ = PostMessageW(HOST.with(|h| h.get()), WM_OPEN_START, WPARAM(0), LPARAM(0));
+                }
+                WIN_DOWN.with(|w| w.set(false));
+            } else if down && WIN_DOWN.with(|w| w.get()) {
+                COMBO.with(|c| c.set(true));
+            }
+            // Keys that switch the input method or its mode: Shift, Ctrl/Win+Space, Caps Lock.
+            let vk = k.vkCode;
+            let toggles = vk == VK_LSHIFT.0 as u32 || vk == VK_RSHIFT.0 as u32 || vk == VK_SHIFT.0 as u32 || vk == VK_SPACE.0 as u32 || vk == VK_CAPITAL.0 as u32;
+            if !down && toggles {
+                let _ = PostMessageW(HOST.with(|h| h.get()), WM_IME_CHECK, WPARAM(0), LPARAM(0));
+            }
+        }
+    }
+    CallNextHookEx(HHOOK::default(), code, wp, lp)
+}
+
+/// Ask the host to show / hide the YouTube Music panel (from the island etc.).
+pub fn post_music_toggle() {
+    unsafe {
+        let _ = PostMessageW(HOST.with(|h| h.get()), WM_MUSIC_TOGGLE, WPARAM(0), LPARAM(0));
+    }
+}
+
+/// Messages for the wallpaper windows (video ready).
+pub fn wallpaper_event(msg: u32) -> bool {
+    with_app(|a| {
+        let handled = a.wallpaper.handle(msg);
+        // The video background is now available for the cards' frosted glass.
+        if handled {
+            let screens = a.wallpaper.screens();
+            if let Some(d) = &mut a.desk {
+                d.attach(screens);
+            }
+        }
+        handled
+    })
+    .unwrap_or(false)
+}
+
+/// Messages for the island window.
+pub fn island_event(msg: u32, wp: WPARAM, lp: LPARAM) -> bool {
+    with_app(|a| {
+        let App { island, comp, gfx, .. } = a;
+        island.as_mut().map(|i| i.handle(comp, gfx, msg, wp, lp)).unwrap_or(false)
+    })
+    .unwrap_or(false)
+}
+
+/// Primary monitor rect and its DPI scale.
+fn primary_monitor() -> (RECT, f32) {
+    use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MonitorFromPoint, MONITORINFO, MONITOR_DEFAULTTOPRIMARY};
+    use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
+    unsafe {
+        let mon = MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY);
+        let mut info = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
+        let _ = GetMonitorInfoW(mon, &mut info);
+        let (mut dx, mut dy) = (96u32, 96u32);
+        let _ = GetDpiForMonitor(mon, MDT_EFFECTIVE_DPI, &mut dx, &mut dy);
+        (info.rcMonitor, dx as f32 / 96.0)
+    }
+}

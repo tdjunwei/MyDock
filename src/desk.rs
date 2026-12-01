@@ -1,0 +1,1859 @@
+//! Desktop boxes (Fences-style) and widgets, drawn on the wallpaper layer.
+//!
+//! * Boxes group the desktop's items by type (应用 / 文件夹 / 文档 / 图片 / 媒体 / 压缩包 / 其他).
+//!   Nothing is moved: a box is a view of the Desktop folders; the desktop icon view is just
+//!   hidden while boxes are on (shown again when they are turned off, or by Explorer restarting).
+//!   Double-click opens an item, right-click gives its system menu, the header drags the box
+//!   and a click on it folds the box; the wheel scrolls.
+//! * Widgets: clock, month calendar, system monitor (CPU / memory / disk).
+//!
+//! Cards live in the wallpaper windows' DirectComposition trees, so they stay under every
+//! window and survive "Show desktop". Their frosted glass is a blurred copy of the actual
+//! background (image or video) behind them, plus the shared material tint and glass rim. The
+//! desktop gets no clicks for them, so a low-level mouse hook routes the mouse to us — only
+//! while the pointer is over a card on the desktop itself.
+
+use std::cell::{Cell, RefCell};
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::time::Instant;
+
+use windows::core::{w, Interface, Result, HSTRING, PCWSTR};
+use windows::Foundation::Numerics::Matrix3x2;
+use windows::Win32::Foundation::*;
+use windows::Win32::Graphics::Direct2D::Common::*;
+use windows::Win32::Graphics::Direct2D::*;
+use windows::Win32::Graphics::DirectComposition::*;
+use windows::Win32::Graphics::DirectWrite::*;
+use windows::Win32::Graphics::Dxgi::Common::{DXGI_ALPHA_MODE_PREMULTIPLIED, DXGI_FORMAT_B8G8R8A8_UNORM};
+use windows::Win32::Storage::FileSystem::*;
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::SystemInformation::{GetLocalTime, GlobalMemoryStatusEx, MEMORYSTATUSEX};
+use windows::Win32::System::Threading::{GetSystemTimes, WaitForMultipleObjects};
+use windows::Win32::UI::Shell::*;
+use windows::Win32::UI::WindowsAndMessaging::*;
+
+use crate::comp::{Look, Material};
+use crate::config::DeskConfig;
+use crate::gfx::Gfx;
+use crate::iconloader::{IconLoader, Source, ICON_PX};
+use crate::util::log;
+use crate::wallpaper::DeskScreen;
+
+/// Mouse event routed from the hook: wParam = message, lParam = packed screen point.
+pub const WM_DESK_MOUSE: u32 = WM_APP + 60;
+/// Wheel routed from the hook: wParam = delta, lParam = packed screen point.
+pub const WM_DESK_WHEEL: u32 = WM_APP + 61;
+/// Background icon decodes are ready.
+pub const WM_DESK_ICONS: u32 = WM_APP + 62;
+/// A Desktop folder changed.
+pub const WM_DESK_CHANGED: u32 = WM_APP + 63;
+/// Host timers.
+pub const TIMER_DESK_TICK: usize = 8;
+pub const TIMER_DESK_RESCAN: usize = 9;
+/// Fold / unfold animation finished: settle final sizes.
+pub const TIMER_DESK_ANIM: usize = 10;
+/// Fold / unfold animation length.
+const ANIM_MS: f32 = 240.0;
+/// Hover highlight glide length.
+const GLIDE_MS: f32 = 120.0;
+
+pub const WIDGETS: [(&str, &str); 3] = [("clock", "时钟"), ("calendar", "日历"), ("system", "系统监控")];
+
+// Layout in DIPs.
+const HEADER: f32 = 36.0;
+const PAD: f32 = 10.0;
+const CELL_W: f32 = 80.0;
+const CELL_H: f32 = 86.0;
+const ICON: f32 = 40.0;
+const COLS: f32 = 4.0;
+const MAX_ROWS: f32 = 3.0;
+const RADIUS: f32 = 16.0;
+const WIDGET_W: f32 = 280.0;
+const GAP: f32 = 18.0;
+const MARGIN: f32 = 24.0;
+/// Height of one system-monitor row (label + bar).
+const SYS_ROW: f32 = 46.0;
+/// Shadow reach around a card.
+const SHADOW: f32 = 18.0;
+/// Drag snapping distance.
+const SNAP: f32 = 12.0;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Cat {
+    /// This PC, Recycle Bin… (virtual shell items).
+    System,
+    Apps,
+    Folders,
+    Docs,
+    Images,
+    Media,
+    Archives,
+    Other,
+}
+
+impl Cat {
+    const ALL: [Cat; 8] = [Cat::System, Cat::Apps, Cat::Folders, Cat::Docs, Cat::Images, Cat::Media, Cat::Archives, Cat::Other];
+
+    fn name(self) -> &'static str {
+        match self {
+            Cat::System => "系统",
+            Cat::Apps => "应用",
+            Cat::Folders => "文件夹",
+            Cat::Docs => "文档",
+            Cat::Images => "图片",
+            Cat::Media => "媒体",
+            Cat::Archives => "压缩包",
+            Cat::Other => "其他",
+        }
+    }
+
+    fn of(path: &Path, is_dir: bool) -> Cat {
+        if is_dir {
+            return Cat::Folders;
+        }
+        let ext = path.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
+        match ext.as_str() {
+            "lnk" | "exe" | "appref-ms" | "url" => Cat::Apps,
+            "pdf" | "doc" | "docx" | "xls" | "xlsx" | "ppt" | "pptx" | "txt" | "md" | "rtf" | "csv" | "odt" | "ods" | "odp" | "json" | "xml" | "log" => Cat::Docs,
+            "jpg" | "jpeg" | "png" | "gif" | "bmp" | "webp" | "heic" | "svg" | "psd" | "tif" | "tiff" | "ico" | "jxr" => Cat::Images,
+            "mp4" | "mkv" | "mov" | "avi" | "wmv" | "webm" | "mp3" | "flac" | "wav" | "m4a" | "aac" | "ogg" => Cat::Media,
+            "zip" | "rar" | "7z" | "tar" | "gz" | "iso" | "xz" | "bz2" => Cat::Archives,
+            _ => Cat::Other,
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Kind {
+    Box(Cat),
+    Clock,
+    Calendar,
+    System,
+}
+
+impl Kind {
+    fn id(self) -> String {
+        match self {
+            Kind::Box(c) => format!("box:{}", c.name()),
+            Kind::Clock => "clock".into(),
+            Kind::Calendar => "calendar".into(),
+            Kind::System => "system".into(),
+        }
+    }
+}
+
+struct Item {
+    name: String,
+    /// File path, or a shell parsing name ("shell:::{CLSID}") for system items.
+    path: PathBuf,
+    key: String,
+    cat: Cat,
+}
+
+/// The visuals of a card on its monitor's overlay.
+struct View {
+    screen: usize,
+    /// Soft shadow under the card (a pre-blurred rounded rect, redrawn on resize).
+    shadow: IDCompositionVisual2,
+    shadow_surface: Option<IDCompositionSurface>,
+    shadow_size: (u32, u32),
+    root: IDCompositionVisual2,
+    clip: IDCompositionRectangleClip,
+    /// Blurred copy of the background behind the card: (blur host, shift, shift clip).
+    /// `shift` is offset by minus the card position so the copy lines up with the real
+    /// background; it moves opposite to the card while the card animates.
+    copy: Option<(IDCompositionVisual2, IDCompositionVisual2, IDCompositionRectangleClip)>,
+    /// Hover highlight (one cell, glides between items).
+    hl: IDCompositionVisual2,
+    hl_surface: Option<IDCompositionSurface>,
+    hl_pos: (f32, f32),
+    hl_on: bool,
+    fg: IDCompositionVisual2,
+    surface: Option<IDCompositionSurface>,
+    size: (u32, u32),
+}
+
+struct Card {
+    kind: Kind,
+    /// Screen position (physical px) and size.
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+    scroll: f32,
+    collapsed: bool,
+    /// Box contents (indices into `Desk::items`).
+    items: Vec<usize>,
+    view: Option<View>,
+}
+
+/// What the pointer is over inside a card.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Part {
+    /// Box header, or anywhere on a widget.
+    Header,
+    /// A box item (index into the card's items).
+    Item(usize),
+    /// Gaps / empty space in a box body.
+    Body,
+}
+
+struct Drag {
+    card: usize,
+    from: POINT,
+    origin: (i32, i32),
+    moved: bool,
+}
+
+thread_local! {
+    static HIT: RefCell<Vec<RECT>> = const { RefCell::new(Vec::new()) };
+    static HOOK_HOST: Cell<isize> = const { Cell::new(0) };
+    /// A press/drag is in progress: route every mouse event to us.
+    static CAPTURE: Cell<bool> = const { Cell::new(false) };
+    /// Something is hovered: keep sending moves so we notice leaving.
+    static HOVERING: Cell<bool> = const { Cell::new(false) };
+}
+
+pub struct Desk {
+    gfx: Rc<Gfx>,
+    host: HWND,
+    s: f32,
+    look: Look,
+    pub cfg: DeskConfig,
+    dirty: bool,
+    screens: Vec<DeskScreen>,
+    /// Per screen: the wallpaper image pre-blurred at reduced size, and the scale from
+    /// monitor pixels to it. Cards paint their frosted glass from it (anti-aliased corners).
+    backdrops: Vec<Option<(ID2D1Bitmap1, f32)>>,
+    items: Vec<Item>,
+    cards: Vec<Card>,
+    loader: IconLoader,
+    icons: HashMap<String, Option<ID2D1Bitmap>>,
+    requested: HashSet<String>,
+    hover: Option<(usize, Part)>,
+    selected: Option<(usize, usize)>,
+    drag: Option<Drag>,
+    press: Option<(usize, Option<usize>)>,
+    last_click: Option<(usize, usize, Instant)>,
+    cpu_last: Option<(u64, u64)>,
+    cpu: f32,
+    /// Last seen Recycle Bin state (full?), to refresh its icon.
+    bin_full: Option<bool>,
+    minute: (u16, u16),
+    ticks: u32,
+    icons_hidden: Option<HWND>,
+    stop: Arc<AtomicBool>,
+    hook: HHOOK,
+}
+
+impl Desk {
+    pub fn new(gfx: Rc<Gfx>, host: HWND, cfg: DeskConfig, look: Look, s: f32) -> Self {
+        let notify_host = host.0 as isize;
+        let loader = IconLoader::start(move || unsafe {
+            let _ = PostMessageW(HWND(notify_host as *mut _), WM_DESK_ICONS, WPARAM(0), LPARAM(0));
+        });
+        HOOK_HOST.with(|h| h.set(host.0 as isize));
+        let hook = unsafe {
+            let module: HINSTANCE = GetModuleHandleW(PCWSTR::null()).map(Into::into).unwrap_or_default();
+            SetWindowsHookExW(WH_MOUSE_LL, Some(mouse_hook), module, 0).unwrap_or_default()
+        };
+        let stop = Arc::new(AtomicBool::new(false));
+        watch_desktop(host, stop.clone());
+        unsafe {
+            SetTimer(host, TIMER_DESK_TICK, 1000, None);
+        }
+        let mut desk = Self {
+            gfx,
+            host,
+            s,
+            look,
+            cfg,
+            dirty: false,
+            screens: Vec::new(),
+            backdrops: Vec::new(),
+            items: Vec::new(),
+            cards: Vec::new(),
+            loader,
+            icons: HashMap::new(),
+            requested: HashSet::new(),
+            hover: None,
+            selected: None,
+            drag: None,
+            press: None,
+            last_click: None,
+            cpu_last: None,
+            cpu: 0.0,
+            bin_full: None,
+            minute: (99, 99),
+            ticks: 0,
+            icons_hidden: None,
+            stop,
+            hook,
+        };
+        desk.sample_cpu();
+        desk.scan();
+        desk.build_cards();
+        desk
+    }
+
+    /// Move every card to monitor `index` (menu order), laid out afresh.
+    pub fn move_to_monitor(&mut self, index: usize) {
+        self.cfg.monitor = index;
+        self.cfg.positions.clear();
+        for card in &mut self.cards {
+            card.x = i32::MIN;
+        }
+        self.dirty = true;
+        self.refresh_all();
+    }
+
+    /// Whether the config changed (positions, folding…); clears the flag.
+    pub fn take_dirty(&mut self) -> bool {
+        std::mem::take(&mut self.dirty)
+    }
+
+    /// (Re)attach to the wallpaper windows (after the wallpaper was rebuilt).
+    pub fn attach(&mut self, screens: Vec<DeskScreen>) {
+        // Take the old visuals out of the old overlays (the windows may still exist: leaving
+        // them would leave frozen copies of the cards behind the new ones).
+        let old: Vec<Option<View>> = self.cards.iter_mut().map(|c| c.view.take()).collect();
+        for v in old {
+            self.drop_view(v);
+        }
+        self.commit();
+        self.screens = screens;
+        self.backdrops = (0..self.screens.len()).map(|i| self.make_backdrop(i)).collect();
+        self.refresh_all();
+        log!(
+            "desk: {} card(s) on {} screen(s), background: {:?}, items: {}",
+            self.cards.len(),
+            self.screens.len(),
+            self.screens.iter().map(|s| s.background.is_some()).collect::<Vec<_>>(),
+            self.items.len()
+        );
+    }
+
+    /// Blur the screen's wallpaper image once (at half size: cheaper and smoother).
+    fn make_backdrop(&self, screen: usize) -> Option<(ID2D1Bitmap1, f32)> {
+        let sc = self.screens.get(screen)?;
+        let path = sc.image.as_ref()?;
+        let m = sc.monitor;
+        let (w, h) = (((m.right - m.left) / 2).max(1) as u32, ((m.bottom - m.top) / 2).max(1) as u32);
+        unsafe {
+            let src = self.gfx.load_cover(path, w, h).ok()?;
+            let dc = self.gfx.d2d.CreateDeviceContext(D2D1_DEVICE_CONTEXT_OPTIONS_NONE).ok()?;
+            dc.SetDpi(96.0, 96.0);
+            let image = dc.CreateBitmapFromWicBitmap(&src, None).ok()?;
+            let props = D2D1_BITMAP_PROPERTIES1 {
+                pixelFormat: D2D1_PIXEL_FORMAT { format: DXGI_FORMAT_B8G8R8A8_UNORM, alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED },
+                dpiX: 96.0,
+                dpiY: 96.0,
+                bitmapOptions: D2D1_BITMAP_OPTIONS_TARGET,
+                ..Default::default()
+            };
+            let target = dc.CreateBitmap(D2D_SIZE_U { width: w, height: h }, None, 0, &props).ok()?;
+            let blur = dc.CreateEffect(&CLSID_D2D1GaussianBlur).ok()?;
+            blur.SetInput(0, &image, true);
+            let sigma = 13.0 * self.s;
+            blur.SetValue(D2D1_GAUSSIANBLUR_PROP_STANDARD_DEVIATION.0 as u32, D2D1_PROPERTY_TYPE_FLOAT, &sigma.to_le_bytes()).ok()?;
+            blur.SetValue(D2D1_GAUSSIANBLUR_PROP_BORDER_MODE.0 as u32, D2D1_PROPERTY_TYPE_ENUM, &(D2D1_BORDER_MODE_HARD.0 as u32).to_le_bytes()).ok()?;
+            dc.SetTarget(&target);
+            dc.BeginDraw();
+            dc.Clear(Some(&D2D1_COLOR_F { r: 0.0, g: 0.0, b: 0.0, a: 1.0 }));
+            let out = blur.GetOutput().ok()?;
+            dc.DrawImage(&out, None, None, D2D1_INTERPOLATION_MODE_LINEAR, D2D1_COMPOSITE_MODE_SOURCE_OVER);
+            dc.EndDraw(None, None).ok()?;
+            dc.SetTarget(None);
+            Some((target, w as f32 / (m.right - m.left) as f32))
+        }
+    }
+
+    /// Place, (re)create where needed and redraw every card.
+    fn refresh_all(&mut self) {
+        self.layout_defaults();
+        for i in 0..self.cards.len() {
+            self.ensure_view(i);
+            self.draw(i);
+        }
+        self.update_hit();
+        self.commit();
+    }
+
+    pub fn set_look(&mut self, look: Look) {
+        self.look = look;
+        let m = Material::of(look);
+        for card in &self.cards {
+            if let Some((host, _, _)) = card.view.as_ref().and_then(|v| v.copy.as_ref()) {
+                if let Ok(v3) = host.cast::<IDCompositionVisual3>() {
+                    unsafe {
+                        let _ = v3.SetOpacity2(m.backdrop_opacity);
+                    }
+                }
+            }
+        }
+        for i in 0..self.cards.len() {
+            self.draw(i);
+        }
+        self.commit();
+    }
+
+    /// Apply a changed config (menu toggles): rebuild the cards.
+    pub fn set_config(&mut self, cfg: DeskConfig) {
+        self.cfg = cfg;
+        self.build_cards();
+        self.refresh_all();
+    }
+
+    // ---------------------------------------------------------------- contents
+
+    /// Read the user's and the public Desktop folders.
+    fn scan(&mut self) {
+        let mut items = Vec::new();
+        for dir in desktop_dirs() {
+            let Ok(rd) = std::fs::read_dir(&dir) else { continue };
+            for e in rd.flatten() {
+                let path = e.path();
+                let name = e.file_name().to_string_lossy().into_owned();
+                if name.eq_ignore_ascii_case("desktop.ini") || name.starts_with("~$") {
+                    continue;
+                }
+                let attrs = e.metadata().map(|m| std::os::windows::fs::MetadataExt::file_attributes(&m)).unwrap_or(0);
+                if attrs & (FILE_ATTRIBUTE_HIDDEN.0 | FILE_ATTRIBUTE_SYSTEM.0) != 0 {
+                    continue;
+                }
+                let is_dir = path.is_dir();
+                let ext = path.extension().map(|x| x.to_string_lossy().to_lowercase()).unwrap_or_default();
+                let display = if !is_dir && matches!(ext.as_str(), "lnk" | "url" | "appref-ms") {
+                    path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or(name)
+                } else {
+                    name
+                };
+                let key = format!("desk:{}", path.display());
+                let cat = Cat::of(&path, is_dir);
+                items.push(Item { name: display, path, key, cat });
+            }
+        }
+        items.sort_by_key(|i| i.name.to_lowercase());
+        items.splice(0..0, system_items());
+        self.items = items;
+    }
+
+    fn build_cards(&mut self) {
+        let drives = self.visible_drives().len();
+        let mut old: Vec<Card> = std::mem::take(&mut self.cards);
+        let s = self.s;
+        let mut cards = Vec::new();
+        if self.cfg.boxes {
+            for cat in Cat::ALL {
+                let items: Vec<usize> = self
+                    .items
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, it)| it.cat == cat)
+                    .map(|(i, _)| i)
+                    .collect();
+                if items.is_empty() {
+                    continue;
+                }
+                let kind = Kind::Box(cat);
+                let collapsed = self.cfg.collapsed.contains(&kind.id());
+                cards.push(Card { kind, x: i32::MIN, y: 0, w: 0, h: 0, scroll: 0.0, collapsed, items, view: None });
+            }
+        }
+        for (id, _) in WIDGETS {
+            if !self.cfg.widgets.iter().any(|w| w == id) {
+                continue;
+            }
+            let kind = match id {
+                "clock" => Kind::Clock,
+                "calendar" => Kind::Calendar,
+                _ => Kind::System,
+            };
+            cards.push(Card { kind, x: i32::MIN, y: 0, w: 0, h: 0, scroll: 0.0, collapsed: false, items: Vec::new(), view: None });
+        }
+        for card in &mut cards {
+            let (w, h) = size_of(card, s, drives);
+            card.w = w;
+            card.h = h;
+            // Keep the place (and visuals: no flicker) of cards that existed before (rescan).
+            if let Some(prev) = old.iter_mut().find(|c| c.kind == card.kind) {
+                card.x = prev.x;
+                card.y = prev.y;
+                card.scroll = prev.scroll;
+                card.view = prev.view.take();
+            } else if let Some([x, y]) = self.cfg.positions.get(&card.kind.id()) {
+                card.x = *x;
+                card.y = *y;
+            }
+        }
+        // Old views are dropped; remove their visuals from the overlay.
+        for card in old {
+            self.drop_view(card.view);
+        }
+        self.cards = cards;
+        self.hover = None;
+        self.selected = None;
+        self.request_icons();
+        self.show_desktop_icons(!self.cfg.boxes);
+    }
+
+    /// Place cards without a saved position: boxes in columns from the primary monitor's
+    /// top-left, widgets down its right edge.
+    fn layout_defaults(&mut self) {
+        if self.cards.iter().all(|c| c.x != i32::MIN) {
+            return;
+        }
+        // New cards go to the monitor chosen in the menu (default: the primary one).
+        let monitors = ordered_monitors(self.screens.iter().map(|s| s.monitor).collect());
+        let Some(primary) = monitors.get(self.cfg.monitor).or(monitors.first()).copied() else {
+            return;
+        };
+        let s = self.s;
+        let (margin, gap) = ((MARGIN * s) as i32, (GAP * s) as i32);
+        for i in 0..self.cards.len() {
+            if self.cards[i].x != i32::MIN {
+                continue;
+            }
+            let (w, h) = (self.cards[i].w, self.cards[i].h);
+            let is_box = matches!(self.cards[i].kind, Kind::Box(_));
+            // Boxes fill columns from the left edge, widgets from the right edge; within a
+            // column, take the first free spot below the cards already there.
+            let step = w + gap;
+            let columns = ((primary.right - primary.left - 2 * margin) / step.max(1)).max(1);
+            let mut spot = None;
+            'search: for col in 0..columns {
+                let x = if is_box { primary.left + margin + col * step } else { primary.right - margin - w - col * step };
+                let mut y = primary.top + margin;
+                while y + h <= primary.bottom - margin {
+                    let hit = self.cards.iter().enumerate().find(|(k, c)| {
+                        *k != i && c.x != i32::MIN && x < c.x + c.w + gap && x + w + gap > c.x && y < c.y + c.h + gap && y + h + gap > c.y
+                    });
+                    match hit {
+                        Some((_, c)) => y = c.y + c.h + gap,
+                        None => {
+                            spot = Some((x, y));
+                            break 'search;
+                        }
+                    }
+                }
+            }
+            let (x, y) = spot.unwrap_or((primary.left + margin, primary.top + margin));
+            self.cards[i].x = x;
+            self.cards[i].y = y;
+            // Remember it, so cards don't move between runs.
+            let id = self.cards[i].kind.id();
+            self.cfg.positions.insert(id, [x, y]);
+            self.dirty = true;
+        }
+    }
+
+    fn request_icons(&mut self) {
+        for card in &self.cards {
+            for &i in &card.items {
+                let it = &self.items[i];
+                if self.requested.insert(it.key.clone()) {
+                    self.loader.request(it.key.clone(), Source::Shell(it.path.to_string_lossy().into_owned()));
+                }
+            }
+        }
+    }
+
+    /// Decoded icons arrived: make bitmaps and redraw the boxes.
+    pub fn icons_arrived(&mut self) {
+        let done: Vec<_> = self.loader.done.lock().map(|mut d| std::mem::take(&mut *d)).unwrap_or_default();
+        if done.is_empty() {
+            return;
+        }
+        for d in done {
+            let bmp = d.pixels.as_deref().and_then(|px| self.gfx.bitmap_from_pixels(px, ICON_PX, ICON_PX));
+            self.icons.insert(d.key, bmp);
+        }
+        for i in 0..self.cards.len() {
+            if matches!(self.cards[i].kind, Kind::Box(_)) {
+                self.draw(i);
+            }
+        }
+        self.commit();
+    }
+
+    /// The Desktop folders changed: rescan and rebuild the boxes (positions kept).
+    pub fn rescan(&mut self) {
+        if !self.cfg.boxes {
+            return;
+        }
+        self.scan();
+        self.build_cards();
+        self.refresh_all();
+    }
+
+    /// Once a second: clock / calendar on minute change, system monitor every 2 s.
+    pub fn tick(&mut self) {
+        self.ticks += 1;
+        let st = unsafe { GetLocalTime() };
+        let minute = (st.wHour, st.wMinute);
+        let new_minute = minute != self.minute;
+        self.minute = minute;
+        let sample = self.ticks % 2 == 0;
+        if sample {
+            self.sample_cpu();
+            self.check_recycle_bin();
+        }
+        let mut changed = false;
+        for i in 0..self.cards.len() {
+            let redraw = match self.cards[i].kind {
+                Kind::Clock | Kind::Calendar => new_minute,
+                Kind::System => sample,
+                Kind::Box(_) => false,
+            };
+            if redraw {
+                self.draw(i);
+                changed = true;
+            }
+        }
+        if changed {
+            self.commit();
+        }
+    }
+
+    /// The Recycle Bin icon shows full / empty: re-fetch it when that changes.
+    fn check_recycle_bin(&mut self) {
+        const BIN: &str = "desk:shell:::{645FF040-5081-101B-9F08-00AA002F954E}";
+        let full = unsafe {
+            let mut info = SHQUERYRBINFO { cbSize: std::mem::size_of::<SHQUERYRBINFO>() as u32, ..Default::default() };
+            SHQueryRecycleBinW(PCWSTR::null(), &mut info).is_ok() && info.i64NumItems > 0
+        };
+        if self.bin_full == Some(full) {
+            return;
+        }
+        let first = self.bin_full.is_none();
+        self.bin_full = Some(full);
+        if first {
+            return;
+        }
+        if let Some(item) = self.items.iter().find(|i| i.key == BIN) {
+            self.icons.remove(BIN);
+            self.loader.request(BIN.to_string(), Source::Shell(item.path.to_string_lossy().into_owned()));
+        }
+    }
+
+    fn sample_cpu(&mut self) {
+        unsafe {
+            let (mut idle, mut kernel, mut user) = (FILETIME::default(), FILETIME::default(), FILETIME::default());
+            if GetSystemTimes(Some(&mut idle), Some(&mut kernel), Some(&mut user)).is_err() {
+                return;
+            }
+            let v = |f: FILETIME| ((f.dwHighDateTime as u64) << 32) | f.dwLowDateTime as u64;
+            let (idle, total) = (v(idle), v(kernel) + v(user));
+            if let Some((pi, pt)) = self.cpu_last {
+                let dt = total.saturating_sub(pt);
+                if dt > 0 {
+                    self.cpu = 1.0 - (idle.saturating_sub(pi) as f32 / dt as f32);
+                }
+            }
+            self.cpu_last = Some((idle, total));
+        }
+    }
+
+    // ---------------------------------------------------------------- visuals
+
+    fn screen_of(&self, card: &Card) -> usize {
+        let (cx, cy) = (card.x + card.w / 2, card.y + card.h / 2);
+        self.screens
+            .iter()
+            .position(|s| cx >= s.monitor.left && cx < s.monitor.right && cy >= s.monitor.top && cy < s.monitor.bottom)
+            .unwrap_or(0)
+    }
+
+    fn drop_view(&self, view: Option<View>) {
+        if let Some(v) = view {
+            if let Some(sc) = self.screens.get(v.screen) {
+                unsafe {
+                    let _ = sc.overlay.RemoveVisual(&v.root);
+                    let _ = sc.overlay.RemoveVisual(&v.shadow);
+                }
+            }
+        }
+    }
+
+    /// Create (or move to another monitor) the card's visuals and position them.
+    fn ensure_view(&mut self, i: usize) {
+        if self.screens.is_empty() {
+            return;
+        }
+        let screen = self.screen_of(&self.cards[i]);
+        if self.cards[i].view.as_ref().is_some_and(|v| v.screen != screen) {
+            let old = self.cards[i].view.take();
+            self.drop_view(old);
+        }
+        if self.cards[i].view.is_none() {
+            match self.make_view(screen) {
+                Ok(v) => self.cards[i].view = Some(v),
+                Err(e) => {
+                    log!("desk view failed: {e}");
+                    return;
+                }
+            }
+        }
+        self.position(i);
+    }
+
+    fn make_view(&self, screen: usize) -> Result<View> {
+        let dev = &self.gfx.dcomp;
+        let sc = &self.screens[screen];
+        unsafe {
+            let root = dev.CreateVisual()?;
+            let clip = dev.CreateRectangleClip()?;
+            root.SetClip(&clip)?;
+            let painted = self.backdrops.get(screen).is_some_and(|b| b.is_some());
+            let copy = match &sc.background {
+                Some(bg) if !painted => {
+                    let host = dev.CreateVisual()?;
+                    let blur = dev.cast::<IDCompositionDevice3>()?.CreateGaussianBlurEffect()?;
+                    blur.SetStandardDeviation2(26.0 * self.s)?;
+                    blur.SetBorderMode(D2D1_BORDER_MODE_HARD)?;
+                    host.SetEffect(&blur)?;
+                    if let Ok(v3) = host.cast::<IDCompositionVisual3>() {
+                        v3.SetOpacity2(Material::of(self.look).backdrop_opacity)?;
+                    }
+                    let shift = dev.CreateVisual()?;
+                    let shift_clip = dev.CreateRectangleClip()?;
+                    shift.SetClip(&shift_clip)?;
+                    let copy = dev.CreateVisual()?;
+                    copy.SetContent(bg)?;
+                    let (sx, sy) = sc.scale;
+                    copy.SetTransform2(&Matrix3x2 { M11: sx, M12: 0.0, M21: 0.0, M22: sy, M31: 0.0, M32: 0.0 })?;
+                    shift.AddVisual(&copy, false, None)?;
+                    host.AddVisual(&shift, false, None)?;
+                    root.AddVisual(&host, false, None)?;
+                    Some((host, shift, shift_clip))
+                }
+                _ => None,
+            };
+            // insertAbove = FALSE with no reference visual means "on top" in DirectComposition.
+            let hl = dev.CreateVisual()?;
+            root.AddVisual(&hl, false, None)?;
+            if let Ok(v3) = hl.cast::<IDCompositionVisual3>() {
+                v3.SetOpacity2(0.0)?;
+            }
+            let fg = dev.CreateVisual()?;
+            root.AddVisual(&fg, false, None)?;
+            let shadow = dev.CreateVisual()?;
+            sc.overlay.AddVisual(&shadow, false, None)?;
+            sc.overlay.AddVisual(&root, false, None)?;
+            Ok(View {
+                screen,
+                shadow,
+                shadow_surface: None,
+                shadow_size: (0, 0),
+                root,
+                clip,
+                copy,
+                hl,
+                hl_surface: None,
+                hl_pos: (0.0, 0.0),
+                hl_on: false,
+                fg,
+                surface: None,
+                size: (0, 0),
+            })
+        }
+    }
+
+    /// Position the card's visuals (also the background copy, which must stay aligned
+    /// with the real background).
+    fn position(&self, i: usize) {
+        let card = &self.cards[i];
+        let Some(v) = &card.view else { return };
+        let Some(sc) = self.screens.get(v.screen) else { return };
+        let (lx, ly) = ((card.x - sc.monitor.left) as f32, (card.y - sc.monitor.top) as f32);
+        let (w, h) = (card.w as f32, card.h as f32);
+        // A rounded DirectComposition clip is not anti-aliased: only use it when the glass
+        // comes from the composition blur (video); painted glass has smooth corners itself.
+        let r = if v.copy.is_some() { RADIUS * self.s } else { 0.0 };
+        let m = SHADOW * self.s;
+        unsafe {
+            let _ = v.shadow.SetOffsetX2(lx - m);
+            let _ = v.shadow.SetOffsetY2(ly - m + 5.0 * self.s);
+            let _ = v.root.SetOffsetX2(lx);
+            let _ = v.root.SetOffsetY2(ly);
+            let c = &v.clip;
+            let _ = c.SetLeft2(0.0);
+            let _ = c.SetTop2(0.0);
+            let _ = c.SetRight2(w);
+            let _ = c.SetBottom2(h);
+            for set in [
+                IDCompositionRectangleClip::SetTopLeftRadiusX2,
+                IDCompositionRectangleClip::SetTopLeftRadiusY2,
+                IDCompositionRectangleClip::SetTopRightRadiusX2,
+                IDCompositionRectangleClip::SetTopRightRadiusY2,
+                IDCompositionRectangleClip::SetBottomLeftRadiusX2,
+                IDCompositionRectangleClip::SetBottomLeftRadiusY2,
+                IDCompositionRectangleClip::SetBottomRightRadiusX2,
+                IDCompositionRectangleClip::SetBottomRightRadiusY2,
+            ] {
+                let _ = set(c, r);
+            }
+            if let Some((_, shift, shift_clip)) = &v.copy {
+                let _ = shift.SetOffsetX2(-lx);
+                let _ = shift.SetOffsetY2(-ly);
+                // Only blur what is behind the card (plus the blur's reach).
+                let reach = 60.0 * self.s;
+                let _ = shift_clip.SetLeft2(lx - reach);
+                let _ = shift_clip.SetTop2(ly - reach);
+                let _ = shift_clip.SetRight2(lx + w + reach);
+                let _ = shift_clip.SetBottom2(ly + h + reach);
+            }
+        }
+    }
+
+    fn commit(&self) {
+        unsafe {
+            let _ = self.gfx.dcomp.Commit();
+        }
+    }
+
+    /// A DirectComposition animation from `from` to `to` over `ms` (cubic ease-out).
+    fn ease(&self, from: f32, to: f32, ms: f32) -> Option<IDCompositionAnimation> {
+        unsafe {
+            let a = self.gfx.dcomp.CreateAnimation().ok()?;
+            let t = ms / 1000.0;
+            let d = to - from;
+            a.AddCubic(0.0, from, 3.0 * d / t, -3.0 * d / (t * t), d / (t * t * t)).ok()?;
+            a.End(t as f64, to).ok()?;
+            Some(a)
+        }
+    }
+
+    /// Animate card `i` from (old y, old height) to its current y / height: the clip grows or
+    /// shrinks, the card (and its shadow) slides, and the background copy slides opposite
+    /// so the frosted glass stays aligned with the real background.
+    fn animate_card(&self, i: usize, old_y: i32, old_h: i32) {
+        let card = &self.cards[i];
+        let Some(v) = &card.view else { return };
+        let Some(sc) = self.screens.get(v.screen) else { return };
+        let (y0, y1) = ((old_y - sc.monitor.top) as f32, (card.y - sc.monitor.top) as f32);
+        let (h0, h1) = (old_h as f32, card.h as f32);
+        let m = SHADOW * self.s;
+        unsafe {
+            if h0 != h1 {
+                if let Some(a) = self.ease(h0, h1, ANIM_MS) {
+                    let _ = v.clip.SetBottom(&a);
+                }
+            }
+            if y0 != y1 {
+                if let Some(a) = self.ease(y0, y1, ANIM_MS) {
+                    let _ = v.root.SetOffsetY(&a);
+                }
+                if let Some(a) = self.ease(y0 - m + 5.0 * self.s, y1 - m + 5.0 * self.s, ANIM_MS) {
+                    let _ = v.shadow.SetOffsetY(&a);
+                }
+                if let Some((_, shift, shift_clip)) = &v.copy {
+                    if let Some(a) = self.ease(-y0, -y1, ANIM_MS) {
+                        let _ = shift.SetOffsetY(&a);
+                    }
+                    // Cover both the start and the end position while moving.
+                    let reach = 60.0 * self.s;
+                    let _ = shift_clip.SetTop2(y0.min(y1) - reach);
+                    let _ = shift_clip.SetBottom2(y0.max(y1) + h0.max(h1) + reach);
+                }
+            }
+        }
+    }
+
+    /// The fold animation ended: settle every card at its final geometry and redraw.
+    pub fn finish_animation(&mut self) {
+        unsafe {
+            let _ = KillTimer(self.host, TIMER_DESK_ANIM);
+        }
+        for i in 0..self.cards.len() {
+            self.position(i);
+            self.draw(i);
+        }
+        self.commit();
+    }
+
+    /// Show the hover highlight on item `n` of card `i` (gliding from the previous item), or
+    /// hide it (`None`). No redraw of the card is involved.
+    fn highlight(&mut self, i: usize, n: Option<usize>) {
+        let s = self.s;
+        let Some(card) = self.cards.get(i) else { return };
+        let target = n.and_then(|n| {
+            let (cw, ch) = (CELL_W * s, CELL_H * s);
+            let cols = ((card.w as f32 - 2.0 * PAD * s) / cw).floor().max(1.0) as usize;
+            let (row, col) = (n / cols, n % cols);
+            let x = PAD * s + col as f32 * cw + 2.0 * s;
+            let y = HEADER * s + 4.0 * s + row as f32 * ch - card.scroll + 2.0 * s;
+            (y >= HEADER * s - 1.0).then_some((x, y))
+        });
+        let (cw, ch) = ((CELL_W * s - 4.0 * s).round() as u32, (CELL_H * s - 4.0 * s).round() as u32);
+        let gfx = self.gfx.clone();
+        let fade_in = self.ease(0.0, 1.0, GLIDE_MS);
+        let fade_out = self.ease(1.0, 0.0, GLIDE_MS);
+        let glide = target.and_then(|(x, y)| {
+            let v = self.cards[i].view.as_ref()?;
+            Some((self.ease(v.hl_pos.0, x, GLIDE_MS), self.ease(v.hl_pos.1, y, GLIDE_MS)))
+        });
+        let Some(v) = self.cards[i].view.as_mut() else { return };
+        unsafe {
+            let Ok(v3) = v.hl.cast::<IDCompositionVisual3>() else { return };
+            match target {
+                Some((x, y)) => {
+                    if v.hl_surface.is_none() {
+                        if let Ok(sf) = gfx.dcomp.CreateSurface(cw, ch, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_ALPHA_MODE_PREMULTIPLIED) {
+                            let mut offset = POINT::default();
+                            if let Ok(dc) = sf.BeginDraw::<ID2D1DeviceContext>(None, &mut offset) {
+                                dc.SetDpi(96.0, 96.0);
+                                dc.SetTransform(&Matrix3x2::translation(offset.x as f32, offset.y as f32));
+                                dc.Clear(Some(&D2D1_COLOR_F { r: 0.0, g: 0.0, b: 0.0, a: 0.0 }));
+                                if let Ok(b) = dc.CreateSolidColorBrush(&D2D1_COLOR_F { r: 1.0, g: 1.0, b: 1.0, a: 0.14 }, None) {
+                                    let r = rect(0.0, 0.0, cw as f32, ch as f32);
+                                    dc.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: r, radiusX: 8.0 * s, radiusY: 8.0 * s }, &b);
+                                }
+                                drop(dc);
+                                let _ = sf.EndDraw();
+                                let _ = v.hl.SetContent(&sf);
+                                v.hl_surface = Some(sf);
+                            }
+                        }
+                    }
+                    match (v.hl_on, glide) {
+                        (true, Some((Some(ax), Some(ay)))) => {
+                            let _ = v.hl.SetOffsetX(&ax);
+                            let _ = v.hl.SetOffsetY(&ay);
+                        }
+                        _ => {
+                            let _ = v.hl.SetOffsetX2(x);
+                            let _ = v.hl.SetOffsetY2(y);
+                            if let Some(a) = &fade_in {
+                                let _ = v3.SetOpacity(a);
+                            }
+                        }
+                    }
+                    v.hl_pos = (x, y);
+                    v.hl_on = true;
+                }
+                None => {
+                    if v.hl_on {
+                        if let Some(a) = &fade_out {
+                            let _ = v3.SetOpacity(a);
+                        }
+                        v.hl_on = false;
+                    }
+                }
+            }
+        }
+    }
+
+    fn update_hit(&self) {
+        let rects: Vec<RECT> = self.cards.iter().map(|c| RECT { left: c.x, top: c.y, right: c.x + c.w, bottom: c.y + c.h }).collect();
+        HIT.with(|h| *h.borrow_mut() = rects);
+    }
+
+    // ---------------------------------------------------------------- drawing
+
+    fn draw(&mut self, i: usize) {
+        self.draw_ex(i, true);
+    }
+
+    fn draw_ex(&mut self, i: usize, with_shadow: bool) {
+        let (w, h) = (self.cards[i].w.max(1) as u32, self.cards[i].h.max(1) as u32);
+        let s = self.s;
+        let Some(view) = self.cards[i].view.as_mut() else { return };
+        unsafe {
+            let m = (SHADOW * s).ceil() as u32;
+            let (sw, sh) = (w + 2 * m, h + 2 * m);
+            if with_shadow && view.shadow_size != (sw, sh) {
+                if let Ok(sf) = self.gfx.dcomp.CreateSurface(sw, sh, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_ALPHA_MODE_PREMULTIPLIED) {
+                    let mut offset = POINT::default();
+                    if let Ok(dc) = sf.BeginDraw::<ID2D1DeviceContext>(None, &mut offset) {
+                        dc.SetDpi(96.0, 96.0);
+                        dc.SetTransform(&Matrix3x2::translation(offset.x as f32, offset.y as f32));
+                        dc.Clear(Some(&D2D1_COLOR_F { r: 0.0, g: 0.0, b: 0.0, a: 0.0 }));
+                        draw_shadow(&dc, w as f32, h as f32, m as f32, RADIUS * s);
+                        drop(dc);
+                        let _ = sf.EndDraw();
+                        let _ = view.shadow.SetContent(&sf);
+                        view.shadow_surface = Some(sf);
+                        view.shadow_size = (sw, sh);
+                    }
+                }
+            }
+            if view.surface.is_none() || view.size != (w, h) {
+                let Ok(sf) = self.gfx.dcomp.CreateSurface(w, h, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_ALPHA_MODE_PREMULTIPLIED) else { return };
+                let _ = view.fg.SetContent(&sf);
+                view.surface = Some(sf);
+                view.size = (w, h);
+            }
+            let Some(sf) = view.surface.clone() else { return };
+            let mut offset = POINT::default();
+            let Ok(dc) = sf.BeginDraw::<ID2D1DeviceContext>(None, &mut offset) else { return };
+            dc.SetDpi(96.0, 96.0);
+            dc.SetTransform(&Matrix3x2::translation(offset.x as f32, offset.y as f32));
+            dc.Clear(Some(&D2D1_COLOR_F { r: 0.0, g: 0.0, b: 0.0, a: 0.0 }));
+            self.paint(&dc, i, w as f32, h as f32);
+            drop(dc);
+            let _ = sf.EndDraw();
+        }
+    }
+
+    unsafe fn paint(&self, dc: &ID2D1DeviceContext, i: usize, w: f32, h: f32) {
+        let s = self.s;
+        let card = &self.cards[i];
+        // Frosted glass: the blurred wallpaper behind the card, in an anti-aliased shape.
+        if let Some(v) = &card.view {
+            let m = Material::of(self.look);
+            if let (Some(Some((bmp, scale))), Some(sc), true) = (self.backdrops.get(v.screen), self.screens.get(v.screen), m.backdrop) {
+                let (lx, ly) = ((card.x - sc.monitor.left) as f32, (card.y - sc.monitor.top) as f32);
+                let props = D2D1_BITMAP_BRUSH_PROPERTIES1 {
+                    extendModeX: D2D1_EXTEND_MODE_CLAMP,
+                    extendModeY: D2D1_EXTEND_MODE_CLAMP,
+                    interpolationMode: D2D1_INTERPOLATION_MODE_LINEAR,
+                };
+                if let Ok(brush) = dc.CreateBitmapBrush(bmp, Some(&props), None) {
+                    let k = 1.0 / scale;
+                    brush.SetTransform(&Matrix3x2 { M11: k, M12: 0.0, M21: 0.0, M22: k, M31: -lx, M32: -ly });
+                    brush.SetOpacity(m.backdrop_opacity);
+                    dc.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: rect(0.0, 0.0, w, h), radiusX: RADIUS * s, radiusY: RADIUS * s }, &brush);
+                }
+            }
+        }
+        glass(dc, w, h, RADIUS * s, s, self.look);
+        let p = Painter { dc, gfx: &self.gfx, s };
+        // Hover / drag feedback: widgets light up as a whole, boxes on their header.
+        let dragging = self.drag.as_ref().is_some_and(|d| d.card == i && d.moved);
+        let hovered = self.hover == Some((i, Part::Header)) || dragging;
+        if hovered {
+            let a = if dragging { 0.12 } else { 0.07 };
+            match card.kind {
+                Kind::Box(_) => p.round(rect(3.0 * s, 3.0 * s, w - 3.0 * s, HEADER * s - 1.0 * s), (RADIUS - 3.0) * s, a),
+                _ => p.round(rect(0.0, 0.0, w, h), RADIUS * s, a),
+            }
+        }
+        match card.kind {
+            Kind::Box(cat) => self.paint_box(&p, i, cat, w, h),
+            Kind::Clock => {
+                let st = GetLocalTime();
+                const DAYS: [&str; 7] = ["星期日", "星期一", "星期二", "星期三", "星期四", "星期五", "星期六"];
+                p.text(&format!("{:02}:{:02}", st.wHour, st.wMinute), "Segoe UI Variable Display", 58.0, DWRITE_FONT_WEIGHT_SEMI_LIGHT, DWRITE_TEXT_ALIGNMENT_CENTER, rect(0.0, 10.0 * s, w, 92.0 * s), 0.97);
+                p.text(&format!("{}月{}日  {}", st.wMonth, st.wDay, DAYS[st.wDayOfWeek as usize % 7]), "Segoe UI Variable Text", 15.0, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_CENTER, rect(0.0, 90.0 * s, w, 120.0 * s), 0.75);
+            }
+            Kind::Calendar => self.paint_calendar(&p, w),
+            Kind::System => self.paint_system(&p, w),
+        }
+    }
+
+    unsafe fn paint_box(&self, p: &Painter, i: usize, cat: Cat, w: f32, h: f32) {
+        let s = self.s;
+        let card = &self.cards[i];
+        let header = HEADER * s;
+        p.text(cat.name(), "Segoe UI Variable Text", 13.5, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_LEADING, rect(16.0 * s, 0.0, w - 70.0 * s, header), 0.97);
+        p.text(&format!("{}", card.items.len()), "Segoe UI Variable Text", 12.0, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_TRAILING, rect(w - 90.0 * s, 0.0, w - 40.0 * s, header), 0.6);
+        p.text(if card.collapsed { "\u{E70D}" } else { "\u{E70E}" }, "Segoe Fluent Icons", 11.0, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_CENTER, rect(w - 36.0 * s, 0.0, w - 10.0 * s, header), 0.8);
+        if card.collapsed {
+            return;
+        }
+        p.fill(rect(12.0 * s, header - 1.0, w - 12.0 * s, header), 0.14);
+        let body = rect(0.0, header, w, h - 4.0 * s);
+        p.dc.PushAxisAlignedClip(&body, D2D1_ANTIALIAS_MODE_ALIASED);
+        let (cw, ch, icon) = (CELL_W * s, CELL_H * s, ICON * s);
+        let cols = ((w - 2.0 * PAD * s) / cw).floor().max(1.0) as usize;
+        let selected = self.selected.and_then(|(c, it)| (c == i).then_some(it));
+        for (n, &idx) in card.items.iter().enumerate() {
+            let (row, col) = (n / cols, n % cols);
+            let x = PAD * s + col as f32 * cw;
+            let y = header + 4.0 * s + row as f32 * ch - card.scroll;
+            if y + ch < header || y > h {
+                continue;
+            }
+            let cell = rect(x + 2.0 * s, y + 2.0 * s, x + cw - 2.0 * s, y + ch - 2.0 * s);
+            if selected == Some(n) {
+                p.round(cell, 8.0 * s, 0.2);
+            }
+            let item = &self.items[idx];
+            if let Some(Some(bmp)) = self.icons.get(&item.key) {
+                let r = rect(x + (cw - icon) / 2.0, y + 8.0 * s, x + (cw + icon) / 2.0, y + 8.0 * s + icon);
+                p.dc.DrawBitmap(bmp, Some(&r), 1.0, D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC, None, None);
+            }
+            p.label(&item.name, rect(x + 4.0 * s, y + 12.0 * s + icon, x + cw - 4.0 * s, y + ch - 2.0 * s));
+        }
+        // Scroll indicator.
+        let rows = card.items.len().div_ceil(cols) as f32;
+        let content = rows * ch + 8.0 * s;
+        let view_h = h - header - 4.0 * s;
+        if content > view_h {
+            let bar_h = (view_h * view_h / content).max(18.0 * s);
+            let top = header + (view_h - bar_h) * (card.scroll / (content - view_h));
+            p.round(rect(w - 6.0 * s, top + 2.0 * s, w - 3.0 * s, top + bar_h - 2.0 * s), 1.5 * s, 0.35);
+        }
+        p.dc.PopAxisAlignedClip();
+    }
+
+    unsafe fn paint_calendar(&self, p: &Painter, w: f32) {
+        let s = self.s;
+        let st = GetLocalTime();
+        p.text(&format!("{}年{}月", st.wYear, st.wMonth), "Segoe UI Variable Text", 15.0, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_LEADING, rect(18.0 * s, 8.0 * s, w, 40.0 * s), 0.97);
+        let cw = (w - 24.0 * s) / 7.0;
+        let ch = 28.0 * s;
+        let top = 44.0 * s;
+        for (k, d) in ["日", "一", "二", "三", "四", "五", "六"].iter().enumerate() {
+            p.text(d, "Segoe UI Variable Text", 11.5, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_CENTER, rect(12.0 * s + k as f32 * cw, top, 12.0 * s + (k + 1) as f32 * cw, top + 20.0 * s), 0.55);
+        }
+        let first = (st.wDayOfWeek as i32 - (st.wDay as i32 - 1) % 7 + 7) % 7;
+        let days = days_in_month(st.wYear as i32, st.wMonth as i32);
+        for day in 1..=days {
+            let n = first + day - 1;
+            let (row, col) = (n / 7, n % 7);
+            let x = 12.0 * s + col as f32 * cw;
+            let y = top + 22.0 * s + row as f32 * ch;
+            let r = rect(x, y, x + cw, y + ch);
+            if day == st.wDay as i32 {
+                let c = D2D_POINT_2F { x: x + cw / 2.0, y: y + ch / 2.0 };
+                if let Ok(b) = p.dc.CreateSolidColorBrush(&D2D1_COLOR_F { r: 1.0, g: 1.0, b: 1.0, a: 0.92 }, None) {
+                    p.dc.FillEllipse(&D2D1_ELLIPSE { point: c, radiusX: 12.0 * s, radiusY: 12.0 * s }, &b);
+                }
+                p.text_color(&day.to_string(), 12.5, DWRITE_FONT_WEIGHT_SEMI_BOLD, r, D2D1_COLOR_F { r: 0.1, g: 0.1, b: 0.12, a: 1.0 });
+            } else {
+                let weekend = col == 0 || col == 6;
+                p.text(&day.to_string(), "Segoe UI Variable Text", 12.5, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_CENTER, r, if weekend { 0.65 } else { 0.92 });
+            }
+        }
+    }
+
+    unsafe fn paint_system(&self, p: &Painter, w: f32) {
+        let s = self.s;
+        let mut mem = MEMORYSTATUSEX { dwLength: std::mem::size_of::<MEMORYSTATUSEX>() as u32, ..Default::default() };
+        let mem_load = if GlobalMemoryStatusEx(&mut mem).is_ok() { mem.dwMemoryLoad as f32 / 100.0 } else { 0.0 };
+        const GB: f64 = 1073741824.0;
+        let mut rows: Vec<(String, f32, String)> = vec![
+            ("CPU".into(), self.cpu.clamp(0.0, 1.0), String::new()),
+            ("内存".into(), mem_load, format!("{:.1} / {:.0} GB", (mem.ullTotalPhys - mem.ullAvailPhys) as f64 / GB, mem.ullTotalPhys as f64 / GB)),
+        ];
+        for (letter, label) in self.visible_drives() {
+            let (mut total, mut free) = (0u64, 0u64);
+            let root = HSTRING::from(format!("{letter}\\"));
+            if GetDiskFreeSpaceExW(&root, None, Some(&mut total), Some(&mut free)).is_ok() && total > 0 {
+                let used = total - free;
+                let name = if label.is_empty() { format!("磁盘 {letter}") } else { format!("{label} ({letter})") };
+                let size = |b: u64| if b as f64 >= 1024.0 * GB { format!("{:.1} TB", b as f64 / GB / 1024.0) } else { format!("{:.0} GB", b as f64 / GB) };
+                rows.push((name, used as f32 / total as f32, format!("{} / {}", size(used), size(total))));
+            }
+        }
+        for (k, (label, value, detail)) in rows.iter().enumerate() {
+            let y = 14.0 * s + k as f32 * SYS_ROW * s;
+            p.text(label, "Segoe UI Variable Text", 12.5, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_LEADING, rect(18.0 * s, y, w / 2.0, y + 20.0 * s), 0.95);
+            let right = if detail.is_empty() { format!("{:.0}%", value * 100.0) } else { format!("{detail}   {:.0}%", value * 100.0) };
+            p.text(&right, "Segoe UI Variable Text", 11.5, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_TRAILING, rect(w / 3.0, y, w - 18.0 * s, y + 20.0 * s), 0.7);
+            let track = rect(18.0 * s, y + 26.0 * s, w - 18.0 * s, y + 31.0 * s);
+            p.round(track, 2.5 * s, 0.2);
+            let fill = rect(track.left, track.top, track.left + (track.right - track.left) * value.clamp(0.0, 1.0), track.bottom);
+            if *value > 0.0 {
+                p.round(fill, 2.5 * s, 0.9);
+            }
+        }
+    }
+
+    // ---------------------------------------------------------------- input
+
+    fn card_at(&self, pt: POINT) -> Option<usize> {
+        self.cards.iter().rposition(|c| pt.x >= c.x && pt.x < c.x + c.w && pt.y >= c.y && pt.y < c.y + c.h)
+    }
+
+    /// The box item under `pt` (index into the card's items), or None (header / gap).
+    fn item_at(&self, i: usize, pt: POINT) -> Option<usize> {
+        let card = &self.cards[i];
+        if !matches!(card.kind, Kind::Box(_)) || card.collapsed {
+            return None;
+        }
+        let s = self.s;
+        let (x, y) = ((pt.x - card.x) as f32, (pt.y - card.y) as f32);
+        let header = HEADER * s;
+        if y < header {
+            return None;
+        }
+        let (cw, ch) = (CELL_W * s, CELL_H * s);
+        let cols = ((card.w as f32 - 2.0 * PAD * s) / cw).floor().max(1.0) as usize;
+        let col = ((x - PAD * s) / cw).floor();
+        let row = ((y - header - 4.0 * s + card.scroll) / ch).floor();
+        if col < 0.0 || col as usize >= cols || row < 0.0 {
+            return None;
+        }
+        let n = row as usize * cols + col as usize;
+        (n < card.items.len()).then_some(n)
+    }
+
+    fn in_header(&self, i: usize, pt: POINT) -> bool {
+        let card = &self.cards[i];
+        !matches!(card.kind, Kind::Box(_)) || ((pt.y - card.y) as f32) < HEADER * self.s
+    }
+
+    pub fn mouse(&mut self, msg: u32, pt: POINT) {
+        match msg {
+            WM_MOUSEMOVE => {
+                if let Some(d) = &mut self.drag {
+                    let (dx, dy) = (pt.x - d.from.x, pt.y - d.from.y);
+                    if !d.moved && dx.abs() + dy.abs() < (4.0 * self.s) as i32 {
+                        return;
+                    }
+                    let first_move = !d.moved;
+                    d.moved = true;
+                    let (i, (ox, oy)) = (d.card, d.origin);
+                    let (x, y) = self.snap(i, ox + dx, oy + dy);
+                    let moved = (x, y) != (self.cards[i].x, self.cards[i].y);
+                    self.cards[i].x = x;
+                    self.cards[i].y = y;
+                    // Painted glass shows the wallpaper behind the card: repaint as it moves.
+                    let painted = self.cards[i].view.as_ref().is_some_and(|v| self.backdrops.get(v.screen).is_some_and(|b| b.is_some()));
+                    if first_move || (moved && painted) {
+                        self.draw_content(i);
+                    }
+                    self.ensure_view(i);
+                    if self.cards[i].view.as_ref().is_some_and(|v| v.surface.is_none()) {
+                        self.draw(i);
+                    }
+                    self.update_hit();
+                    self.commit();
+                    return;
+                }
+                let hover = self.card_at(pt).map(|c| {
+                    let part = match self.item_at(c, pt) {
+                        Some(n) => Part::Item(n),
+                        None if self.in_header(c, pt) => Part::Header,
+                        None => Part::Body,
+                    };
+                    (c, part)
+                });
+                if hover != self.hover {
+                    let old = self.hover;
+                    self.hover = hover;
+                    // Item highlight: a gliding layer, kept while crossing the gaps.
+                    match hover {
+                        Some((c, Part::Item(n))) => {
+                            if let Some((o, _)) = old.filter(|(o, _)| *o != c) {
+                                self.highlight(o, None);
+                            }
+                            self.highlight(c, Some(n));
+                        }
+                        Some((c, Part::Body)) => {
+                            if let Some((o, _)) = old.filter(|(o, _)| *o != c) {
+                                self.highlight(o, None);
+                            }
+                        }
+                        _ => {
+                            if let Some((o, _)) = old {
+                                self.highlight(o, None);
+                            }
+                        }
+                    }
+                    // Header highlight needs a redraw, only when entering / leaving a header.
+                    let header = |h: Option<(usize, Part)>| h.and_then(|(c, p)| (p == Part::Header).then_some(c));
+                    if header(old) != header(hover) {
+                        for c in [header(old), header(hover)].into_iter().flatten().collect::<HashSet<_>>() {
+                            if c < self.cards.len() {
+                                self.draw(c);
+                            }
+                        }
+                    }
+                    self.commit();
+                }
+                HOVERING.with(|h| h.set(self.hover.is_some()));
+            }
+            WM_LBUTTONDOWN => {
+                let Some(i) = self.card_at(pt) else { return };
+                let item = self.item_at(i, pt);
+                self.press = Some((i, item));
+                CAPTURE.with(|c| c.set(true));
+                if item.is_none() && self.in_header(i, pt) {
+                    self.drag = Some(Drag { card: i, from: pt, origin: (self.cards[i].x, self.cards[i].y), moved: false });
+                } else if let Some(n) = item {
+                    let old = self.selected.map(|s| s.0);
+                    self.selected = Some((i, n));
+                    if let Some(o) = old.filter(|o| *o != i) {
+                        self.draw(o);
+                    }
+                    self.draw(i);
+                    self.commit();
+                }
+            }
+            WM_LBUTTONUP => {
+                CAPTURE.with(|c| c.set(false));
+                if let Some(d) = self.drag.take() {
+                    let i = d.card;
+                    if d.moved {
+                        let id = self.cards[i].kind.id();
+                        self.cfg.positions.insert(id, [self.cards[i].x, self.cards[i].y]);
+                        self.dirty = true;
+                    } else if matches!(self.cards[i].kind, Kind::Box(_)) {
+                        self.toggle_fold(i);
+                    }
+                    self.press = None;
+                    return;
+                }
+                if let Some((i, Some(n))) = self.press.take() {
+                    if self.item_at(i, pt) == Some(n) {
+                        let double = unsafe { windows::Win32::UI::Input::KeyboardAndMouse::GetDoubleClickTime() } as u128;
+                        let is_double = self.last_click.is_some_and(|(c, m, t)| c == i && m == n && t.elapsed().as_millis() <= double);
+                        if is_double {
+                            self.last_click = None;
+                            self.open(i, n);
+                        } else {
+                            self.last_click = Some((i, n, Instant::now()));
+                        }
+                    }
+                }
+            }
+            WM_RBUTTONUP => {
+                CAPTURE.with(|c| c.set(false));
+                let Some(i) = self.card_at(pt) else { return };
+                if let Some(n) = self.item_at(i, pt) {
+                    let path = self.items[self.cards[i].items[n]].path.to_string_lossy().into_owned();
+                    crate::shellmenu::show(self.host, &path, pt, false);
+                } else {
+                    self.card_menu(i, pt);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    pub fn wheel(&mut self, delta: i16, pt: POINT) {
+        let Some(i) = self.card_at(pt) else { return };
+        let s = self.s;
+        let card = &self.cards[i];
+        if !matches!(card.kind, Kind::Box(_)) || card.collapsed {
+            return;
+        }
+        let cols = ((card.w as f32 - 2.0 * PAD * s) / (CELL_W * s)).floor().max(1.0) as usize;
+        let content = card.items.len().div_ceil(cols) as f32 * CELL_H * s + 8.0 * s;
+        let view_h = card.h as f32 - HEADER * s - 4.0 * s;
+        let max = (content - view_h).max(0.0);
+        let scroll = (card.scroll - delta as f32 / 120.0 * CELL_H * s * 0.6).clamp(0.0, max);
+        if scroll != card.scroll {
+            self.cards[i].scroll = scroll;
+            self.hover = None;
+            self.highlight(i, None);
+            self.draw(i);
+            self.commit();
+        }
+    }
+
+    /// Snap a dragged card to the monitor margins and to other cards' edges / gaps.
+    fn snap(&self, i: usize, x: i32, y: i32) -> (i32, i32) {
+        let s = self.s;
+        let (w, h) = (self.cards[i].w, self.cards[i].h);
+        let (margin, gap, reach) = ((MARGIN * s) as i32, (GAP * s) as i32, (SNAP * s) as i32);
+        let center = (x + w / 2, y + h / 2);
+        let mut xs = Vec::new();
+        let mut ys = Vec::new();
+        if let Some(m) = self.screens.iter().map(|s| s.monitor).find(|m| center.0 >= m.left && center.0 < m.right && center.1 >= m.top && center.1 < m.bottom) {
+            xs.extend([m.left + margin, m.right - margin - w]);
+            ys.extend([m.top + margin, m.bottom - margin - h]);
+        }
+        for (k, c) in self.cards.iter().enumerate() {
+            if k == i {
+                continue;
+            }
+            xs.extend([c.x, c.x + c.w - w, c.x + c.w + gap, c.x - gap - w]);
+            ys.extend([c.y, c.y + c.h - h, c.y + c.h + gap, c.y - gap - h]);
+        }
+        let pick = |v: i32, cands: &[i32]| cands.iter().copied().filter(|c| (c - v).abs() <= reach).min_by_key(|c| (c - v).abs()).unwrap_or(v);
+        (pick(x, &xs), pick(y, &ys))
+    }
+
+    fn toggle_fold(&mut self, i: usize) {
+        let card = &mut self.cards[i];
+        card.collapsed = !card.collapsed;
+        let id = card.kind.id();
+        self.cfg.collapsed.retain(|c| *c != id);
+        if card.collapsed {
+            self.cfg.collapsed.push(id);
+        }
+        self.dirty = true;
+        self.highlight(i, None);
+        self.resize_card(i);
+    }
+
+    /// Animate card `i` to its current natural size; cards stacked below it in the same
+    /// column move along so nothing overlaps.
+    fn resize_card(&mut self, i: usize) {
+        let drives = self.visible_drives().len();
+        let card = &mut self.cards[i];
+        let (old_h, (x, y)) = (card.h, (card.x, card.y));
+        let (w, h) = size_of(card, self.s, drives);
+        card.w = w;
+        card.h = h;
+        // Unfolding: draw the full content now and let the clip reveal it. Folding: keep the
+        // current content while the clip closes; the final redraw happens when it ends.
+        if h > old_h {
+            self.draw_content(i);
+        }
+        self.animate_card(i, y, old_h);
+        // Cards stacked below in the same column move with it, so nothing overlaps.
+        let delta = h - old_h;
+        for k in 0..self.cards.len() {
+            let c = &self.cards[k];
+            if k != i && c.x == x && c.y >= y + old_h - 2 {
+                let old_y = c.y;
+                self.cards[k].y += delta;
+                let id = self.cards[k].kind.id();
+                self.cfg.positions.insert(id, [self.cards[k].x, self.cards[k].y]);
+                self.animate_card(k, old_y, self.cards[k].h);
+            }
+        }
+        self.update_hit();
+        self.commit();
+        unsafe {
+            SetTimer(self.host, TIMER_DESK_ANIM, ANIM_MS as u32 + 30, None);
+        }
+    }
+
+    /// Redraw card `i`'s content at its size without touching the shadow (mid-animation).
+    fn draw_content(&mut self, i: usize) {
+        self.draw_ex(i, false);
+    }
+
+    fn open(&self, i: usize, n: usize) {
+        let path = HSTRING::from(self.items[self.cards[i].items[n]].path.as_os_str());
+        unsafe {
+            let _ = ShellExecuteW(self.host, w!("open"), &path, PCWSTR::null(), PCWSTR::null(), SW_SHOWNORMAL);
+        }
+    }
+
+    fn card_menu(&mut self, i: usize, pt: POINT) {
+        const FOLD: usize = 1;
+        const CLOSE_BOXES: usize = 2;
+        const CLOSE_WIDGET: usize = 3;
+        const DRIVE_BASE: usize = 100;
+        let kind = self.cards[i].kind;
+        let cmd = unsafe {
+            let Ok(menu) = CreatePopupMenu() else { return };
+            if let Kind::Box(_) = kind {
+                let _ = AppendMenuW(menu, MF_STRING, FOLD, if self.cards[i].collapsed { w!("展开") } else { w!("折叠") });
+                let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
+                let _ = AppendMenuW(menu, MF_STRING, CLOSE_BOXES, w!("关闭桌面收纳"));
+            } else {
+                if kind == Kind::System {
+                    // Which disks to list.
+                    for (k, (letter, label)) in fixed_drives().iter().enumerate() {
+                        let text = if label.is_empty() { format!("显示 {letter}") } else { format!("显示 {label} ({letter})") };
+                        let text = HSTRING::from(text);
+                        let shown = !self.cfg.hidden_drives.iter().any(|d| d.eq_ignore_ascii_case(letter));
+                        let flags = if shown { MF_STRING | MF_CHECKED } else { MF_STRING };
+                        let _ = AppendMenuW(menu, flags, DRIVE_BASE + k, &text);
+                    }
+                    let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
+                }
+                let _ = AppendMenuW(menu, MF_STRING, CLOSE_WIDGET, w!("关闭此组件"));
+            }
+            let _ = SetForegroundWindow(self.host);
+            let cmd = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON, pt.x, pt.y, 0, self.host, None);
+            let _ = DestroyMenu(menu);
+            let _ = PostMessageW(self.host, WM_NULL, WPARAM(0), LPARAM(0));
+            cmd.0 as usize
+        };
+        match cmd {
+            FOLD => self.toggle_fold(i),
+            CLOSE_BOXES => {
+                let mut cfg = self.cfg.clone();
+                cfg.boxes = false;
+                self.set_config(cfg);
+                self.dirty = true;
+            }
+            CLOSE_WIDGET => {
+                let mut cfg = self.cfg.clone();
+                let id = kind.id();
+                cfg.widgets.retain(|w| *w != id);
+                self.set_config(cfg);
+                self.dirty = true;
+            }
+            c if c >= DRIVE_BASE => {
+                if let Some((letter, _)) = fixed_drives().get(c - DRIVE_BASE) {
+                    let hidden = &mut self.cfg.hidden_drives;
+                    if let Some(pos) = hidden.iter().position(|d| d.eq_ignore_ascii_case(letter)) {
+                        hidden.remove(pos);
+                    } else {
+                        hidden.push(letter.clone());
+                    }
+                    self.dirty = true;
+                    self.resize_card(i);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    // ---------------------------------------------------------------- desktop icons
+
+    /// Hide the desktop icon view while boxes show the items (not a setting: it comes back
+    /// when boxes are turned off, MyDock exits, or Explorer restarts).
+    fn show_desktop_icons(&mut self, show: bool) {
+        unsafe {
+            if show {
+                if let Some(lv) = self.icons_hidden.take() {
+                    let _ = ShowWindow(lv, SW_SHOWNA);
+                }
+            } else if self.icons_hidden.is_none() {
+                if let Some(lv) = desktop_list_view() {
+                    let _ = ShowWindow(lv, SW_HIDE);
+                    self.icons_hidden = Some(lv);
+                }
+            }
+        }
+    }
+}
+
+impl Drop for Desk {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        unsafe {
+            let _ = UnhookWindowsHookEx(self.hook);
+            let _ = KillTimer(self.host, TIMER_DESK_TICK);
+        }
+        HIT.with(|h| h.borrow_mut().clear());
+        CAPTURE.with(|c| c.set(false));
+        HOVERING.with(|c| c.set(false));
+        self.show_desktop_icons(true);
+        for card in std::mem::take(&mut self.cards) {
+            self.drop_view(card.view);
+        }
+        self.commit();
+    }
+}
+
+/// Card size. `drives`: how many disks the system monitor lists.
+fn size_of(card: &Card, s: f32, drives: usize) -> (i32, i32) {
+    match card.kind {
+        Kind::Box(_) => {
+            let w = (COLS * CELL_W + 2.0 * PAD) * s;
+            if card.collapsed {
+                return (w as i32, (HEADER * s) as i32);
+            }
+            let rows = (card.items.len() as f32 / COLS).ceil().clamp(1.0, MAX_ROWS);
+            (w as i32, ((HEADER + 4.0 + rows * CELL_H + 6.0) * s) as i32)
+        }
+        Kind::Clock => ((WIDGET_W * s) as i32, (132.0 * s) as i32),
+        Kind::Calendar => ((WIDGET_W * s) as i32, (240.0 * s) as i32),
+        Kind::System => ((WIDGET_W * s) as i32, ((14.0 + (2 + drives) as f32 * SYS_ROW + 4.0) * s) as i32),
+    }
+}
+
+impl Desk {
+    /// The local disks the system monitor shows (all fixed disks unless hidden in its menu).
+    fn visible_drives(&self) -> Vec<(String, String)> {
+        fixed_drives().into_iter().filter(|(l, _)| !self.cfg.hidden_drives.iter().any(|d| d.eq_ignore_ascii_case(l))).collect()
+    }
+}
+
+/// Fixed (local) disks: ("C:", volume label).
+fn fixed_drives() -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    unsafe {
+        let mask = GetLogicalDrives();
+        for k in 0..26u32 {
+            if mask & (1 << k) == 0 {
+                continue;
+            }
+            let letter = format!("{}:", (b'A' + k as u8) as char);
+            let root = HSTRING::from(format!("{letter}\\"));
+            if GetDriveTypeW(&root) != 3 {
+                // DRIVE_FIXED only (no optical / network / removable).
+                continue;
+            }
+            let mut label = [0u16; 128];
+            let _ = GetVolumeInformationW(&root, Some(&mut label), None, None, None, None);
+            let n = label.iter().position(|&c| c == 0).unwrap_or(0);
+            out.push((letter, String::from_utf16_lossy(&label[..n])));
+        }
+    }
+    out
+}
+
+/// A soft shadow: stacked rounded rects fading outwards (cheap stand-in for a blur).
+unsafe fn draw_shadow(dc: &ID2D1DeviceContext, w: f32, h: f32, m: f32, radius: f32) {
+    const STEPS: usize = 14;
+    let Ok(b) = dc.CreateSolidColorBrush(&D2D1_COLOR_F { r: 0.0, g: 0.0, b: 0.0, a: 0.028 }, None) else { return };
+    for k in 0..STEPS {
+        let grow = m * (1.0 - k as f32 / (STEPS - 1) as f32);
+        let r = rect(m - grow, m - grow, m + w + grow, m + h + grow);
+        dc.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: r, radiusX: radius + grow, radiusY: radius + grow }, &b);
+    }
+}
+
+fn days_in_month(year: i32, month: i32) -> i32 {
+    match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        _ => {
+            if (year % 4 == 0 && year % 100 != 0) || year % 400 == 0 {
+                29
+            } else {
+                28
+            }
+        }
+    }
+}
+
+fn rect(l: f32, t: f32, r: f32, b: f32) -> D2D_RECT_F {
+    D2D_RECT_F { left: l, top: t, right: r, bottom: b }
+}
+
+/// Small drawing helpers (white content with a soft shadow, like the dock).
+struct Painter<'a> {
+    dc: &'a ID2D1DeviceContext,
+    gfx: &'a Gfx,
+    s: f32,
+}
+
+impl Painter<'_> {
+    unsafe fn format(&self, family: &str, size: f32, weight: DWRITE_FONT_WEIGHT, align: DWRITE_TEXT_ALIGNMENT, wrap: bool) -> Option<IDWriteTextFormat> {
+        let f = self.gfx.text_format(family, size * self.s, weight, align, wrap)?;
+        if let Ok(sign) = self.gfx.dwrite.CreateEllipsisTrimmingSign(&f) {
+            let t = DWRITE_TRIMMING { granularity: DWRITE_TRIMMING_GRANULARITY_CHARACTER, delimiter: 0, delimiterCount: 0 };
+            let _ = f.SetTrimming(&t, &sign);
+        }
+        Some(f)
+    }
+
+    unsafe fn draw(&self, text: &str, f: &IDWriteTextFormat, r: D2D_RECT_F, color: D2D1_COLOR_F, shadow: bool) {
+        let t: Vec<u16> = text.encode_utf16().collect();
+        if shadow {
+            if let Ok(b) = self.dc.CreateSolidColorBrush(&D2D1_COLOR_F { r: 0.0, g: 0.0, b: 0.0, a: 0.4 }, None) {
+                let d = rect(r.left, r.top + self.s, r.right, r.bottom + self.s);
+                self.dc.DrawText(&t, f, &d, &b, D2D1_DRAW_TEXT_OPTIONS_CLIP, DWRITE_MEASURING_MODE_NATURAL);
+            }
+        }
+        if let Ok(b) = self.dc.CreateSolidColorBrush(&color, None) {
+            self.dc.DrawText(&t, f, &r, &b, D2D1_DRAW_TEXT_OPTIONS_CLIP, DWRITE_MEASURING_MODE_NATURAL);
+        }
+    }
+
+    unsafe fn text(&self, text: &str, family: &str, size: f32, weight: DWRITE_FONT_WEIGHT, align: DWRITE_TEXT_ALIGNMENT, r: D2D_RECT_F, alpha: f32) {
+        if let Some(f) = self.format(family, size, weight, align, false) {
+            self.draw(text, &f, r, D2D1_COLOR_F { r: 1.0, g: 1.0, b: 1.0, a: alpha }, true);
+        }
+    }
+
+    unsafe fn text_color(&self, text: &str, size: f32, weight: DWRITE_FONT_WEIGHT, r: D2D_RECT_F, color: D2D1_COLOR_F) {
+        if let Some(f) = self.format("Segoe UI Variable Text", size, weight, DWRITE_TEXT_ALIGNMENT_CENTER, false) {
+            self.draw(text, &f, r, color, false);
+        }
+    }
+
+    /// Item label: up to two centered lines.
+    unsafe fn label(&self, text: &str, r: D2D_RECT_F) {
+        if let Some(f) = self.format("Segoe UI Variable Text", 11.5, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_CENTER, true) {
+            let _ = f.SetWordWrapping(DWRITE_WORD_WRAPPING_EMERGENCY_BREAK);
+            self.draw(text, &f, r, D2D1_COLOR_F { r: 1.0, g: 1.0, b: 1.0, a: 0.95 }, true);
+        }
+    }
+
+    unsafe fn fill(&self, r: D2D_RECT_F, alpha: f32) {
+        if let Ok(b) = self.dc.CreateSolidColorBrush(&D2D1_COLOR_F { r: 1.0, g: 1.0, b: 1.0, a: alpha }, None) {
+            self.dc.FillRectangle(&r, &b);
+        }
+    }
+
+    unsafe fn round(&self, r: D2D_RECT_F, radius: f32, alpha: f32) {
+        if let Ok(b) = self.dc.CreateSolidColorBrush(&D2D1_COLOR_F { r: 1.0, g: 1.0, b: 1.0, a: alpha }, None) {
+            self.dc.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: r, radiusX: radius, radiusY: radius }, &b);
+        }
+    }
+}
+
+/// The dock's glass look on a card: material tint, top sheen, hairline and specular rim.
+unsafe fn glass(dc: &ID2D1DeviceContext, w: f32, h: f32, radius: f32, s: f32, look: Look) {
+    let m = Material::of(look);
+    let shape = |inset: f32| D2D1_ROUNDED_RECT { rect: rect(inset, inset, w - inset, h - inset), radiusX: (radius - inset).max(0.0), radiusY: (radius - inset).max(0.0) };
+    let tint = D2D1_COLOR_F { r: m.tint.R as f32 / 255.0, g: m.tint.G as f32 / 255.0, b: m.tint.B as f32 / 255.0, a: m.tint.A as f32 / 255.0 };
+    if let Ok(b) = dc.CreateSolidColorBrush(&tint, None) {
+        dc.FillRoundedRectangle(&shape(0.0), &b);
+    }
+    let rt: &ID2D1RenderTarget = dc;
+    let gradient = |stops: &[(f32, f32)], end: (f32, f32)| -> Option<ID2D1LinearGradientBrush> {
+        let stops: Vec<D2D1_GRADIENT_STOP> = stops.iter().map(|(p, a)| D2D1_GRADIENT_STOP { position: *p, color: D2D1_COLOR_F { r: 1.0, g: 1.0, b: 1.0, a: *a } }).collect();
+        let coll = rt.CreateGradientStopCollection(&stops, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP).ok()?;
+        let props = D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES { startPoint: D2D_POINT_2F { x: 0.0, y: 0.0 }, endPoint: D2D_POINT_2F { x: end.0, y: end.1 } };
+        rt.CreateLinearGradientBrush(&props, None, &coll).ok()
+    };
+    if m.rim > 0.0 {
+        if let Some(b) = gradient(&[(0.0, 0.22 * m.rim), (0.3, 0.05 * m.rim), (0.5, 0.0)], (0.0, h.min(120.0 * s))) {
+            dc.FillRoundedRectangle(&shape(0.0), &b);
+        }
+        let thin = (1.0 * s).max(1.0);
+        if let Ok(b) = dc.CreateSolidColorBrush(&D2D1_COLOR_F { r: 1.0, g: 1.0, b: 1.0, a: 0.26 * m.rim }, None) {
+            dc.DrawRoundedRectangle(&shape(thin / 2.0), &b, thin, None);
+        }
+        let stroke = (1.5 * s).max(1.0);
+        if let Some(b) = gradient(&[(0.0, 0.9 * m.rim), (0.22, 0.3 * m.rim), (0.5, 0.0), (0.8, 0.1 * m.rim), (1.0, 0.5 * m.rim)], (w.min(h * 3.0), h)) {
+            dc.DrawRoundedRectangle(&shape(stroke / 2.0), &b, stroke, None);
+        }
+    }
+}
+
+/// This PC and Recycle Bin (always: with the desktop icons hidden they would be out of
+/// reach), plus User files / Network / Control Panel when turned on in Windows' desktop icon
+/// settings.
+fn system_items() -> Vec<Item> {
+    use windows::Win32::System::Registry::*;
+    const ITEMS: [(&str, bool); 5] = [
+        ("{20D04FE0-3AEA-1069-A2D8-08002B30309D}", true),  // This PC
+        ("{59031a47-3f72-44a7-89c5-5595fe6b30ee}", false), // User files
+        ("{F02C1A0D-BE21-4350-88B0-7367FC96EF3C}", false), // Network
+        ("{5399E694-6CE5-4D6C-8FCE-1D8870FDCBA0}", false), // Control Panel
+        ("{645FF040-5081-101B-9F08-00AA002F954E}", true),  // Recycle Bin
+    ];
+    let mut out = Vec::new();
+    for (guid, always) in ITEMS {
+        // HideDesktopIcons\NewStartPanel: 0 = shown, 1 = hidden.
+        let shown = always || unsafe {
+            let mut value = 1u32;
+            let mut size = 4u32;
+            RegGetValueW(
+                HKEY_CURRENT_USER,
+                w!("Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\HideDesktopIcons\\NewStartPanel"),
+                &HSTRING::from(guid),
+                RRF_RT_REG_DWORD,
+                None,
+                Some(&mut value as *mut u32 as *mut _),
+                Some(&mut size),
+            )
+            .is_ok()
+                && value == 0
+        };
+        if !shown {
+            continue;
+        }
+        let parse = format!("shell:::{guid}");
+        let name = unsafe {
+            SHCreateItemFromParsingName::<_, _, IShellItem>(&HSTRING::from(parse.as_str()), None)
+                .ok()
+                .and_then(|i| i.GetDisplayName(SIGDN_NORMALDISPLAY).ok())
+                .map(|p| {
+                    let s = p.to_string().unwrap_or_default();
+                    windows::Win32::System::Com::CoTaskMemFree(Some(p.0 as *const _));
+                    s
+                })
+        };
+        let Some(name) = name.filter(|n| !n.is_empty()) else { continue };
+        out.push(Item { name, key: format!("desk:{parse}"), path: PathBuf::from(parse), cat: Cat::System });
+    }
+    out
+}
+
+/// The user's and the public Desktop folders.
+fn desktop_dirs() -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    for id in [FOLDERID_Desktop, FOLDERID_PublicDesktop] {
+        unsafe {
+            if let Ok(p) = SHGetKnownFolderPath(&id, KNOWN_FOLDER_FLAG(0), None) {
+                if let Ok(s) = p.to_string() {
+                    out.push(PathBuf::from(s));
+                }
+                windows::Win32::System::Com::CoTaskMemFree(Some(p.0 as *const _));
+            }
+        }
+    }
+    out
+}
+
+/// Post WM_DESK_CHANGED whenever a Desktop folder's contents change (background thread).
+fn watch_desktop(host: HWND, stop: Arc<AtomicBool>) {
+    let host = host.0 as isize;
+    let dirs = desktop_dirs();
+    std::thread::spawn(move || unsafe {
+        let handles: Vec<HANDLE> = dirs
+            .iter()
+            .filter_map(|d| FindFirstChangeNotificationW(&HSTRING::from(d.as_os_str()), false, FILE_NOTIFY_CHANGE_FILE_NAME | FILE_NOTIFY_CHANGE_DIR_NAME).ok())
+            .collect();
+        if handles.is_empty() {
+            return;
+        }
+        while !stop.load(Ordering::Relaxed) {
+            let r = WaitForMultipleObjects(&handles, false, 1000).0 as usize;
+            if r < handles.len() {
+                let _ = PostMessageW(HWND(host as *mut _), WM_DESK_CHANGED, WPARAM(0), LPARAM(0));
+                let _ = FindNextChangeNotification(handles[r]);
+            }
+        }
+        for h in handles {
+            let _ = FindCloseChangeNotification(h);
+        }
+    });
+}
+
+/// The desktop's icon list view (SysListView32 inside SHELLDLL_DefView).
+fn desktop_list_view() -> Option<HWND> {
+    unsafe extern "system" fn find(h: HWND, lp: LPARAM) -> BOOL {
+        if let Ok(defview) = FindWindowExW(h, HWND::default(), w!("SHELLDLL_DefView"), PCWSTR::null()) {
+            if let Ok(lv) = FindWindowExW(defview, HWND::default(), w!("SysListView32"), PCWSTR::null()) {
+                *(lp.0 as *mut HWND) = lv;
+                return FALSE;
+            }
+        }
+        TRUE
+    }
+    let mut lv = HWND::default();
+    unsafe {
+        let _ = EnumWindows(Some(find), LPARAM(&mut lv as *mut HWND as isize));
+    }
+    (!lv.0.is_null()).then_some(lv)
+}
+
+/// Monitors in menu order: the primary one first, then left to right.
+pub fn ordered_monitors(mut monitors: Vec<RECT>) -> Vec<RECT> {
+    let primary = |m: &RECT| m.left <= 0 && m.top <= 0 && m.right > 0 && m.bottom > 0;
+    monitors.sort_by_key(|m| (!primary(m), m.left, m.top));
+    monitors
+}
+
+/// Whether `pt` is on the desktop itself (not on some window above it).
+fn on_desktop(pt: POINT) -> bool {
+    unsafe {
+        let h = WindowFromPoint(pt);
+        if h.0.is_null() {
+            return false;
+        }
+        let root = GetAncestor(h, GA_ROOT);
+        let mut class = [0u16; 32];
+        let n = GetClassNameW(root, &mut class) as usize;
+        let class = String::from_utf16_lossy(&class[..n]);
+        class == "Progman" || class == "WorkerW"
+    }
+}
+
+fn pack(pt: POINT) -> LPARAM {
+    LPARAM(((pt.y as u16 as u32) << 16 | (pt.x as u16 as u32)) as isize)
+}
+
+/// Inverse of `pack` (screen coordinates may be negative).
+pub fn unpack(lp: LPARAM) -> POINT {
+    POINT { x: (lp.0 & 0xFFFF) as i16 as i32, y: ((lp.0 >> 16) & 0xFFFF) as i16 as i32 }
+}
+
+unsafe extern "system" fn mouse_hook(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    if code >= 0 {
+        let info = &*(lp.0 as *const MSLLHOOKSTRUCT);
+        let pt = info.pt;
+        let msg = wp.0 as u32;
+        let capture = CAPTURE.with(|c| c.get());
+        let inside = HIT.with(|h| h.borrow().iter().any(|r| pt.x >= r.left && pt.x < r.right && pt.y >= r.top && pt.y < r.bottom));
+        let route = capture || (inside && on_desktop(pt));
+        if route || (msg == WM_MOUSEMOVE && HOVERING.with(|h| h.get())) {
+            let host = HWND(HOOK_HOST.with(|h| h.get()) as *mut _);
+            if msg == WM_MOUSEWHEEL {
+                let delta = (info.mouseData >> 16) as u16 as i16;
+                let _ = PostMessageW(host, WM_DESK_WHEEL, WPARAM(delta as u16 as usize), pack(pt));
+            } else {
+                let _ = PostMessageW(host, WM_DESK_MOUSE, WPARAM(msg as usize), pack(pt));
+            }
+            // Clicks and wheel on a card are ours; the desktop must not see them.
+            if route && msg != WM_MOUSEMOVE {
+                return LRESULT(1);
+            }
+        }
+    }
+    CallNextHookEx(HHOOK::default(), code, wp, lp)
+}

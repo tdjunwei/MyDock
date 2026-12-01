@@ -1,0 +1,333 @@
+//! Installed apps and the Start "Pinned" list.
+//!
+//! * All apps: `shell:AppsFolder` — the same source as Windows' "All apps", so it includes
+//!   Store/UWP apps (Settings, Calculator…) as well as desktop programs.
+//! * Pinned: the user's own Windows Start pins, via `Export-StartLayout` (run on a background
+//!   thread, ~1 s; the result is cached and refreshed at most once a minute).
+
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use windows::core::{w, Result, HSTRING};
+use windows::Win32::Foundation::HWND;
+use windows::Win32::Graphics::Direct2D::ID2D1Bitmap;
+use windows::Win32::System::Com::CoTaskMemFree;
+use windows::Win32::UI::Shell::*;
+use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+
+use std::collections::{HashMap, HashSet};
+
+use crate::gfx::Gfx;
+use crate::iconloader::{IconLoader, Source, ICON_PX};
+
+#[derive(Clone, PartialEq, Debug)]
+enum Target {
+    /// Parsing name inside shell:AppsFolder (an AUMID or a path).
+    AppsFolder(String),
+    /// A file (Start Menu shortcut).
+    File(String),
+}
+
+#[derive(Clone)]
+pub struct AppEntry {
+    pub name: String,
+    lower: String,
+    target: Target,
+}
+
+/// One pin as exported by Export-StartLayout.
+#[derive(Clone)]
+enum Pin {
+    App(String),
+    Link(String),
+}
+
+pub struct Catalog {
+    pub apps: Vec<AppEntry>,
+    pub pinned: Vec<AppEntry>,
+    loader: IconLoader,
+    icons: HashMap<String, Option<ID2D1Bitmap>>,
+    requested: HashSet<String>,
+    loaded: Option<Instant>,
+    pins: Arc<Mutex<Option<Vec<Pin>>>>,
+    pins_requested: Option<Instant>,
+    pins_resolved: bool,
+}
+
+/// Entries that are noise in a launcher.
+const SKIP: &[&str] = &["uninstall", "卸载", "uninst", "readme", "release notes", "website", "documentation", "帮助", "help"];
+
+impl Catalog {
+    /// `notify` is called (from the loader thread) whenever decoded icons are ready.
+    pub fn new(notify: impl Fn() + Send + 'static) -> Self {
+        Self {
+            apps: Vec::new(),
+            pinned: Vec::new(),
+            loader: IconLoader::start(notify),
+            icons: HashMap::new(),
+            requested: HashSet::new(),
+            loaded: None,
+            pins: Arc::new(Mutex::new(None)),
+            pins_requested: None,
+            pins_resolved: false,
+        }
+    }
+
+    /// The cached icon of `e`; if not loaded yet, queue it for the background loader.
+    pub fn icon(&mut self, e: &AppEntry) -> Option<ID2D1Bitmap> {
+        let key = e.key();
+        if let Some(b) = self.icons.get(&key) {
+            return b.clone();
+        }
+        if self.requested.insert(key.clone()) {
+            self.loader.request(key, e.source());
+        }
+        None
+    }
+
+    /// Whether `e`'s icon is settled (loaded, or known to be missing).
+    pub fn icon_settled(&self, e: &AppEntry) -> bool {
+        self.icons.contains_key(&e.key())
+    }
+
+    /// Turn finished background decodes into bitmaps. Returns how many arrived.
+    pub fn accept_icons(&mut self, gfx: &Gfx) -> usize {
+        let done: Vec<_> = self.loader.done.lock().map(|mut d| std::mem::take(&mut *d)).unwrap_or_default();
+        let n = done.len();
+        for d in done {
+            let bmp = d.pixels.as_deref().and_then(|px| gfx.bitmap_from_pixels(px, ICON_PX, ICON_PX));
+            self.icons.insert(d.key, bmp);
+        }
+        n
+    }
+
+    /// Preload the pinned icons (the start menu's first view) in the background. "All apps"
+    /// icons load on demand as rows scroll into view — preloading all of them would pull many
+    /// shell icon handlers into memory for icons that may never be shown.
+    pub fn warm_icons(&mut self) {
+        self.resolve_pins();
+        let pinned: Vec<AppEntry> = self.pinned.clone();
+        for e in &pinned {
+            let _ = self.icon(e);
+        }
+    }
+
+    /// Reload all apps if older than a minute; refresh pins in the background.
+    pub fn refresh(&mut self) {
+        if !self.loaded.is_some_and(|t| t.elapsed() < Duration::from_secs(60)) {
+            if let Ok(apps) = enumerate() {
+                self.apps = apps;
+                self.loaded = Some(Instant::now());
+                self.pins_resolved = false;
+            }
+        }
+        self.request_pins();
+        self.resolve_pins();
+    }
+
+    /// Start (at most once a minute) a background Export-StartLayout.
+    pub fn request_pins(&mut self) {
+        if self.pins_requested.is_some_and(|t| t.elapsed() < Duration::from_secs(60)) {
+            return;
+        }
+        self.pins_requested = Some(Instant::now());
+        let out = self.pins.clone();
+        std::thread::spawn(move || {
+            if let Some(pins) = export_pins() {
+                if let Ok(mut slot) = out.lock() {
+                    *slot = Some(pins);
+                }
+            }
+        });
+    }
+
+    /// Turn exported pins into entries (names/targets), once they have arrived.
+    fn resolve_pins(&mut self) {
+        let Some(pins) = self.pins.lock().ok().and_then(|p| p.clone()) else { return };
+        if self.pins_resolved && !self.pinned.is_empty() {
+            return;
+        }
+        self.pinned = pins
+            .iter()
+            .filter_map(|pin| match pin {
+                Pin::App(id) => self
+                    .apps
+                    .iter()
+                    .find(|a| a.target == Target::AppsFolder(id.clone()))
+                    .cloned()
+                    .or_else(|| AppEntry::from_target(Target::AppsFolder(id.clone()))),
+                Pin::Link(path) => AppEntry::from_target(Target::File(path.clone())),
+            })
+            .collect();
+        self.pins_resolved = true;
+    }
+
+    /// Whether the pinned list is available (pins may still be loading on first start).
+    pub fn has_pins(&mut self) -> bool {
+        self.resolve_pins();
+        !self.pinned.is_empty()
+    }
+
+    /// Apps whose name contains `query` (case-insensitive).
+    pub fn search(&self, query: &str) -> Vec<AppEntry> {
+        let q = query.trim().to_lowercase();
+        self.apps.iter().filter(|a| q.is_empty() || a.lower.contains(&q)).cloned().collect()
+    }
+}
+
+/// Run Export-StartLayout (hidden) and parse its JSON.
+fn export_pins() -> Option<Vec<Pin>> {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let file = std::env::temp_dir().join("mydock_start_layout.json");
+    let command = format!("Export-StartLayout -Path '{}'", file.display().to_string().replace('\'', "''"));
+    let status = std::process::Command::new("powershell.exe")
+        .args(["-NoProfile", "-NonInteractive", "-Command", &command])
+        .creation_flags(CREATE_NO_WINDOW)
+        .status()
+        .ok()?;
+    if !status.success() {
+        return None;
+    }
+    let text = std::fs::read_to_string(&file).ok()?;
+    let json: serde_json::Value = serde_json::from_str(text.trim_start_matches('\u{feff}')).ok()?;
+    let pins = json.get("pinnedList")?.as_array()?;
+    Some(
+        pins.iter()
+            .filter_map(|p| {
+                if let Some(id) = p.get("packagedAppId").or_else(|| p.get("desktopAppId")).and_then(|v| v.as_str()) {
+                    Some(Pin::App(id.to_string()))
+                } else {
+                    p.get("desktopAppLink").and_then(|v| v.as_str()).map(|l| Pin::Link(expand_env(l)))
+                }
+            })
+            .collect(),
+    )
+}
+
+/// Expand %VAR% references.
+fn expand_env(s: &str) -> String {
+    let mut out = String::new();
+    let mut rest = s;
+    while let Some(a) = rest.find('%') {
+        out.push_str(&rest[..a]);
+        let after = &rest[a + 1..];
+        match after.find('%') {
+            Some(b) => {
+                let name = &after[..b];
+                out.push_str(&std::env::var(name).unwrap_or_else(|_| format!("%{name}%")));
+                rest = &after[b + 1..];
+            }
+            None => {
+                out.push_str(&rest[a..]);
+                rest = "";
+            }
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+fn enumerate() -> Result<Vec<AppEntry>> {
+    unsafe {
+        let folder: IShellItem = SHCreateItemFromParsingName(w!("shell:AppsFolder"), None)?;
+        let items: IEnumShellItems = folder.BindToHandler(None, &BHID_EnumItems)?;
+        let mut out = Vec::new();
+        loop {
+            let mut batch = [None];
+            let mut fetched = 0u32;
+            if items.Next(&mut batch, Some(&mut fetched)).is_err() || fetched == 0 {
+                break;
+            }
+            let Some(item) = batch[0].take() else { break };
+            let (Ok(name), Ok(parse)) = (display_name(&item, SIGDN_NORMALDISPLAY), display_name(&item, SIGDN_PARENTRELATIVEPARSING)) else {
+                continue;
+            };
+            let lower = name.to_lowercase();
+            let target = parse.to_lowercase();
+            // Skip uninstallers/docs and web links ("Homepage on the Web", .url shortcuts).
+            if SKIP.iter().any(|s| lower.contains(s))
+                || lower.ends_with("on the web")
+                || target.starts_with("http")
+                || target.ends_with(".url")
+                || target.ends_with(".chm")
+                || target.ends_with(".pdf")
+                || target.ends_with(".txt")
+                || target.ends_with(".html")
+            {
+                continue;
+            }
+            out.push(AppEntry { name, lower, target: Target::AppsFolder(parse) });
+        }
+        out.sort_by(|a, b| a.lower.cmp(&b.lower));
+        out.dedup_by(|a, b| a.lower == b.lower);
+        Ok(out)
+    }
+}
+
+unsafe fn display_name(item: &IShellItem, kind: SIGDN) -> Result<String> {
+    let p = item.GetDisplayName(kind)?;
+    let s = p.to_string().unwrap_or_default();
+    CoTaskMemFree(Some(p.0 as *const _));
+    Ok(s)
+}
+
+impl AppEntry {
+    fn from_target(target: Target) -> Option<Self> {
+        let mut e = AppEntry { name: String::new(), lower: String::new(), target };
+        let item = e.item().ok()?;
+        e.name = unsafe { display_name(&item, SIGDN_NORMALDISPLAY).ok()? };
+        e.lower = e.name.to_lowercase();
+        Some(e)
+    }
+
+    /// Stable identity (cache key).
+    pub fn key(&self) -> String {
+        match &self.target {
+            Target::AppsFolder(p) => format!("app:{p}"),
+            Target::File(p) => format!("file:{p}"),
+        }
+    }
+
+    fn source(&self) -> Source {
+        match &self.target {
+            Target::AppsFolder(p) if p.contains('!') => Source::Package(p.clone()),
+            Target::AppsFolder(p) => Source::Shell(format!("shell:AppsFolder\\{p}")),
+            Target::File(p) => Source::Shell(p.clone()),
+        }
+    }
+
+    /// Shell parsing name (for the system context menu).
+    pub fn parsing_name(&self) -> String {
+        match &self.target {
+            Target::AppsFolder(p) => format!("shell:AppsFolder\\{p}"),
+            Target::File(p) => p.clone(),
+        }
+    }
+
+    fn item(&self) -> Result<IShellItem> {
+        let path = match &self.target {
+            Target::AppsFolder(p) => HSTRING::from(format!("shell:AppsFolder\\{p}")),
+            Target::File(p) => HSTRING::from(p.as_str()),
+        };
+        unsafe { SHCreateItemFromParsingName(&path, None) }
+    }
+
+    /// Execute the shell item exactly as Explorer would.
+    pub fn launch(&self) {
+        unsafe {
+            let Ok(item) = self.item() else { return };
+            let Ok(pidl) = SHGetIDListFromObject(&item) else { return };
+            let mut info = SHELLEXECUTEINFOW {
+                cbSize: std::mem::size_of::<SHELLEXECUTEINFOW>() as u32,
+                fMask: SEE_MASK_INVOKEIDLIST,
+                hwnd: HWND::default(),
+                lpIDList: pidl as *mut _,
+                nShow: SW_SHOWNORMAL.0,
+                ..Default::default()
+            };
+            let _ = ShellExecuteExW(&mut info);
+            CoTaskMemFree(Some(pidl as *const _));
+        }
+    }
+}

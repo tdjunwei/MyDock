@@ -1,0 +1,4 @@
+# Link the C runtime statically: mydock.exe then runs on any Windows 10/11 x64 machine
+# without the Visual C++ Redistributable.
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]

@@ -1,0 +1,122 @@
+use serde::{Deserialize, Serialize};
+use std::path::PathBuf;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BarStyle {
+    /// iOS-style liquid glass: see-through, specular rim, adjustable transparency.
+    #[default]
+    Glass,
+    Acrylic,
+    Blur,
+    Transparent,
+    /// No capsules or border: the bar's upper half is clear, the lower half fades in from the
+    /// screen edge (blur + shade, strongest at the bottom).
+    Gradient,
+}
+
+impl BarStyle {
+    pub const ALL: [(BarStyle, &'static str); 5] = [
+        (BarStyle::Glass, "液态玻璃 (Liquid Glass)"),
+        (BarStyle::Gradient, "渐变（无边框）"),
+        (BarStyle::Acrylic, "深色亚克力"),
+        (BarStyle::Blur, "模糊"),
+        (BarStyle::Transparent, "全透明"),
+    ];
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(default)]
+pub struct BarConfig {
+    pub enabled: bool,
+    pub style: BarStyle,
+    /// macOS-style icon magnification on hover.
+    pub magnify: bool,
+    /// Maximum icon scale while magnifying.
+    pub magnify_scale: f32,
+    /// 0.0 = fully frosted … 1.0 = clear glass.
+    pub transparency: f32,
+}
+
+/// Transparency presets offered in the menu.
+pub const TRANSPARENCY_LEVELS: [(f32, &str); 5] =
+    [(0.9, "清透"), (0.7, "较透"), (0.5, "适中"), (0.3, "磨砂"), (0.1, "浓磨砂")];
+
+impl Default for BarConfig {
+    fn default() -> Self {
+        Self { enabled: false, style: BarStyle::default(), magnify: true, magnify_scale: 1.8, transparency: 0.7 }
+    }
+}
+
+#[derive(Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Config {
+    pub wallpaper: Option<PathBuf>,
+    pub bar: BarConfig,
+    pub island: IslandConfig,
+    pub desk: DeskConfig,
+    /// The user's original "auto-hide taskbar" setting, saved while our bar replaces the
+    /// system taskbar. `Some` means it still has to be restored (also after a crash).
+    pub taskbar_autohide_backup: Option<bool>,
+}
+
+impl Config {
+    fn path() -> Option<PathBuf> {
+        std::env::var_os("APPDATA").map(|p| PathBuf::from(p).join("MyDock").join("config.json"))
+    }
+
+    pub fn load() -> Self {
+        Self::path()
+            .and_then(|p| std::fs::read(p).ok())
+            .and_then(|b| serde_json::from_slice(&b).ok())
+            .unwrap_or_default()
+    }
+
+    pub fn save(&self) {
+        let Some(path) = Self::path() else { return };
+        if let Some(dir) = path.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        if let Ok(bytes) = serde_json::to_vec_pretty(self) {
+            let _ = std::fs::write(path, bytes);
+        }
+    }
+}
+
+/// Desktop boxes (auto-sorted by type) and widgets.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DeskConfig {
+    /// Show desktop items in boxes by type (desktop icons are hidden meanwhile).
+    pub boxes: bool,
+    /// Enabled widgets: "clock", "calendar", "system".
+    pub widgets: Vec<String>,
+    /// Card positions (screen pixels) by id ("box:文档", "clock"…).
+    pub positions: std::collections::HashMap<String, [i32; 2]>,
+    /// Collapsed boxes by id.
+    pub collapsed: Vec<String>,
+    /// Monitor for new cards: 0 = primary, then the others left to right.
+    pub monitor: usize,
+    /// Disks the system monitor does not list ("D:"…).
+    pub hidden_drives: Vec<String>,
+    /// The desktop music visualizer is turned off (on by default).
+    pub visualizer_off: bool,
+}
+
+impl DeskConfig {
+    pub fn any(&self) -> bool {
+        self.boxes || !self.widgets.is_empty()
+    }
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(default)]
+pub struct IslandConfig {
+    pub enabled: bool,
+}
+
+impl Default for IslandConfig {
+    fn default() -> Self {
+        Self { enabled: true }
+    }
+}

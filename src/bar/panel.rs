@@ -1,0 +1,583 @@
+//! One bar on one monitor, built from composition visuals:
+//!
+//! ```text
+//! root
+//!  ├─ glass      shared material (blurred desktop + tint + grain + highlight)
+//!  ├─ items…     icon sprites (Offset/Scale animate implicitly → magnification)
+//!  ├─ dots…      active-window indicators
+//!  ├─ tray       notification-area icons (drawn surface)
+//!  └─ clock
+//! ```
+//!
+//! The window is taller than the bar when magnification is on, so enlarged icons have room
+//! above it. A window region limits it to the bar strip whenever the mouse is elsewhere, so
+//! the transparent area never blocks clicks on windows behind.
+
+use std::f32::consts::PI;
+
+use windows::core::{w, Interface, Result};
+use windows::Win32::Foundation::*;
+use windows::Win32::Graphics::Direct2D::Common::{D2D1_COLOR_F, D2D_RECT_F};
+use windows::Win32::Graphics::Direct2D::*;
+use windows::Win32::Graphics::DirectWrite::*;
+use windows::Win32::Graphics::Gdi::{CreateRectRgn, SetWindowRgn};
+use windows::Win32::System::SystemInformation::GetLocalTime;
+use windows::Win32::System::WinRT::Composition::ICompositorDesktopInterop;
+use windows::Win32::UI::Shell::*;
+use windows::Win32::UI::WindowsAndMessaging::*;
+use windows::UI::Composition::Desktop::DesktopWindowTarget;
+use windows::UI::Composition::*;
+
+use super::{Hit, Settings, WM_APPBAR};
+use crate::comp::{self, color, v2, v3, Comp, Glass};
+use crate::gfx::Gfx;
+
+// Layout, in DIPs (scaled by monitor DPI).
+pub const BAR_HEIGHT: f32 = 52.0;
+pub const ICON: f32 = 36.0;
+pub const SPACING: f32 = 8.0;
+pub const CLOCK_WIDTH: f32 = 96.0;
+/// One tray icon cell.
+pub const TRAY_CELL: f32 = 30.0;
+/// Icon motion: fast ease-out, restarted on every new target (smooth exponential follow).
+const ANIM_MS: u64 = 160;
+
+pub struct Item {
+    pub hit: Hit,
+    visual: SpriteVisual,
+    dot: SpriteVisual,
+    /// Implicit animations are attached after the first placement (so it doesn't fly in).
+    placed: bool,
+}
+
+pub struct Panel {
+    pub hwnd: HWND,
+    pub s: f32,
+    pub bar_h: f32,
+    pub extra: f32,
+    pub w: f32,
+    _target: DesktopWindowTarget,
+    root: ContainerVisual,
+    /// Floating capsule behind the start button + app icons (the "dock").
+    dock_glass: Glass,
+    /// Floating capsule behind the tray + clock.
+    tray_glass: Glass,
+    /// Gradient style: full-width blur (masked to fade upwards) and shade.
+    band_blur: ContainerVisual,
+    band_tint: SpriteVisual,
+    band_stops: Vec<(CompositionColorGradientStop, f32)>,
+    _clock: SpriteVisual,
+    clock_surface: CompositionDrawingSurface,
+    tray: SpriteVisual,
+    tray_surface: Option<CompositionDrawingSurface>,
+    /// Rounded highlight under the hovered tray item / clock (glides between items).
+    hover: SpriteVisual,
+    hover_brush: CompositionColorBrush,
+    pub items: Vec<Item>,
+    /// Tray icon hit boxes (window coordinates), set by the owner when the tray is redrawn.
+    pub tray_slots: Vec<(D2D_RECT_F, Hit)>,
+    /// Hit-test rectangles (window coordinates) from the latest layout.
+    pub slots: Vec<(D2D_RECT_F, Hit)>,
+    pub mouse_x: Option<f32>,
+    /// Window top-left in screen coordinates.
+    origin: POINT,
+    pub expanded: bool,
+    pub tracking_mouse: bool,
+}
+
+fn appbar_data(hwnd: HWND) -> APPBARDATA {
+    APPBARDATA { cbSize: std::mem::size_of::<APPBARDATA>() as u32, hWnd: hwnd, ..Default::default() }
+}
+
+impl Panel {
+    pub fn new(comp: &Comp, gfx: &Gfx, hinstance: HINSTANCE, class: windows::core::PCWSTR, mon: RECT, scale: f32, settings: &Settings) -> Result<Self> {
+        let s = scale;
+        let bar_h = (BAR_HEIGHT * s).round();
+        let max_scale = if settings.magnify { settings.magnify_scale.max(1.0) } else { 1.0 };
+        let extra = if max_scale > 1.0 { (ICON * s * (max_scale - 1.0) + 6.0 * s).ceil() } else { 0.0 };
+        let w = (mon.right - mon.left) as f32;
+        let total_h = (bar_h + extra) as i32;
+
+        unsafe {
+            let hwnd = CreateWindowExW(
+                WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_NOREDIRECTIONBITMAP,
+                class,
+                w!("MyDock Bar"),
+                WS_POPUP,
+                mon.left,
+                mon.bottom - total_h,
+                w as i32,
+                total_h,
+                HWND::default(),
+                HMENU::default(),
+                hinstance,
+                None,
+            )?;
+
+            // Reserve only the bar strip so maximized windows stop above it.
+            let mut abd = appbar_data(hwnd);
+            abd.uCallbackMessage = WM_APPBAR;
+            SHAppBarMessage(ABM_NEW, &mut abd);
+            abd.uEdge = ABE_BOTTOM;
+            abd.rc = RECT { left: mon.left, top: mon.bottom - bar_h as i32, right: mon.right, bottom: mon.bottom };
+            SHAppBarMessage(ABM_QUERYPOS, &mut abd);
+            abd.rc.top = abd.rc.bottom - bar_h as i32;
+            SHAppBarMessage(ABM_SETPOS, &mut abd);
+            let bottom = abd.rc.bottom;
+
+            SetWindowPos(hwnd, HWND_TOPMOST, mon.left, bottom - total_h, w as i32, total_h, SWP_NOACTIVATE | SWP_SHOWWINDOW)?;
+            comp::enable_host_backdrop(hwnd);
+
+            let c = &comp.compositor;
+            let interop: ICompositorDesktopInterop = c.cast()?;
+            let target = interop.CreateDesktopWindowTarget(hwnd, true)?;
+            let root = c.CreateContainerVisual()?;
+            target.SetRoot(&root)?;
+            let children = root.Children()?;
+
+            let (cap_top, cap_h) = capsule_band(extra, bar_h, s);
+            // Dock: iOS-style rounded rect; tray: full capsule.
+            let dock_glass = Glass::new(comp, settings.look(), cap_h * 2.0, cap_h, cap_h * 0.36, s, true)?;
+            dock_glass.root.SetOffset(v3((w - cap_h * 2.0) / 2.0, cap_top, 0.0))?;
+            children.InsertAtTop(&dock_glass.root)?;
+            let tray_glass = Glass::new(comp, settings.look(), cap_h * 2.0, cap_h, cap_h / 2.0, s, true)?;
+            tray_glass.root.SetOffset(v3(w - cap_h * 2.0, cap_top, 0.0))?;
+            children.InsertAtTop(&tray_glass.root)?;
+
+            // Gradient style band (behind everything): clear upper half, the lower half fades in
+            // from the bottom edge — blurred desktop masked by an alpha ramp, plus a dark ramp.
+            let ramp = |stops: &[(f32, f32)], rgb: (u8, u8, u8)| -> Result<(CompositionLinearGradientBrush, Vec<(CompositionColorGradientStop, f32)>)> {
+                let b = c.CreateLinearGradientBrush()?;
+                let mut out = Vec::new();
+                for (offset, alpha) in stops {
+                    let stop = c.CreateColorGradientStopWithOffsetAndColor(*offset, color((alpha * 255.0) as u8, rgb.0, rgb.1, rgb.2))?;
+                    b.ColorStops()?.Append(&stop)?;
+                    out.push((stop, *alpha));
+                }
+                b.SetStartPoint(v2(0.0, 0.0))?;
+                b.SetEndPoint(v2(0.0, 1.0))?;
+                Ok((b, out))
+            };
+            // A mask brush can't take the host backdrop as its source, so the fading blur is
+            // built from thin strips of it with rising opacity (2-3 px each: no visible steps).
+            let band_blur = c.CreateContainerVisual()?;
+            band_blur.SetSize(v2(w, bar_h))?;
+            band_blur.SetOffset(v3(0.0, extra, 0.0))?;
+            const STRIPS: usize = 14;
+            let (from, to) = ((bar_h * 0.45).round(), bar_h);
+            let strip_h = ((to - from) / STRIPS as f32).ceil();
+            let backdrop = c.CreateHostBackdropBrush()?;
+            for k in 0..STRIPS {
+                let strip = c.CreateSpriteVisual()?;
+                strip.SetBrush(&backdrop)?;
+                let y = from + k as f32 * strip_h;
+                strip.SetOffset(v3(0.0, y, 0.0))?;
+                strip.SetSize(v2(w, strip_h.min(to - y).max(0.0)))?;
+                strip.SetOpacity(((k + 1) as f32 / STRIPS as f32).powf(1.2))?;
+                band_blur.Children()?.InsertAtTop(&strip)?;
+            }
+            let (shade, band_stops) = ramp(&[(0.0, 0.0), (0.45, 0.0), (0.75, 0.45), (1.0, 1.0)], (0, 0, 0))?;
+            let band_tint = c.CreateSpriteVisual()?;
+            band_tint.SetBrush(&shade)?;
+            band_tint.SetSize(v2(w, bar_h))?;
+            band_tint.SetOffset(v3(0.0, extra, 0.0))?;
+            children.InsertAtBottom(&band_tint)?;
+            children.InsertAtBottom(&band_blur)?;
+
+            // Hover highlight: below the tray content, above the glass.
+            let hover_brush = c.CreateColorBrushWithColor(color(46, 255, 255, 255))?;
+            let hover = c.CreateSpriteVisual()?;
+            hover.SetBrush(&hover_brush)?;
+            hover.SetOpacity(0.0)?;
+            comp.round_clip(&hover.cast()?, 7.0 * s)?;
+            let glide = c.CreateImplicitAnimationCollection()?;
+            let ease = c.CreateCubicBezierEasingFunction(v2(0.2, 0.8), v2(0.25, 1.0))?;
+            let dur = windows::Foundation::TimeSpan::from(std::time::Duration::from_millis(140));
+            let offset = c.CreateVector3KeyFrameAnimation()?;
+            offset.InsertExpressionKeyFrameWithEasingFunction(1.0, windows::core::h!("this.FinalValue"), &ease)?;
+            offset.SetDuration(dur)?;
+            offset.SetTarget(windows::core::h!("Offset"))?;
+            glide.Insert(windows::core::h!("Offset"), &offset)?;
+            let size = c.CreateVector2KeyFrameAnimation()?;
+            size.InsertExpressionKeyFrameWithEasingFunction(1.0, windows::core::h!("this.FinalValue"), &ease)?;
+            size.SetDuration(dur)?;
+            size.SetTarget(windows::core::h!("Size"))?;
+            glide.Insert(windows::core::h!("Size"), &size)?;
+            let fade = c.CreateScalarKeyFrameAnimation()?;
+            fade.InsertExpressionKeyFrameWithEasingFunction(1.0, windows::core::h!("this.FinalValue"), &ease)?;
+            fade.SetDuration(windows::Foundation::TimeSpan::from(std::time::Duration::from_millis(120)))?;
+            fade.SetTarget(windows::core::h!("Opacity"))?;
+            glide.Insert(windows::core::h!("Opacity"), &fade)?;
+            hover.SetImplicitAnimations(&glide)?;
+            children.InsertAtTop(&hover)?;
+
+            let clock_w = (CLOCK_WIDTH * s).round();
+            let clock_surface = comp.surface(clock_w, bar_h)?;
+            let clock = comp.sprite_with_surface(&clock_surface)?;
+            clock.SetSize(v2(clock_w, bar_h))?;
+            clock.SetOffset(v3(w - clock_w - 8.0 * s, extra, 0.0))?;
+            children.InsertAtTop(&clock)?;
+
+            let tray = c.CreateSpriteVisual()?;
+            children.InsertAtTop(&tray)?;
+
+            let mut panel = Self {
+                hwnd,
+                s,
+                bar_h,
+                extra,
+                w,
+                _target: target,
+                root,
+                dock_glass,
+                tray_glass,
+                band_blur,
+                band_tint,
+                band_stops,
+                _clock: clock,
+                clock_surface,
+                tray,
+                tray_surface: None,
+                hover,
+                hover_brush,
+                items: Vec::new(),
+                tray_slots: Vec::new(),
+                slots: Vec::new(),
+                mouse_x: None,
+                origin: POINT { x: mon.left, y: bottom - total_h },
+                expanded: false,
+                tracking_mouse: false,
+            };
+            panel.draw_clock(gfx)?;
+            panel.set_expanded(false);
+            panel.apply_look(settings.look())?;
+            Ok(panel)
+        }
+    }
+
+    pub fn destroy(&mut self) {
+        unsafe {
+            let mut abd = appbar_data(self.hwnd);
+            SHAppBarMessage(ABM_REMOVE, &mut abd);
+            let _ = DestroyWindow(self.hwnd);
+        }
+    }
+
+    pub fn apply_look(&mut self, look: crate::comp::Look) -> Result<()> {
+        self.dock_glass.set_look(look)?;
+        self.tray_glass.set_look(look)?;
+        // Gradient style: no capsules, the bottom band instead (strength from transparency).
+        let gradient = look.style == crate::config::BarStyle::Gradient;
+        self.dock_glass.root.SetIsVisible(!gradient)?;
+        self.tray_glass.root.SetIsVisible(!gradient)?;
+        self.band_blur.SetIsVisible(gradient)?;
+        self.band_tint.SetIsVisible(gradient)?;
+        let strength = 0.35 + 0.5 * (1.0 - look.transparency).clamp(0.0, 1.0);
+        for (stop, alpha) in &self.band_stops {
+            stop.SetColor(color((alpha * strength * 255.0) as u8, 0, 0, 0))?;
+        }
+        Ok(())
+    }
+
+    fn dot_color(&self) -> windows::UI::Color {
+        color(235, 255, 255, 255)
+    }
+
+    pub fn text_color(&self, alpha: f32) -> D2D1_COLOR_F {
+        D2D1_COLOR_F { r: 1.0, g: 1.0, b: 1.0, a: alpha }
+    }
+
+    /// Show the hover highlight over `slot` (window coordinates), or hide it. `pressed`
+    /// dims it while the button is down.
+    pub fn set_hover(&self, slot: Option<D2D_RECT_F>, pressed: bool) {
+        let Some(r) = slot else {
+            let _ = self.hover.SetOpacity(0.0);
+            return;
+        };
+        let s = self.s;
+        let (cap_top, cap_h) = capsule_band(self.extra, self.bar_h, s);
+        let inset = 5.0 * s;
+        let (x, y) = (r.left + 1.0 * s, cap_top + inset);
+        let (w, h) = ((r.right - r.left) - 2.0 * s, cap_h - 2.0 * inset);
+        let first = self.hover.Opacity().unwrap_or(0.0) < 0.01;
+        if first {
+            // Appear in place instead of gliding in from the last spot.
+            let anims = self.hover.ImplicitAnimations().ok();
+            let _ = self.hover.SetImplicitAnimations(None);
+            let _ = self.hover.SetOffset(v3(x, y, 0.0));
+            let _ = self.hover.SetSize(v2(w, h));
+            if let Some(a) = anims {
+                let _ = self.hover.SetImplicitAnimations(&a);
+            }
+        } else {
+            let _ = self.hover.SetOffset(v3(x, y, 0.0));
+            let _ = self.hover.SetSize(v2(w, h));
+        }
+        let _ = self.hover_brush.SetColor(if pressed { color(26, 255, 255, 255) } else { color(46, 255, 255, 255) });
+        let _ = self.hover.SetOpacity(1.0);
+    }
+
+    /// Place the tray/clock capsule from window-x `left` to the right edge of the clock.
+    pub fn set_tray_capsule(&mut self, comp: &Comp, left: f32) -> Result<()> {
+        let (cap_top, cap_h) = capsule_band(self.extra, self.bar_h, self.s);
+        let (cx, clock_w) = self.clock_rect();
+        let left = left - 8.0 * self.s;
+        let right = cx + clock_w + 2.0 * self.s;
+        self.tray_glass.set_size(comp, right - left, cap_h)?;
+        self.tray_glass.root.SetOffset(v3(left, cap_top, 0.0))
+    }
+
+    /// Grow the clickable region to the whole window (while magnifying) or shrink it to the bar.
+    pub fn set_expanded(&mut self, expanded: bool) {
+        self.expanded = expanded;
+        unsafe {
+            let top = if expanded || self.extra == 0.0 { 0 } else { self.extra as i32 };
+            let rgn = CreateRectRgn(0, top, self.w as i32, (self.extra + self.bar_h) as i32);
+            SetWindowRgn(self.hwnd, rgn, true);
+        }
+    }
+
+    /// Make the item visuals match `hits`, reusing existing ones so animations stay smooth.
+    pub fn set_items(&mut self, comp: &Comp, hits: &[Hit], surface_for: &mut dyn FnMut(Hit) -> Option<CompositionDrawingSurface>) -> Result<()> {
+        let children = self.root.Children()?;
+        let mut old = std::mem::take(&mut self.items);
+        let icon = (ICON * self.s).round();
+        let dot_color = self.dot_color();
+        for hit in hits {
+            if let Some(pos) = old.iter().position(|i| i.hit == *hit) {
+                self.items.push(old.remove(pos));
+                continue;
+            }
+            let visual = match surface_for(*hit) {
+                Some(surface) => comp.sprite_with_surface(&surface)?,
+                None => comp.sprite_with_color(color(60, 255, 255, 255))?,
+            };
+            visual.SetSize(v2(icon, icon))?;
+            visual.SetCenterPoint(v3(icon / 2.0, icon, 0.0))?; // grow upward from the bottom
+            let _ = comp.icon_shadow(&visual, self.s);
+            let dot = comp.sprite_with_color(dot_color)?;
+            let d = (4.0 * self.s).round();
+            dot.SetSize(v2(d, d))?;
+            comp.round_clip(&dot.cast()?, d / 2.0)?;
+            dot.SetIsVisible(false)?;
+            children.InsertAtTop(&visual)?;
+            children.InsertAtTop(&dot)?;
+            self.items.push(Item { hit: *hit, visual, dot, placed: false });
+        }
+        for gone in old {
+            let _ = children.Remove(&gone.visual);
+            let _ = children.Remove(&gone.dot);
+        }
+        // The dock capsule hugs the resting icons.
+        let (cap_top, cap_h) = capsule_band(self.extra, self.bar_h, self.s);
+        let width = self.items.len() as f32 * (icon + SPACING * self.s) + 12.0 * self.s;
+        self.dock_glass.set_size(comp, width, cap_h)?;
+        self.dock_glass.root.SetOffset(v3(((self.w - width) / 2.0).round(), cap_top, 0.0))?;
+        Ok(())
+    }
+
+    /// Position (and magnify) every item. Open windows get a dot, the active one a short
+    /// bar, minimized ones no indicator and a slightly faded icon.
+    pub fn layout(&mut self, comp: &Comp, settings: &Settings, active: HWND) -> Result<()> {
+        let s = self.s;
+        let icon = (ICON * s).round();
+        let spacing = SPACING * s;
+        let slot = icon + spacing;
+        let n = self.items.len();
+        let base_total = n as f32 * slot;
+        let base_left = ((self.w - base_total) / 2.0).round();
+        let max_scale = if settings.magnify { settings.magnify_scale.max(1.0) } else { 1.0 };
+        let radius = slot * 3.0;
+
+        // Scale from the distance between the cursor and each icon's *resting* center.
+        let scales: Vec<f32> = (0..n)
+            .map(|i| match self.mouse_x {
+                Some(mx) if max_scale > 1.0 => {
+                    let center = base_left + slot * (i as f32 + 0.5);
+                    let t = ((mx - center).abs() / radius).min(1.0);
+                    1.0 + (max_scale - 1.0) * (1.0 + (PI * t).cos()) / 2.0
+                }
+                _ => 1.0,
+            })
+            .collect();
+        let total: f32 = scales.iter().map(|sc| slot * sc).sum();
+        // Anchor the row at the cursor (as macOS / Plank do): the point under the mouse in
+        // the resting layout stays under the mouse, and neighbours are pushed outward. Plain
+        // re-centering would slide the hovered icon away from the cursor and make the row
+        // jitter sideways as the mouse moves.
+        let mut x = match self.mouse_x {
+            Some(mx) if max_scale > 1.0 && n > 0 => {
+                let u = ((mx - base_left) / slot).clamp(0.0, n as f32);
+                let whole = (u.floor() as usize).min(n - 1);
+                let before: f32 = scales[..whole].iter().map(|sc| slot * sc).sum();
+                let within = (u - whole as f32) * slot * scales[whole];
+                mx - (before + within)
+            }
+            _ => ((self.w - total) / 2.0).round(),
+        };
+        let (cap_top, cap_h) = capsule_band(self.extra, self.bar_h, s);
+        let icon_bottom = cap_top + (cap_h + icon) / 2.0 - 1.0 * s;
+
+        let mut slots = Vec::with_capacity(n + 1 + self.tray_slots.len());
+        for (item, sc) in self.items.iter_mut().zip(&scales) {
+            let width = slot * sc;
+            let center = x + width / 2.0;
+            if !item.placed {
+                item.visual.SetOffset(v3(center - icon / 2.0, icon_bottom - icon, 0.0))?;
+                item.visual.SetImplicitAnimations(&comp.implicit_ease(&["Offset", "Scale"], ANIM_MS)?)?;
+                item.dot.SetImplicitAnimations(&comp.implicit_ease(&["Offset"], ANIM_MS)?)?;
+                item.placed = true;
+            }
+            item.visual.SetOffset(v3(center - icon / 2.0, icon_bottom - icon, 0.0))?;
+            item.visual.SetScale(v3(*sc, *sc, 1.0))?;
+
+            let d = (4.0 * s).round();
+            let (open, is_active) = match item.hit {
+                // A minimized window can still be the foreground window; it is not "active".
+                Hit::Task(h) => {
+                    let open = unsafe { !windows::Win32::UI::WindowsAndMessaging::IsIconic(h).as_bool() };
+                    (open, open && h == active)
+                }
+                _ => (false, false),
+            };
+            let dot_w = if is_active { (14.0 * s).round() } else { d };
+            item.dot.SetIsVisible(open || is_active)?;
+            item.dot.SetSize(v2(dot_w, d))?;
+            item.dot.SetOpacity(if is_active { 1.0 } else { 0.75 })?;
+            item.dot.SetOffset(v3(center - dot_w / 2.0, cap_top + cap_h - d - 1.0 * s, 0.0))?;
+            let minimized = matches!(item.hit, Hit::Task(_)) && !open;
+            item.visual.SetOpacity(if minimized { 0.6 } else { 1.0 })?;
+
+            let top = icon_bottom - icon * sc;
+            slots.push((D2D_RECT_F { left: x, top, right: x + width, bottom: self.extra + self.bar_h }, item.hit));
+            x += width;
+        }
+        let (cx, clock_w) = self.clock_rect();
+        slots.push((D2D_RECT_F { left: cx, top: self.extra, right: cx + clock_w, bottom: self.extra + self.bar_h }, Hit::Clock));
+        slots.extend_from_slice(&self.tray_slots);
+        self.slots = slots;
+        Ok(())
+    }
+
+    fn clock_rect(&self) -> (f32, f32) {
+        let clock_w = (CLOCK_WIDTH * self.s).round();
+        (self.w - clock_w - 8.0 * self.s, clock_w)
+    }
+
+    /// Right edge (window x) available for the tray, i.e. the clock's left edge.
+    pub fn tray_right(&self) -> f32 {
+        self.clock_rect().0 - 4.0 * self.s
+    }
+
+    /// Show the tray strip drawn by the caller (`w` px wide, ending at `tray_right`).
+    pub fn set_tray(&mut self, comp: &Comp, w: f32, draw: impl FnOnce(&ID2D1DeviceContext)) -> Result<()> {
+        let h = self.bar_h;
+        let w = w.max(1.0).round();
+        let reuse = matches!(&self.tray_surface, Some(s) if s.Size().map(|z| z.Width == w).unwrap_or(false));
+        if !reuse {
+            let surface = comp.surface(w, h)?;
+            let brush = comp.compositor.CreateSurfaceBrushWithSurface(&surface)?;
+            brush.SetStretch(CompositionStretch::None)?;
+            self.tray.SetBrush(&brush)?;
+            self.tray_surface = Some(surface);
+        }
+        self.tray.SetSize(v2(w, h))?;
+        self.tray.SetOffset(v3(self.tray_right() - w, self.extra, 0.0))?;
+        comp::draw(self.tray_surface.as_ref().unwrap(), draw)
+    }
+
+    /// The bar strip in screen coordinates.
+    pub fn screen_rect(&self) -> RECT {
+        let top = self.origin.y + self.extra as i32;
+        RECT { left: self.origin.x, top, right: self.origin.x + self.w as i32, bottom: top + self.bar_h as i32 }
+    }
+
+    /// Screen point at window-x `x` on the bar's vertical center (for tray menus/popups).
+    pub fn anchor(&self, x: f32) -> POINT {
+        POINT { x: self.origin.x + x as i32, y: self.origin.y + (self.extra + self.bar_h / 2.0) as i32 }
+    }
+
+    /// The rectangle of the slot showing `hit`.
+    pub fn slot_rect(&self, hit: Hit) -> Option<D2D_RECT_F> {
+        self.slots.iter().find(|(_, h)| *h == hit).map(|(r, _)| *r)
+    }
+
+    pub fn hit(&self, x: f32, y: f32) -> Option<Hit> {
+        self.slots
+            .iter()
+            .find(|(r, _)| x >= r.left && x < r.right && y >= r.top && y < r.bottom)
+            .map(|(_, h)| *h)
+    }
+
+    /// Horizontal extent of the dock (resting layout, plus half an icon of slack on each
+    /// side). Magnification only applies while the mouse is inside it — otherwise moving to
+    /// the tray would drag the anchored icon row across the bar.
+    pub fn dock_range(&self) -> (f32, f32) {
+        let slot = (ICON * self.s).round() + SPACING * self.s;
+        let total = self.items.len() as f32 * slot;
+        let left = ((self.w - total) / 2.0).round();
+        (left - slot * 0.5, left + total + slot * 0.5)
+    }
+
+    /// Top edge of the magnified icon area; above it the mouse counts as "left the dock".
+    pub fn icons_top(&self) -> f32 {
+        self.slots.iter().map(|(r, _)| r.top).fold(self.extra, f32::min)
+    }
+
+    pub fn draw_clock(&self, gfx: &Gfx) -> Result<()> {
+        let s = self.s;
+        let w = (CLOCK_WIDTH * s).round();
+        let h = self.bar_h;
+        let (main, dim) = (self.text_color(0.95), self.text_color(0.65));
+        comp::draw(&self.clock_surface, |dc| unsafe {
+            let st = GetLocalTime();
+            let time: Vec<u16> = format!("{:02}:{:02}:{:02}", st.wHour, st.wMinute, st.wSecond).encode_utf16().collect();
+            let date: Vec<u16> = format!("{}/{}/{}", st.wYear, st.wMonth, st.wDay).encode_utf16().collect();
+            let (Some(tf), Some(df)) = (text_format(gfx, 13.0 * s, DWRITE_FONT_WEIGHT_SEMI_BOLD), text_format(gfx, 11.0 * s, DWRITE_FONT_WEIGHT_NORMAL)) else { return };
+            let Ok(main) = dc.CreateSolidColorBrush(&main, None) else { return };
+            let Ok(dim) = dc.CreateSolidColorBrush(&dim, None) else { return };
+            let Ok(shade) = dc.CreateSolidColorBrush(&D2D1_COLOR_F { r: 0.0, g: 0.0, b: 0.0, a: 0.35 }, None) else { return };
+            let mid = h / 2.0;
+            let top = D2D_RECT_F { left: 0.0, top: 0.0, right: w, bottom: mid + 2.0 * s };
+            let bottom = D2D_RECT_F { left: 0.0, top: mid - 2.0 * s, right: w, bottom: h };
+            let down = |r: D2D_RECT_F| D2D_RECT_F { top: r.top + s, bottom: r.bottom + s, ..r };
+            // Soft shadow keeps white text readable on any wallpaper behind clear glass.
+            dc.DrawText(&time, &tf, &down(top), &shade, D2D1_DRAW_TEXT_OPTIONS_NONE, DWRITE_MEASURING_MODE_NATURAL);
+            dc.DrawText(&date, &df, &down(bottom), &shade, D2D1_DRAW_TEXT_OPTIONS_NONE, DWRITE_MEASURING_MODE_NATURAL);
+            dc.DrawText(&time, &tf, &top, &main, D2D1_DRAW_TEXT_OPTIONS_NONE, DWRITE_MEASURING_MODE_NATURAL);
+            dc.DrawText(&date, &df, &bottom, &dim, D2D1_DRAW_TEXT_OPTIONS_NONE, DWRITE_MEASURING_MODE_NATURAL);
+        })
+    }
+}
+
+/// Centered text format in the system UI font.
+pub fn text_format(gfx: &Gfx, size: f32, weight: DWRITE_FONT_WEIGHT) -> Option<IDWriteTextFormat> {
+    unsafe {
+        let f = gfx
+            .dwrite
+            .CreateTextFormat(w!("Segoe UI Variable Text"), None, weight, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, size, w!("zh-CN"))
+            .ok()?;
+        let _ = f.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
+        let _ = f.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+        Some(f)
+    }
+}
+
+/// Icon glyph format (Segoe Fluent Icons, Win11's system icon font).
+pub fn glyph_format(gfx: &Gfx, size: f32) -> Option<IDWriteTextFormat> {
+    unsafe {
+        let f = gfx
+            .dwrite
+            .CreateTextFormat(w!("Segoe Fluent Icons"), None, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, size, w!("en-us"))
+            .ok()?;
+        let _ = f.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
+        let _ = f.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+        Some(f)
+    }
+}
+
+/// Vertical band of the floating capsules: (top, height) in window coordinates.
+pub fn capsule_band(extra: f32, bar_h: f32, s: f32) -> (f32, f32) {
+    let margin = (5.0 * s).round();
+    (extra + margin, bar_h - 2.0 * margin)
+}
