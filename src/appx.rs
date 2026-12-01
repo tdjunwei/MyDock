@@ -5,17 +5,33 @@
 
 use std::path::{Path, PathBuf};
 
-use windows::core::{HSTRING, PWSTR};
+use windows::core::{HSTRING, PCWSTR, PWSTR};
 use windows::Win32::Foundation::ERROR_INSUFFICIENT_BUFFER;
 use windows::Win32::Storage::Packaging::Appx::{GetPackagePathByFullName, GetPackagesByPackageFamily};
 
 /// Logo for an AppUserModelID ("PackageFamilyName!AppId").
 pub fn logo_for_aumid(aumid: &str) -> Option<PathBuf> {
     let (family, app_id) = aumid.split_once('!')?;
-    let root = package_root(family)?;
+    let (full_name, root) = package_root(family)?;
     let manifest = std::fs::read_to_string(root.join("AppxManifest.xml")).ok()?;
     let logo = application_logo(&manifest, |id, _| id.eq_ignore_ascii_case(app_id))?;
-    best_variant(&root.join(logo))
+    best_variant(&root.join(&logo)).or_else(|| from_resources(&full_name, &logo))
+}
+
+/// Some packages keep their images outside the package folder (an external location, e.g.
+/// OneDrive's Photos app, or a resource pack); resolve the logo through the package resources
+/// like the shell does, then pick the best variant next to the file it points at.
+fn from_resources(full_name: &str, logo: &str) -> Option<PathBuf> {
+    let name = full_name.split('_').next()?;
+    let uri = format!("@{{{full_name}?ms-resource://{name}/Files/{}}}", logo.replace('\\', "/"));
+    let mut buf = [0u16; 1024];
+    unsafe {
+        windows::Win32::UI::Shell::SHLoadIndirectString(PCWSTR(HSTRING::from(uri).as_ptr()), &mut buf, None).ok()?;
+    }
+    let n = buf.iter().position(|&c| c == 0).unwrap_or(0);
+    let resolved = PathBuf::from(String::from_utf16_lossy(&buf[..n]));
+    let file = Path::new(logo).file_name()?;
+    best_variant(&resolved.parent()?.join(file)).or_else(|| resolved.exists().then_some(resolved))
 }
 
 /// Logo for a packaged desktop app's executable (e.g. ...\WindowsApps\<pkg>\WhatsApp.Root.exe).
@@ -29,11 +45,11 @@ pub fn logo_for_exe(exe: &str) -> Option<PathBuf> {
     let manifest = std::fs::read_to_string(root.join("AppxManifest.xml")).ok()?;
     let logo = application_logo(&manifest, |_, executable| executable.to_ascii_lowercase().ends_with(&file))
         .or_else(|| application_logo(&manifest, |_, _| true))?;
-    best_variant(&root.join(logo))
+    best_variant(&root.join(&logo)).or_else(|| from_resources(package, &logo))
 }
 
-/// Install folder of the first package in `family` for the current user.
-fn package_root(family: &str) -> Option<PathBuf> {
+/// Full name and install folder of the first package in `family` for the current user.
+fn package_root(family: &str) -> Option<(String, PathBuf)> {
     unsafe {
         let family_h = HSTRING::from(family);
         let (mut count, mut buf_len) = (0u32, 0u32);
@@ -52,7 +68,7 @@ fn package_root(family: &str) -> Option<PathBuf> {
         let mut path = vec![0u16; len as usize];
         GetPackagePathByFullName(*full, &mut len, PWSTR(path.as_mut_ptr())).ok().ok()?;
         let n = path.iter().position(|&c| c == 0).unwrap_or(path.len());
-        Some(PathBuf::from(String::from_utf16_lossy(&path[..n])))
+        Some((full.to_string().ok()?, PathBuf::from(String::from_utf16_lossy(&path[..n]))))
     }
 }
 
@@ -64,10 +80,23 @@ fn attr<'a>(tag: &'a str, attr: &str) -> Option<&'a str> {
     Some(&tag[start..end])
 }
 
+/// Start of the next `<Application` element (followed by any whitespace; not `<Applications>`).
+fn find_application(s: &str) -> Option<usize> {
+    let mut from = 0;
+    while let Some(i) = s[from..].find("<Application") {
+        let at = from + i;
+        if s[at + "<Application".len()..].starts_with(|c: char| c.is_whitespace()) {
+            return Some(at);
+        }
+        from = at + 1;
+    }
+    None
+}
+
 /// The Square44x44Logo (or Square150x150Logo) of the first <Application> matching `pick(id, executable)`.
 fn application_logo(manifest: &str, pick: impl Fn(&str, &str) -> bool) -> Option<String> {
     let mut rest = manifest;
-    while let Some(pos) = rest.find("<Application ") {
+    while let Some(pos) = find_application(rest) {
         rest = &rest[pos..];
         let end = rest.find("</Application>").unwrap_or(rest.len());
         let block = &rest[..end];
@@ -84,7 +113,7 @@ fn application_logo(manifest: &str, pick: impl Fn(&str, &str) -> bool) -> Option
             }
         }
         rest = &rest[end.min(rest.len())..];
-        if end == rest.len() && !rest.contains("<Application ") {
+        if end == rest.len() && find_application(rest).is_none() {
             break;
         }
     }
@@ -124,4 +153,26 @@ fn best_variant(logo: &Path) -> Option<PathBuf> {
         }
     }
     best.map(|(_, p)| p).or_else(|| logo.exists().then(|| logo.to_path_buf()))
+}
+
+#[cfg(test)]
+mod tests {
+    /// Audit: every packaged app in Start (AUMIDs listed one per line in the file named by
+    /// MYDOCK_AUMIDS) must resolve to a logo file. Run: cargo test audit_logos -- --ignored --nocapture
+    #[test]
+    #[ignore]
+    fn audit_logos() {
+        let list = std::fs::read_to_string(std::env::var("MYDOCK_AUMIDS").unwrap()).unwrap();
+        let mut missing = 0;
+        for aumid in list.lines().map(str::trim).filter(|l| l.contains('!')) {
+            match super::logo_for_aumid(aumid) {
+                Some(p) => println!("ok   {aumid} -> {}", p.display()),
+                None => {
+                    missing += 1;
+                    println!("MISS {aumid}");
+                }
+            }
+        }
+        println!("missing: {missing}");
+    }
 }

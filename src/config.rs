@@ -55,6 +55,10 @@ pub struct Config {
     pub bar: BarConfig,
     pub island: IslandConfig,
     pub desk: DeskConfig,
+    /// Start menu pins kept by MyDock itself (Windows 11 refuses "Pin to Start" from other
+    /// apps): parsing names added to / removed from the Windows pins.
+    pub start_pins_added: Vec<String>,
+    pub start_pins_removed: Vec<String>,
     /// The user's original "auto-hide taskbar" setting, saved while our bar replaces the
     /// system taskbar. `Some` means it still has to be restored (also after a crash).
     pub taskbar_autohide_backup: Option<bool>,

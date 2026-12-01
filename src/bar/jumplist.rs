@@ -335,6 +335,11 @@ pub fn invoke(target: &Target) {
                 let mut dir = [0u16; 520];
                 let _ = link.GetArguments(&mut args);
                 let _ = link.GetWorkingDirectory(&mut dir);
+                let text = |b: &[u16]| String::from_utf16_lossy(&b[..b.iter().position(|&c| c == 0).unwrap_or(0)]);
+                if crate::launch::unelevated_pidl(pidl, &text(&args), &text(&dir)) {
+                    CoTaskMemFree(Some(pidl as *const _));
+                    return;
+                }
                 let mut info = SHELLEXECUTEINFOW {
                     cbSize: std::mem::size_of::<SHELLEXECUTEINFOW>() as u32,
                     fMask: SEE_MASK_INVOKEIDLIST,
@@ -349,6 +354,10 @@ pub fn invoke(target: &Target) {
             }
             Target::Item(item) => {
                 let Ok(pidl) = SHGetIDListFromObject(item) else { return };
+                if crate::launch::unelevated_pidl(pidl, "", "") {
+                    CoTaskMemFree(Some(pidl as *const _));
+                    return;
+                }
                 let mut info = SHELLEXECUTEINFOW {
                     cbSize: std::mem::size_of::<SHELLEXECUTEINFOW>() as u32,
                     fMask: SEE_MASK_INVOKEIDLIST,

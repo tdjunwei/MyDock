@@ -68,6 +68,30 @@ const WM_OPEN_START: u32 = WM_APP + 31;
 const WM_IME_CHECK: u32 = WM_APP + 33;
 /// Show / hide the YouTube Music panel.
 const WM_MUSIC_TOGGLE: u32 = WM_APP + 34;
+/// A pin change for MyDock's start menu (from a menu shown while the app state is busy).
+const WM_START_PIN: u32 = WM_APP + 35;
+
+thread_local! {
+    static PENDING_PINS: RefCell<Vec<(String, bool)>> = const { RefCell::new(Vec::new()) };
+    /// Parsing names pinned in MyDock's start menu (lowercase), for menus shown elsewhere.
+    static PINNED_NAMES: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Queue a pin / unpin for MyDock's start menu.
+pub fn post_start_pin(name: &str, on: bool) {
+    PENDING_PINS.with(|p| p.borrow_mut().push((name.to_string(), on)));
+    unsafe {
+        let _ = PostMessageW(HOST.with(|h| h.get()), WM_START_PIN, WPARAM(0), LPARAM(0));
+    }
+}
+
+/// Whether `name` is pinned in MyDock's start menu (None until the pins have loaded).
+pub fn is_start_pinned(name: &str) -> Option<bool> {
+    PINNED_NAMES.with(|p| {
+        let p = p.borrow();
+        (!p.is_empty()).then(|| p.contains(&name.to_lowercase()))
+    })
+}
 const ID_MUSIC: usize = 42;
 
 static MSG_TASKBAR_CREATED: AtomicU32 = AtomicU32::new(0);
@@ -177,6 +201,31 @@ impl App {
         }
         // Keep the positions chosen for new cards.
         self.save_desk();
+    }
+
+    /// Pin / unpin an app in MyDock's start menu (kept in our config, since Windows 11 does
+    /// not let other apps change its own Start pins).
+    fn set_start_pin(&mut self, name: &str, on: bool) {
+        let same = |s: &String| s.eq_ignore_ascii_case(name);
+        self.cfg.start_pins_added.retain(|s| !same(s));
+        self.cfg.start_pins_removed.retain(|s| !same(s));
+        // Re-resolve without our own change for this item to see what Windows says.
+        self.catalog.set_own_pins(&self.cfg.start_pins_added, &self.cfg.start_pins_removed);
+        let windows_has = self.catalog.is_pinned(name);
+        if on && !windows_has {
+            self.cfg.start_pins_added.push(name.to_string());
+        } else if !on && windows_has {
+            self.cfg.start_pins_removed.push(name.to_string());
+        }
+        self.catalog.set_own_pins(&self.cfg.start_pins_added, &self.cfg.start_pins_removed);
+        self.cfg.save();
+        self.remember_pins();
+    }
+
+    /// Mirror the pinned list for menus that cannot borrow the app state.
+    fn remember_pins(&mut self) {
+        let names = if self.catalog.has_pins() { self.catalog.pinned.iter().map(|e| e.parsing_name().to_lowercase()).collect() } else { Vec::new() };
+        PINNED_NAMES.with(|p| *p.borrow_mut() = names);
     }
 
     /// Show / hide the YouTube Music panel (created on first use).
@@ -329,6 +378,7 @@ pub fn run() -> Result<()> {
         HOST.with(|h| h.set(hwnd));
         EXPLORER.with(|e| e.set(bar::explorer_tray().unwrap_or_default()));
         MSG_TASKBAR_CREATED.store(RegisterWindowMessageW(w!("TaskbarCreated")), Ordering::Relaxed);
+        crate::launch::allow_messages(hwnd, &[MSG_TASKBAR_CREATED.load(Ordering::Relaxed), WM_SETTINGCHANGE, WM_DISPLAYCHANGE]);
 
         let gfx = Rc::new(Gfx::new()?);
         let cfg = Config::load();
@@ -376,6 +426,8 @@ pub fn run() -> Result<()> {
             // Fetch the user's Windows Start pins in the background so the menu opens ready,
             // then preload icons a few seconds later.
             a.catalog.request_pins();
+            let (added, removed) = (a.cfg.start_pins_added.clone(), a.cfg.start_pins_removed.clone());
+            a.catalog.set_own_pins(&added, &removed);
             SetTimer(hwnd, TIMER_WARM, 5000, None);
             let on = a.cfg.island.enabled;
             a.set_island(on);
@@ -521,6 +573,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         WM_TIMER if wp.0 == TIMER_ICONS => {
             let _ = KillTimer(hwnd, TIMER_ICONS);
             with_app(|a| {
+                a.remember_pins();
                 if a.catalog.accept_icons(&a.gfx) > 0 {
                     if let Some(ActivePopup::Start(m)) = &mut a.popup {
                         m.icons_arrived();
@@ -545,6 +598,12 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         WM_POWERBROADCAST => {
             with_app(|a| a.wallpaper.update_pause());
             LRESULT(1)
+        }
+        WM_START_PIN => {
+            for (name, on) in PENDING_PINS.with(|p| std::mem::take(&mut *p.borrow_mut())) {
+                with_app(|a| a.set_start_pin(&name, on));
+            }
+            LRESULT(0)
         }
         WM_MUSIC_TOGGLE => {
             with_app(|a| a.toggle_music());
@@ -1033,9 +1092,20 @@ fn show_app_menu(owner: HWND, entry: &crate::apps::AppEntry) {
     unsafe {
         let _ = GetCursorPos(&mut pt);
     }
-    if crate::shellmenu::show(owner, &entry.parsing_name(), pt, false) {
-        post_close_popup();
+    let name = entry.parsing_name();
+    let pinned = with_app(|a| a.catalog.is_pinned(&name));
+    use crate::shellmenu::Choice;
+    let pin = match crate::shellmenu::show_pins(owner, &name, pt, false, pinned) {
+        Choice::Nothing => return,
+        Choice::UnpinOwn => Some(false),
+        Choice::Verb(v) if v.eq_ignore_ascii_case("pintostartscreen") => Some(true),
+        Choice::Verb(v) if v.eq_ignore_ascii_case("unpinfromstart") => Some(false),
+        Choice::Verb(_) => None,
+    };
+    if let Some(on) = pin {
+        with_app(|a| a.set_start_pin(&name, on));
     }
+    post_close_popup();
 }
 
 const PWR_LOCK: usize = 1;

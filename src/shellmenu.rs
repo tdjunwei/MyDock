@@ -27,6 +27,8 @@ thread_local! {
     static ACTIVE: RefCell<Option<IContextMenu>> = const { RefCell::new(None) };
     /// exe path (lowercase) -> Start menu shortcut, built on first use.
     static LINKS: RefCell<Option<HashMap<String, String>>> = const { RefCell::new(None) };
+    /// The menu being shown is for an app MyDock shows as pinned: (menu, pinned).
+    static PIN_MENU: std::cell::Cell<Option<(HMENU, bool)>> = const { std::cell::Cell::new(None) };
 }
 
 /// Forward owner-draw / submenu messages to the menu being shown. Call first in the owner's
@@ -37,30 +39,103 @@ pub fn forward(msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
     }
     let menu = ACTIVE.with(|a| a.borrow().clone())?;
     unsafe {
+        let mut out = None;
         if let Ok(cm3) = menu.cast::<IContextMenu3>() {
             let mut result = LRESULT(0);
             if cm3.HandleMenuMsg2(msg, wp, lp, Some(&mut result)).is_ok() {
-                return Some(result);
+                out = Some(result);
             }
         } else if let Ok(cm2) = menu.cast::<IContextMenu2>() {
             if cm2.HandleMenuMsg(msg, wp, lp).is_ok() {
-                return Some(LRESULT(0));
+                out = Some(LRESULT(0));
             }
         }
+        // The shell fills in some items (Pin to Start) only as the menu pops up.
+        if msg == WM_INITMENUPOPUP {
+            if let Some((m, pinned)) = PIN_MENU.with(|p| p.get()) {
+                if m.0 as usize == wp.0 {
+                    adjust_pins(&menu, m, pinned);
+                }
+            }
+        }
+        out
     }
-    None
+}
+
+/// Make the menu's Start pin items match MyDock's pinned list: when pinned, hide the shell's
+/// "Pin to Start" and offer our own unpin unless Windows offers one. Safe to call repeatedly.
+unsafe fn adjust_pins(cm: &IContextMenu, menu: HMENU, pinned: bool) {
+    if !pinned {
+        return;
+    }
+    let mut has_unpin = false;
+    let mut pin_at = None;
+    for i in (0..GetMenuItemCount(menu).max(0)).rev() {
+        let id = GetMenuItemID(menu, i);
+        if id == u32::MAX || id < FIRST || id > LAST {
+            continue;
+        }
+        match verb_of(cm, id - FIRST).to_ascii_lowercase().as_str() {
+            "pintostartscreen" => {
+                let _ = DeleteMenu(menu, i as u32, MF_BYPOSITION);
+                pin_at = Some(i as u32);
+            }
+            "unpinfromstart" => has_unpin = true,
+            _ => {}
+        }
+    }
+    let ours = GetMenuState(menu, UNPIN_OWN, MF_BYCOMMAND) != u32::MAX;
+    if has_unpin && ours {
+        let _ = DeleteMenu(menu, UNPIN_OWN, MF_BYCOMMAND);
+    } else if !has_unpin && !ours {
+        let _ = InsertMenuW(menu, pin_at.unwrap_or(0), MF_BYPOSITION | MF_STRING, UNPIN_OWN as usize, w!("从“开始”屏幕取消固定"));
+    }
+}
+
+const UNPIN_OWN: u32 = LAST + 2;
+
+/// What was picked in [`show_pins`].
+pub enum Choice {
+    Nothing,
+    /// A shell command; carries its canonical verb ("pintostartscreen", "unpinfromstart", ...).
+    Verb(String),
+    /// Our own "Unpin from Start" (for a pin Windows does not know about).
+    UnpinOwn,
 }
 
 /// Show the menu for `parsing_name` at `pt`, owned by `owner`. `nested`: shown from inside
 /// another menu. Returns true if a command was chosen.
 pub fn show(owner: HWND, parsing_name: &str, pt: POINT, nested: bool) -> bool {
+    !matches!(show_pins(owner, parsing_name, pt, nested, None), Choice::Nothing)
+}
+
+/// Canonical verb of a context-menu command (id offset already removed).
+unsafe fn verb_of(cm: &IContextMenu, offset: u32) -> String {
+    let mut buf = [0u16; 128];
+    if cm
+        .GetCommandString(offset as usize, GCS_VERBW, None, windows::core::PSTR(buf.as_mut_ptr() as *mut u8), buf.len() as u32)
+        .is_ok()
+    {
+        let n = buf.iter().position(|&c| c == 0).unwrap_or(0);
+        return String::from_utf16_lossy(&buf[..n]);
+    }
+    String::new()
+}
+
+/// Like [`show`], aware of the Start pins as MyDock shows them: `pinned` Some(true) hides the
+/// shell's "Pin to Start" and, if Windows has no "Unpin from Start" for it, adds ours.
+pub fn show_pins(owner: HWND, parsing_name: &str, pt: POINT, nested: bool, pinned: Option<bool>) -> Choice {
     unsafe {
-        let Ok(item) = SHCreateItemFromParsingName::<_, _, IShellItem>(&HSTRING::from(parsing_name), None) else { return false };
-        let Ok(cm) = item.BindToHandler::<_, IContextMenu>(None, &BHID_SFUIObject) else { return false };
-        let Ok(menu) = CreatePopupMenu() else { return false };
+        let Ok(item) = SHCreateItemFromParsingName::<_, _, IShellItem>(&HSTRING::from(parsing_name), None) else { return Choice::Nothing };
+        let Ok(cm) = item.BindToHandler::<_, IContextMenu>(None, &BHID_SFUIObject) else { return Choice::Nothing };
+        let Ok(menu) = CreatePopupMenu() else { return Choice::Nothing };
         if cm.QueryContextMenu(menu, 0, FIRST, LAST, CMF_NORMAL).is_err() {
             let _ = DestroyMenu(menu);
-            return false;
+            return Choice::Nothing;
+        }
+        if let Some(p) = pinned {
+            adjust_pins(&cm, menu, p);
+            PIN_MENU.with(|m| m.set(Some((menu, p))));
         }
         // Desktop apps listed in AppsFolder: add Properties of their shortcut / exe.
         let target = parsing_name
@@ -89,19 +164,25 @@ pub fn show(owner: HWND, parsing_name: &str, pt: POINT, nested: bool) -> bool {
         }
         let cmd = TrackPopupMenuEx(menu, flags.0, pt.x, pt.y, owner, None).0 as u32;
         ACTIVE.with(|a| *a.borrow_mut() = None);
+        PIN_MENU.with(|m| m.set(None));
         let _ = DestroyMenu(menu);
         let _ = PostMessageW(owner, WM_NULL, WPARAM(0), LPARAM(0));
 
         match cmd {
-            0 => false,
+            0 => Choice::Nothing,
+            UNPIN_OWN => Choice::UnpinOwn,
             PROPERTIES => {
                 if let Some(t) = target {
                     let path = shortcut_for(&t).unwrap_or(t);
                     let _ = SHObjectProperties(owner, SHOP_FILEPATH, &HSTRING::from(path), PCWSTR::null());
                 }
-                true
+                Choice::Verb(String::new())
             }
             c => {
+                let name = verb_of(&cm, c - FIRST);
+                if name.eq_ignore_ascii_case("open") && crate::launch::unelevated(parsing_name, "", "") {
+                    return Choice::Verb(name);
+                }
                 let verb = (c - FIRST) as usize;
                 let info = CMINVOKECOMMANDINFOEX {
                     cbSize: std::mem::size_of::<CMINVOKECOMMANDINFOEX>() as u32,
@@ -113,8 +194,10 @@ pub fn show(owner: HWND, parsing_name: &str, pt: POINT, nested: bool) -> bool {
                     ptInvoke: pt,
                     ..Default::default()
                 };
+                // Windows 11 ignores Pin/Unpin to Start from other apps; the caller keeps its
+                // own list for those. Still ask, in case this system honours it.
                 let _ = cm.InvokeCommand(&info as *const _ as *const CMINVOKECOMMANDINFO);
-                true
+                Choice::Verb(name)
             }
         }
     }

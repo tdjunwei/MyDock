@@ -185,6 +185,7 @@ impl Bars {
             if let Some(first) = self.panels.first() {
                 // Window created/destroyed/activated notifications from the shell.
                 let _ = RegisterShellHookWindow(first.hwnd);
+                crate::launch::allow_messages(first.hwnd, &[self.shell_msg]);
             }
         }
         self.tasks.clear();
@@ -941,8 +942,19 @@ fn app_item_right_click(owner: HWND, wp: WPARAM, lp: LPARAM) -> bool {
         }
         let mut pt = POINT::default();
         let _ = GetCursorPos(&mut pt);
-        if crate::shellmenu::show(owner, &name, pt, true) {
-            let _ = EndMenu();
+        use crate::shellmenu::Choice;
+        let pinned = crate::app::is_start_pinned(&name);
+        match crate::shellmenu::show_pins(owner, &name, pt, true, pinned) {
+            Choice::Nothing => {}
+            choice => {
+                match &choice {
+                    Choice::UnpinOwn => crate::app::post_start_pin(&name, false),
+                    Choice::Verb(v) if v.eq_ignore_ascii_case("pintostartscreen") => crate::app::post_start_pin(&name, true),
+                    Choice::Verb(v) if v.eq_ignore_ascii_case("unpinfromstart") => crate::app::post_start_pin(&name, false),
+                    _ => {}
+                }
+                let _ = EndMenu();
+            }
         }
     }
     true
@@ -999,6 +1011,9 @@ fn launch_new(task: HWND) {
             None => return,
         },
     };
+    if crate::launch::unelevated(&target, "", "") {
+        return;
+    }
     let target = crate::util::wide(&target);
     unsafe {
         let _ = ShellExecuteW(HWND::default(), w!("open"), PCWSTR(target.as_ptr()), PCWSTR::null(), PCWSTR::null(), SW_SHOWNORMAL);

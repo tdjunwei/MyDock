@@ -1015,7 +1015,9 @@ impl Island {
                         Some(Hit::Open) => {
                             if !self.media.app.is_empty() && !crate::bar::activate_app(&self.media.app) {
                                 let target = HSTRING::from(format!("shell:AppsFolder\\{}", self.media.app));
-                                let _ = windows::Win32::UI::Shell::ShellExecuteW(HWND::default(), w!("open"), &target, PCWSTR::null(), PCWSTR::null(), SW_SHOWNORMAL);
+                                if !crate::launch::unelevated(&target.to_string(), "", "") {
+                                    let _ = windows::Win32::UI::Shell::ShellExecuteW(HWND::default(), w!("open"), &target, PCWSTR::null(), PCWSTR::null(), SW_SHOWNORMAL);
+                                }
                             }
                         }
                         None => {}

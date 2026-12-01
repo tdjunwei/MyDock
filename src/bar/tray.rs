@@ -187,6 +187,8 @@ impl Tray {
                 return Err(Error::from_win32());
             }
             let tray = Self { hwnd };
+            // Apps (normal rights) talk to the tray with WM_COPYDATA.
+            crate::launch::allow_messages(hwnd, &[WM_COPYDATA]);
             tray.keep_on_top();
             // Ask every app to (re-)add its icons; they now reach us first.
             let msg = RegisterWindowMessageW(w!("TaskbarCreated"));

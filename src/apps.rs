@@ -52,6 +52,9 @@ pub struct Catalog {
     pins: Arc<Mutex<Option<Vec<Pin>>>>,
     pins_requested: Option<Instant>,
     pins_resolved: bool,
+    /// MyDock's own pin changes on top of the Windows pins (parsing names).
+    own_added: Vec<String>,
+    own_removed: Vec<String>,
 }
 
 /// Entries that are noise in a launcher.
@@ -70,7 +73,23 @@ impl Catalog {
             pins: Arc::new(Mutex::new(None)),
             pins_requested: None,
             pins_resolved: false,
+            own_added: Vec::new(),
+            own_removed: Vec::new(),
         }
+    }
+
+    /// MyDock's own pin changes (from the config); re-resolves the pinned list.
+    pub fn set_own_pins(&mut self, added: &[String], removed: &[String]) {
+        self.own_added = added.to_vec();
+        self.own_removed = removed.to_vec();
+        self.pins_resolved = false;
+        self.resolve_pins();
+    }
+
+    /// Whether `parsing_name` is in the pinned list as MyDock shows it.
+    pub fn is_pinned(&mut self, parsing_name: &str) -> bool {
+        self.resolve_pins();
+        self.pinned.iter().any(|e| e.parsing_name().eq_ignore_ascii_case(parsing_name))
     }
 
     /// The cached icon of `e`; if not loaded yet, queue it for the background loader.
@@ -158,7 +177,23 @@ impl Catalog {
                     .or_else(|| AppEntry::from_target(Target::AppsFolder(id.clone()))),
                 Pin::Link(path) => AppEntry::from_target(Target::File(path.clone())),
             })
+            .filter(|e: &AppEntry| !self.own_removed.iter().any(|r| r.eq_ignore_ascii_case(&e.parsing_name())))
             .collect();
+        for name in &self.own_added {
+            if self.pinned.iter().any(|e| e.parsing_name().eq_ignore_ascii_case(name)) {
+                continue;
+            }
+            let entry = self.apps.iter().find(|a| a.parsing_name().eq_ignore_ascii_case(name)).cloned().or_else(|| {
+                let target = match name.strip_prefix("shell:AppsFolder\\") {
+                    Some(id) => Target::AppsFolder(id.to_string()),
+                    None => Target::File(name.clone()),
+                };
+                AppEntry::from_target(target)
+            });
+            if let Some(e) = entry {
+                self.pinned.push(e);
+            }
+        }
         self.pins_resolved = true;
     }
 
@@ -315,6 +350,9 @@ impl AppEntry {
 
     /// Execute the shell item exactly as Explorer would.
     pub fn launch(&self) {
+        if crate::launch::unelevated(&self.parsing_name(), "", "") {
+            return;
+        }
         unsafe {
             let Ok(item) = self.item() else { return };
             let Ok(pidl) = SHGetIDListFromObject(&item) else { return };

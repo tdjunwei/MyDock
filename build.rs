@@ -4,6 +4,8 @@ fn main() {
     // The manifest declares Windows 10/11 compatibility (required for layered *child*
     // windows, which the Win11 24H2 wallpaper path relies on) and per-monitor-v2 DPI awareness.
     if std::env::var_os("CARGO_CFG_WINDOWS").is_some() {
+        // Runs with normal rights by default (asInvoker). If the user runs it as administrator,
+        // apps it starts still get normal rights (src/launch.rs).
         embed_manifest(new_manifest("MyDock")).expect("unable to embed manifest");
         // App icon (resource id 1) and version info for Explorer / Task Manager.
         let mut res = winresource::WindowsResource::new();

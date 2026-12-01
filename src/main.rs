@@ -12,6 +12,7 @@ mod desk;
 mod gfx;
 mod iconloader;
 mod island;
+mod launch;
 mod media;
 mod musicpanel;
 mod overflow;
