@@ -119,11 +119,13 @@ impl Panel {
             abd.uCallbackMessage = WM_APPBAR;
             SHAppBarMessage(ABM_NEW, &mut abd);
             abd.uEdge = ABE_BOTTOM;
+            // No ABM_QUERYPOS: it would move us above space Explorer's (hidden) taskbar still
+            // claims — e.g. a secondary taskbar right after Explorer restarts — leaving the bar
+            // floating mid-screen. Our bar replaces that taskbar, so it always sits on the
+            // monitor's bottom edge.
             abd.rc = RECT { left: mon.left, top: mon.bottom - bar_h as i32, right: mon.right, bottom: mon.bottom };
-            SHAppBarMessage(ABM_QUERYPOS, &mut abd);
-            abd.rc.top = abd.rc.bottom - bar_h as i32;
             SHAppBarMessage(ABM_SETPOS, &mut abd);
-            let bottom = abd.rc.bottom;
+            let bottom = mon.bottom;
 
             SetWindowPos(hwnd, HWND_TOPMOST, mon.left, bottom - total_h, w as i32, total_h, SWP_NOACTIVATE | SWP_SHOWWINDOW)?;
             comp::enable_host_backdrop(hwnd);

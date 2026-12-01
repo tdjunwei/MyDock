@@ -841,7 +841,11 @@ fn show_menu(hwnd: HWND) {
 fn handle_command(hwnd: HWND, cmd: usize) {
     match cmd {
         ID_TASKMGR => {
-            let _ = std::process::Command::new("taskmgr.exe").spawn();
+            // Task Manager asks for admin rights: a plain CreateProcess fails with "elevation
+            // required"; ShellExecute lets Windows elevate it.
+            unsafe {
+                let _ = windows::Win32::UI::Shell::ShellExecuteW(HWND::default(), w!("open"), w!("taskmgr.exe"), PCWSTR::null(), PCWSTR::null(), SW_SHOWNORMAL);
+            }
         }
         ID_TASKBAR_SETTINGS => unsafe {
             let _ = windows::Win32::UI::Shell::ShellExecuteW(HWND::default(), w!("open"), w!("ms-settings:taskbar"), PCWSTR::null(), PCWSTR::null(), SW_SHOWNORMAL);

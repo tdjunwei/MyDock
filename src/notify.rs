@@ -3,16 +3,16 @@
 //! A background thread reads the toasts in Windows' notification center
 //! (`UserNotificationListener`, polled once a second) and hands new ones to the island.
 //!
-//! Windows' own popups cannot be hidden from outside: per-app `ShowBanner` registry values are
-//! only read when the notification service starts, and removing a toast does not close its
-//! popup. With "Do not disturb" on, Windows skips the popups but still files every toast in
-//! the notification center, so the island then fully replaces them.
+//! Windows' own popups can't be hidden from outside (per-app `ShowBanner` is only read when the
+//! notification service starts, and restarting that service cuts Explorer off from it). With
+//! "Do not disturb" on, Windows skips its popups and sounds but still files every toast in the
+//! notification center, so the island (with its own sound) then fully replaces them.
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{channel, Sender};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use windows::core::Interface;
 use windows::Foundation::Size;
@@ -47,6 +47,10 @@ pub struct Watcher {
     stop: Arc<AtomicBool>,
 }
 
+/// Only notifications this recent are shown (older ones are history, e.g. re-listed after
+/// the notification service restarted).
+const FRESH: Duration = Duration::from_secs(60);
+
 impl Watcher {
     /// Start watching; `notify` runs (on the watcher thread) whenever `queue` got new items.
     pub fn start(notify: impl Fn() + Send + 'static) -> Self {
@@ -69,7 +73,6 @@ impl Watcher {
                     }
                 }
             }
-            // What is already in the notification center is old news.
             let mut seen: HashSet<u32> = current(&listener).iter().filter_map(|n| n.Id().ok()).collect();
             while !flag.load(Ordering::Relaxed) {
                 while let Ok(cmd) = rx.try_recv() {
@@ -79,6 +82,7 @@ impl Watcher {
                         }
                     }
                 }
+                let now = windows_now();
                 let list = current(&listener);
                 let mut fresh: Vec<(i64, Notice)> = Vec::new();
                 let mut ids = HashSet::new();
@@ -86,6 +90,10 @@ impl Watcher {
                     let Ok(id) = n.Id() else { continue };
                     ids.insert(id);
                     if seen.contains(&id) {
+                        continue;
+                    }
+                    let when = n.CreationTime().map(|t| t.UniversalTime).unwrap_or(0);
+                    if now - when > FRESH.as_nanos() as i64 / 100 {
                         continue;
                     }
                     if let Some(mut notice) = read(n, id) {
@@ -100,7 +108,6 @@ impl Watcher {
                                 })
                                 .clone();
                         }
-                        let when = n.CreationTime().map(|t| t.UniversalTime).unwrap_or(0);
                         fresh.push((when, notice));
                     }
                 }
@@ -132,6 +139,12 @@ impl Drop for Watcher {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
     }
+}
+
+/// Now as a Windows DateTime (100 ns ticks since 1601).
+fn windows_now() -> i64 {
+    let unix = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_nanos() as i64 / 100).unwrap_or(0);
+    unix + 116_444_736_000_000_000
 }
 
 fn current(listener: &UserNotificationListener) -> Vec<UserNotification> {

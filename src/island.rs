@@ -905,6 +905,13 @@ impl Island {
         let Some(n) = next else { return };
         self.notice = Some(n);
         self.hover = None;
+        // The system notification sound (with Do not disturb on, Windows itself stays silent).
+        if !Self::fullscreen() {
+            unsafe {
+                use windows::Win32::Media::Audio::{PlaySoundW, SND_ALIAS, SND_ASYNC, SND_NODEFAULT};
+                let _ = PlaySoundW(w!("Notification.Default"), None, SND_ALIAS | SND_ASYNC | SND_NODEFAULT);
+            }
+        }
         self.set_mode(comp, gfx, Mode::Notice);
         unsafe {
             SetTimer(self.hwnd, TIMER_NOTICE, NOTICE_MS, None);
