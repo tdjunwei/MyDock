@@ -117,10 +117,15 @@ impl DeskConfig {
 #[serde(default)]
 pub struct IslandConfig {
     pub enabled: bool,
+    /// What the island's music button opens: empty = the built-in YouTube Music panel,
+    /// otherwise an installed app (shell parsing name, e.g. `shell:AppsFolder\<id>`).
+    pub music_app: String,
+    /// Show system notifications (Discord, browsers, …) on the island.
+    pub notifications: bool,
 }
 
 impl Default for IslandConfig {
     fn default() -> Self {
-        Self { enabled: true }
+        Self { enabled: true, music_app: String::new(), notifications: true }
     }
 }

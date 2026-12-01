@@ -203,6 +203,35 @@ impl Catalog {
         !self.pinned.is_empty()
     }
 
+    /// Installed music players (Spotify, NetEase Cloud Music, QQ Music, Apple Music, …),
+    /// sorted by name.
+    pub fn music_apps(&mut self) -> Vec<AppEntry> {
+        self.refresh();
+        const KEYS: [&str; 26] = [
+            "spotify", "网易云", "cloudmusic", "netease", "qq音乐", "qqmusic", "酷狗", "kugou", "酷我",
+            "kuwo", "汽水音乐", "apple music", "itunes", "amazon music", "deezer", "tidal", "pandora",
+            "soundcloud", "youtube music", "foobar2000", "aimp", "musicbee", "media player", "groove",
+            "vlc", "potplayer",
+        ];
+        let mut found: Vec<AppEntry> = self
+            .apps
+            .iter()
+            .filter(|a| KEYS.iter().any(|k| a.lower.contains(k)))
+            // Helper shortcuts next to the player ("… reset preferences", "… skinned", uninstall).
+            .filter(|a| !["uninstall", "卸载", "reset", "skinned", "readme", "help", "documentation", "website", "safe mode"].iter().any(|w| a.lower.contains(w)))
+            .cloned()
+            .collect();
+        found.sort_by(|a, b| a.lower.cmp(&b.lower));
+        found.dedup_by(|a, b| a.lower == b.lower);
+        found
+    }
+
+    /// The installed app with this parsing name.
+    pub fn find(&mut self, parsing_name: &str) -> Option<AppEntry> {
+        self.refresh();
+        self.apps.iter().find(|a| a.parsing_name().eq_ignore_ascii_case(parsing_name)).cloned()
+    }
+
     /// Apps whose name contains `query` (case-insensitive).
     pub fn search(&self, query: &str) -> Vec<AppEntry> {
         let q = query.trim().to_lowercase();
@@ -333,6 +362,14 @@ impl AppEntry {
     }
 
     /// Shell parsing name (for the system context menu).
+    /// What identifies the app's windows: its AppUserModelID, or the exe file name.
+    pub fn window_id(&self) -> String {
+        match &self.target {
+            Target::AppsFolder(p) => p.clone(),
+            Target::File(p) => std::path::Path::new(p).file_name().map(|f| f.to_string_lossy().into_owned()).unwrap_or_default(),
+        }
+    }
+
     pub fn parsing_name(&self) -> String {
         match &self.target {
             Target::AppsFolder(p) => format!("shell:AppsFolder\\{p}"),

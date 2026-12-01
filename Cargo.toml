@@ -1,6 +1,6 @@
 [package]
 name = "mydock"
-version = "0.1.2"
+version = "0.1.3"
 edition = "2021"
 description = "Lightweight all-in-one Windows desktop customization (wallpaper, taskbar, dock, island, widgets)"
 build = "build.rs"
@@ -27,6 +27,10 @@ features = [
     "Graphics_DirectX",
     "System",
     "UI",
+    "UI_Notifications",
+    "UI_Notifications_Management",
+    "ApplicationModel",
+    "Data_Xml_Dom",
     "UI_Composition",
     "UI_Composition_Desktop",
     "Win32_System_WinRT",

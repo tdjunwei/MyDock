@@ -93,6 +93,11 @@ pub fn is_start_pinned(name: &str) -> Option<bool> {
     })
 }
 const ID_MUSIC: usize = 42;
+const ID_NOTIFICATIONS: usize = 43;
+const ID_DND_SETTINGS: usize = 44;
+/// "Music button opens": 70 = built-in YouTube Music, 71.. = detected music apps.
+const ID_MUSIC_APP_BASE: usize = 70;
+const MUSIC_APPS_MAX: usize = 20;
 
 static MSG_TASKBAR_CREATED: AtomicU32 = AtomicU32::new(0);
 /// Our taskbar is active (the Win-key hook only acts then).
@@ -228,6 +233,24 @@ impl App {
         PINNED_NAMES.with(|p| *p.borrow_mut() = names);
     }
 
+    /// The island's music button: open the chosen music app (bring it to the front if it is
+    /// already running), or the built-in YouTube Music panel.
+    fn open_music_app(&mut self) {
+        let name = self.cfg.island.music_app.clone();
+        if name.is_empty() {
+            self.toggle_music();
+            return;
+        }
+        let Some(entry) = self.catalog.find(&name) else {
+            // Uninstalled: fall back to the built-in player.
+            self.toggle_music();
+            return;
+        };
+        if !crate::bar::activate_app(&entry.window_id()) {
+            entry.launch();
+        }
+    }
+
     /// Show / hide the YouTube Music panel (created on first use).
     fn toggle_music(&mut self) {
         if self.music.is_none() {
@@ -291,7 +314,7 @@ impl App {
         }
         let (monitor, scale) = primary_monitor();
         let look = bar::Settings::from(&self.cfg.bar).look();
-        match Island::new(&self.comp, self.hinstance, monitor, scale, look, self.analyzer.latest.clone()) {
+        match Island::new(&self.comp, self.hinstance, monitor, scale, look, self.analyzer.latest.clone(), self.cfg.island.notifications) {
             Ok(i) => self.island = Some(i),
             Err(e) => log!("island failed: {e}"),
         }
@@ -606,7 +629,11 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             LRESULT(0)
         }
         WM_MUSIC_TOGGLE => {
-            with_app(|a| a.toggle_music());
+            if wp.0 == 1 {
+                with_app(|a| a.open_music_app());
+            } else {
+                with_app(|a| a.toggle_music());
+            }
             LRESULT(0)
         }
         WM_IME_CHECK => {
@@ -698,12 +725,33 @@ fn show_menu(hwnd: HWND) {
     }) else {
         return;
     };
+    let notifications = with_app(|a| a.cfg.island.notifications).unwrap_or(true);
+    let (music_apps, music_choice) = with_app(|a| {
+        let mut apps = a.catalog.music_apps();
+        apps.truncate(MUSIC_APPS_MAX);
+        (apps, a.cfg.island.music_app.clone())
+    })
+    .unwrap_or_default();
     let checked = |on: bool| if on { MF_STRING | MF_CHECKED } else { MF_STRING };
     let cmd = unsafe {
         let Ok(menu) = CreatePopupMenu() else { return };
         let Ok(sub) = CreatePopupMenu() else { return };
 
         let _ = AppendMenuW(menu, MF_STRING, ID_MUSIC, w!("YouTube Music"));
+        // Which app the island's music button opens.
+        if let Ok(msub) = CreatePopupMenu() {
+            let builtin = music_choice.is_empty() || !music_apps.iter().any(|e| e.parsing_name().eq_ignore_ascii_case(&music_choice));
+            let _ = AppendMenuW(msub, checked(builtin), ID_MUSIC_APP_BASE, w!("内置 YouTube Music"));
+            if !music_apps.is_empty() {
+                let _ = AppendMenuW(msub, MF_SEPARATOR, 0, PCWSTR::null());
+            }
+            for (i, e) in music_apps.iter().enumerate() {
+                let label = wide(&e.name);
+                let on = e.parsing_name().eq_ignore_ascii_case(&music_choice);
+                let _ = AppendMenuW(msub, checked(on), ID_MUSIC_APP_BASE + 1 + i, PCWSTR(label.as_ptr()));
+            }
+            let _ = AppendMenuW(menu, MF_POPUP, msub.0 as usize, w!("灵动岛音乐按钮打开"));
+        }
         let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
         let _ = AppendMenuW(menu, MF_STRING, ID_TASKMGR, w!("任务管理器"));
         let _ = AppendMenuW(menu, MF_STRING, ID_TASKBAR_SETTINGS, w!("任务栏设置"));
@@ -729,6 +777,8 @@ fn show_menu(hwnd: HWND) {
         }
         let _ = AppendMenuW(menu, checked(magnify), ID_MAGNIFY, w!("图标悬停放大"));
         let _ = AppendMenuW(menu, checked(island_on), ID_ISLAND, w!("灵动岛"));
+        let _ = AppendMenuW(menu, checked(island_on && notifications) | if island_on { MF_STRING } else { MF_GRAYED }, ID_NOTIFICATIONS, w!("灵动岛显示系统通知"));
+        let _ = AppendMenuW(menu, MF_STRING, ID_DND_SETTINGS, w!("隐藏系统通知弹窗（开启「请勿打扰」）…"));
         let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
         let _ = AppendMenuW(menu, checked(desk.boxes), ID_DESK_BOXES, w!("桌面收纳（按类型自动整理）"));
         if let Ok(wsub) = CreatePopupMenu() {
@@ -777,6 +827,14 @@ fn show_menu(hwnd: HWND) {
         let _ = PostMessageW(hwnd, WM_NULL, WPARAM(0), LPARAM(0));
         cmd.0 as usize
     };
+    if (ID_MUSIC_APP_BASE..=ID_MUSIC_APP_BASE + MUSIC_APPS_MAX).contains(&cmd) {
+        let pick = if cmd == ID_MUSIC_APP_BASE { None } else { music_apps.get(cmd - ID_MUSIC_APP_BASE - 1) };
+        with_app(|a| {
+            a.cfg.island.music_app = pick.map(|e| e.parsing_name()).unwrap_or_default();
+            a.cfg.save();
+        });
+        return;
+    }
     handle_command(hwnd, cmd);
 }
 
@@ -842,6 +900,17 @@ fn handle_command(hwnd: HWND, cmd: usize) {
         ID_MUSIC => {
             with_app(|a| a.toggle_music());
         }
+        ID_NOTIFICATIONS => {
+            with_app(|a| {
+                a.cfg.island.notifications = !a.cfg.island.notifications;
+                a.cfg.save();
+                let on = a.cfg.island.enabled;
+                a.set_island(on);
+            });
+        }
+        ID_DND_SETTINGS => unsafe {
+            let _ = windows::Win32::UI::Shell::ShellExecuteW(HWND::default(), w!("open"), w!("ms-settings:notifications"), PCWSTR::null(), PCWSTR::null(), SW_SHOWNORMAL);
+        },
         ID_VIZ => {
             with_app(|a| {
                 a.cfg.desk.visualizer_off = !a.cfg.desk.visualizer_off;
@@ -1202,6 +1271,13 @@ unsafe extern "system" fn keyboard_hook(code: i32, wp: WPARAM, lp: LPARAM) -> LR
         }
     }
     CallNextHookEx(HHOOK::default(), code, wp, lp)
+}
+
+/// The island's music button: open the music app chosen in the menu.
+pub fn post_music_button() {
+    unsafe {
+        let _ = PostMessageW(HOST.with(|h| h.get()), WM_MUSIC_TOGGLE, WPARAM(1), LPARAM(0));
+    }
 }
 
 /// Ask the host to show / hide the YouTube Music panel (from the island etc.).

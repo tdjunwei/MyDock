@@ -48,11 +48,15 @@ const CLASS: PCWSTR = w!("MyDock.Island");
 /// Posted (from any thread) when media or volume changed.
 const WM_ISLAND_MEDIA: u32 = WM_APP + 40;
 const WM_ISLAND_VOLUME: u32 = WM_APP + 41;
+const WM_ISLAND_NOTICE: u32 = WM_APP + 42;
 const TIMER_VOLUME_HIDE: usize = 2;
 const TIMER_BARS: usize = 3;
 const TIMER_TICK: usize = 4;
 const TIMER_HIDE: usize = 5;
 const TIMER_REGION: usize = 6;
+const TIMER_NOTICE: usize = 7;
+/// How long a notification stays (hovering keeps it).
+const NOTICE_MS: u32 = 6000;
 const WM_MOUSELEAVE: u32 = 0x02A3;
 
 // Shapes in DIPs: (width, height, corner radius).
@@ -60,6 +64,7 @@ const HIDDEN: (f32, f32, f32) = (96.0, 30.0, 15.0);
 const COMPACT: (f32, f32, f32) = (204.0, 36.0, 18.0);
 const EXPANDED: (f32, f32, f32) = (404.0, 192.0, 42.0);
 const VOLUME: (f32, f32, f32) = (252.0, 40.0, 20.0);
+const NOTICE: (f32, f32, f32) = (380.0, 76.0, 38.0);
 const MARGIN: f32 = 28.0; // room for the shadow inside the window
 const TOP: f32 = 8.0;
 // Level bars.
@@ -79,6 +84,8 @@ enum Mode {
     Compact,
     Expanded,
     Volume,
+    /// A system notification.
+    Notice,
 }
 
 impl Mode {
@@ -88,6 +95,7 @@ impl Mode {
             Mode::Compact => COMPACT,
             Mode::Expanded => EXPANDED,
             Mode::Volume => VOLUME,
+            Mode::Notice => NOTICE,
         }
     }
 }
@@ -101,6 +109,9 @@ enum Hit {
     Open,
     /// Open the built-in YouTube Music panel.
     Music,
+    /// Open the app a notification came from.
+    NoticeOpen,
+    NoticeClose,
 }
 
 #[implement(IAudioEndpointVolumeCallback)]
@@ -162,6 +173,13 @@ fn card(s: f32) -> Card {
     }
 }
 
+/// The notification card's close button (pill-local pixels).
+fn notice_close(s: f32) -> D2D_RECT_F {
+    let (w, h) = (NOTICE.0 * s, NOTICE.1 * s);
+    let size = 26.0 * s;
+    rect(w - 22.0 * s - size, (h - size) / 2.0, w - 22.0 * s, (h + size) / 2.0)
+}
+
 fn contains(r: &D2D_RECT_F, x: f32, y: f32) -> bool {
     x >= r.left && x < r.right && y >= r.top && y < r.bottom
 }
@@ -202,6 +220,10 @@ pub struct Island {
     expanded_surface: Option<CompositionDrawingSurface>,
     volume_visual: SpriteVisual,
     volume_surface: Option<CompositionDrawingSurface>,
+    notice_visual: SpriteVisual,
+    notice_surface: Option<CompositionDrawingSurface>,
+    notices: Option<crate::notify::Watcher>,
+    notice: Option<crate::notify::Notice>,
     mode: Mode,
     shown: bool,
     /// Pill size the window region currently covers.
@@ -217,7 +239,7 @@ pub struct Island {
 }
 
 impl Island {
-    pub fn new(comp: &Comp, hinstance: HINSTANCE, monitor: RECT, s: f32, look: Look, spectrum: Arc<Mutex<crate::audio::Spectrum>>) -> Result<Self> {
+    pub fn new(comp: &Comp, hinstance: HINSTANCE, monitor: RECT, s: f32, look: Look, spectrum: Arc<Mutex<crate::audio::Spectrum>>, notifications: bool) -> Result<Self> {
         unsafe {
             let wc = WNDCLASSW { lpfnWndProc: Some(wndproc), hInstance: hinstance, lpszClassName: CLASS, ..Default::default() };
             RegisterClassW(&wc);
@@ -352,6 +374,13 @@ impl Island {
             follow(comp, &volume_visual, "Offset", anchor_left, &props)?;
             inner.Children()?.InsertAtTop(&volume_visual)?;
 
+            let notice_visual = c.CreateSpriteVisual()?;
+            notice_visual.SetSize(v2(NOTICE.0 * s, NOTICE.1 * s))?;
+            notice_visual.SetOpacity(0.0)?;
+            notice_visual.SetImplicitAnimations(&fade(comp, 200, 80)?)?;
+            follow(comp, &notice_visual, "Offset", anchor_left, &props)?;
+            inner.Children()?.InsertAtTop(&notice_visual)?;
+
             let compact = c.CreateContainerVisual()?;
             compact.SetSize(v2(COMPACT.0 * s, COMPACT.1 * s))?;
             compact.SetOpacity(0.0)?;
@@ -454,6 +483,10 @@ impl Island {
                 expanded_surface: None,
                 volume_visual,
                 volume_surface: None,
+                notice_visual,
+                notice_surface: None,
+                notices: notifications.then(|| crate::notify::Watcher::start(|| post(WM_ISLAND_NOTICE, 0))),
+                notice: None,
                 mode: Mode::Hidden,
                 shown: false,
                 region: (0.0, 0.0),
@@ -514,6 +547,9 @@ impl Island {
         if self.mode == Mode::Volume {
             return Mode::Volume;
         }
+        if self.mode == Mode::Notice && self.notice.is_some() {
+            return Mode::Notice;
+        }
         if !self.has_media() {
             return Mode::Hidden;
         }
@@ -571,9 +607,11 @@ impl Island {
         let _ = self.bars_box.SetOpacity(if media { 1.0 } else { 0.0 });
         let _ = self.expanded.SetOpacity(if mode == Mode::Expanded { 1.0 } else { 0.0 });
         let _ = self.volume_visual.SetOpacity(if mode == Mode::Volume { 1.0 } else { 0.0 });
+        let _ = self.notice_visual.SetOpacity(if mode == Mode::Notice { 1.0 } else { 0.0 });
         match mode {
             Mode::Expanded => self.draw_expanded(comp, gfx),
             Mode::Volume => self.draw_volume(comp, gfx),
+            Mode::Notice => self.draw_notice(comp, gfx),
             _ => {}
         }
         self.update_region(mode.shape());
@@ -861,7 +899,116 @@ impl Island {
         });
     }
 
+    /// Show the next queued notification.
+    fn next_notice(&mut self, comp: &Comp, gfx: &Gfx) {
+        let next = self.notices.as_ref().and_then(|w| w.queue.lock().ok().and_then(|mut q| q.pop_front()));
+        let Some(n) = next else { return };
+        self.notice = Some(n);
+        self.hover = None;
+        self.set_mode(comp, gfx, Mode::Notice);
+        unsafe {
+            SetTimer(self.hwnd, TIMER_NOTICE, NOTICE_MS, None);
+        }
+    }
+
+    /// The current notification is done: the next one, or back to the music / hidden.
+    fn end_notice(&mut self, comp: &Comp, gfx: &Gfx) {
+        unsafe {
+            let _ = KillTimer(self.hwnd, TIMER_NOTICE);
+        }
+        self.notice = None;
+        let queued = self.notices.as_ref().is_some_and(|w| w.queue.lock().is_ok_and(|q| !q.is_empty()));
+        if queued {
+            self.next_notice(comp, gfx);
+            return;
+        }
+        if self.mode == Mode::Notice {
+            self.mode = Mode::Compact;
+            let m = self.settle_mode();
+            self.set_mode(comp, gfx, m);
+        }
+    }
+
+    /// Bring the notifying app to the front (or start it); the notification is then handled.
+    fn open_notice(&mut self) {
+        let Some(n) = &self.notice else { return };
+        let id = n.app_id.clone();
+        if !id.is_empty() && !crate::bar::activate_app(&id) {
+            let target = format!("shell:AppsFolder\\{id}");
+            if !crate::launch::unelevated(&target, "", "") {
+                let t = HSTRING::from(target);
+                unsafe {
+                    let _ = windows::Win32::UI::Shell::ShellExecuteW(HWND::default(), w!("open"), &t, PCWSTR::null(), PCWSTR::null(), SW_SHOWNORMAL);
+                }
+            }
+        }
+        if let Some(w) = &self.notices {
+            w.remove(n.id);
+        }
+    }
+
+    fn draw_notice(&mut self, comp: &Comp, gfx: &Gfx) {
+        let s = self.s;
+        let (w, h) = (NOTICE.0 * s, NOTICE.1 * s);
+        let Some(sf) = Self::surface_for(comp, &mut self.notice_surface, &self.notice_visual, w, h) else { return };
+        let Some(n) = self.notice.clone() else { return };
+        let hover = self.hover;
+        let close = notice_close(s);
+        let _ = comp::draw(&sf, |dc| unsafe {
+            let brush = |a: f32| dc.CreateSolidColorBrush(&D2D1_COLOR_F { r: 1.0, g: 1.0, b: 1.0, a }, None).ok();
+            let ui = |size: f32, weight: DWRITE_FONT_WEIGHT| {
+                let f = gfx.text_format("Segoe UI Variable Text", size * s, weight, DWRITE_TEXT_ALIGNMENT_LEADING, false)?;
+                if let Ok(sign) = gfx.dwrite.CreateEllipsisTrimmingSign(&f) {
+                    let t = DWRITE_TRIMMING { granularity: DWRITE_TRIMMING_GRANULARITY_CHARACTER, delimiter: 0, delimiterCount: 0 };
+                    let _ = f.SetTrimming(&t, &sign);
+                }
+                let _ = f.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+                Some(f)
+            };
+            let text = |t: &str, f: &Option<IDWriteTextFormat>, r: D2D_RECT_F, a: f32| {
+                if let (Some(f), Some(b)) = (f, brush(a)) {
+                    let t: Vec<u16> = t.encode_utf16().collect();
+                    dc.DrawText(&t, f, &r, &b, D2D1_DRAW_TEXT_OPTIONS_CLIP, DWRITE_MEASURING_MODE_NATURAL);
+                }
+            };
+            // Hovering the card (not the close button): a soft highlight says "click to open".
+            if hover == Some(Hit::NoticeOpen) {
+                if let Some(b) = brush(0.06) {
+                    dc.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: rect(0.0, 0.0, w, h), radiusX: h / 2.0, radiusY: h / 2.0 }, &b);
+                }
+            }
+            let icon = rect(14.0 * s, (h - 48.0 * s) / 2.0, 62.0 * s, (h + 48.0 * s) / 2.0);
+            draw_art(dc, n.icon.as_ref(), icon, 12.0 * s);
+            let tx = 76.0 * s;
+            let right = close.left - 8.0 * s;
+            text(&n.app, &ui(11.5, DWRITE_FONT_WEIGHT_NORMAL), rect(tx, 10.0 * s, right, 26.0 * s), 0.6);
+            text(&n.title, &ui(14.5, DWRITE_FONT_WEIGHT_SEMI_BOLD), rect(tx, 26.0 * s, right, 47.0 * s), 0.98);
+            if !n.body.is_empty() {
+                text(&n.body, &ui(13.0, DWRITE_FONT_WEIGHT_NORMAL), rect(tx, 47.0 * s, right, 66.0 * s), 0.72);
+            }
+            // Close button.
+            let r = (close.right - close.left) / 2.0;
+            if let Some(b) = brush(if hover == Some(Hit::NoticeClose) { 0.24 } else { 0.12 }) {
+                dc.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: close, radiusX: r, radiusY: r }, &b);
+            }
+            if let (Some(f), Some(b)) = (gfx.text_format("Segoe Fluent Icons", 10.0 * s, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_CENTER, false), brush(0.9)) {
+                let _ = f.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+                let t: Vec<u16> = "\u{E711}".encode_utf16().collect();
+                dc.DrawText(&t, &f, &close, &b, D2D1_DRAW_TEXT_OPTIONS_CLIP, DWRITE_MEASURING_MODE_NATURAL);
+            }
+        });
+    }
+
     fn hit(&self, x: f32, y: f32) -> Option<Hit> {
+        if self.mode == Mode::Notice {
+            let (ox, oy) = self.pill_origin();
+            let (x, y) = (x - ox, y - oy);
+            let (w, h) = (NOTICE.0 * self.s, NOTICE.1 * self.s);
+            if contains(&notice_close(self.s), x, y) {
+                return Some(Hit::NoticeClose);
+            }
+            return contains(&rect(0.0, 0.0, w, h), x, y).then_some(Hit::NoticeOpen);
+        }
         if self.mode != Mode::Expanded {
             return None;
         }
@@ -918,9 +1065,23 @@ impl Island {
                         self.draw_expanded(comp, gfx);
                     }
                 }
+                WM_ISLAND_NOTICE => {
+                    // Show the next one right away unless one is up (it moves on by itself).
+                    if self.notice.is_none() {
+                        self.next_notice(comp, gfx);
+                    }
+                }
+                WM_TIMER if wp.0 == TIMER_NOTICE => {
+                    let _ = KillTimer(self.hwnd, TIMER_NOTICE);
+                    if self.tracking && self.mode == Mode::Notice {
+                        SetTimer(self.hwnd, TIMER_NOTICE, 1500, None);
+                    } else {
+                        self.end_notice(comp, gfx);
+                    }
+                }
                 WM_TIMER if wp.0 == TIMER_VOLUME_HIDE => {
                     let _ = KillTimer(self.hwnd, TIMER_VOLUME_HIDE);
-                    self.mode = Mode::Compact;
+                    self.mode = if self.notice.is_some() { Mode::Notice } else { Mode::Compact };
                     let m = self.settle_mode();
                     self.set_mode(comp, gfx, m);
                 }
@@ -958,6 +1119,8 @@ impl Island {
                         }
                         if self.mode == Mode::Expanded {
                             self.draw_expanded(comp, gfx);
+                        } else if self.mode == Mode::Notice {
+                            self.draw_notice(comp, gfx);
                         }
                     }
                 }
@@ -996,6 +1159,16 @@ impl Island {
                         return true;
                     }
                     match self.hit(x, y) {
+                        Some(Hit::NoticeOpen) => {
+                            self.open_notice();
+                            self.end_notice(comp, gfx);
+                        }
+                        Some(Hit::NoticeClose) => {
+                            if let (Some(w), Some(n)) = (&self.notices, &self.notice) {
+                                w.remove(n.id);
+                            }
+                            self.end_notice(comp, gfx);
+                        }
                         Some(Hit::Prev) => self.worker.send(Cmd::Prev),
                         Some(Hit::Next) => self.worker.send(Cmd::Next),
                         Some(Hit::PlayPause) => self.worker.send(Cmd::PlayPause),
@@ -1009,7 +1182,7 @@ impl Island {
                             self.media.stamp = Instant::now();
                             self.draw_expanded(comp, gfx);
                         }
-                        Some(Hit::Music) => crate::app::post_music_toggle(),
+                        Some(Hit::Music) => crate::app::post_music_button(),
                         // Playing in our own YouTube Music panel: open that.
                         Some(Hit::Open) if is_own_player(&self.media.app) => crate::app::post_music_toggle(),
                         Some(Hit::Open) => {

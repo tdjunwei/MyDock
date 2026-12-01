@@ -15,6 +15,7 @@ mod island;
 mod launch;
 mod media;
 mod musicpanel;
+mod notify;
 mod overflow;
 mod popup;
 mod shellmenu;

@@ -329,7 +329,7 @@ fn accent(px: &[u8]) -> (f32, f32, f32) {
 }
 
 /// Thumbnail stream → (ART_PX², GLOW_PX²) premultiplied BGRA pixels.
-fn decode_art(thumb: &windows::Storage::Streams::IRandomAccessStreamReference) -> Result<(Vec<u8>, Vec<u8>)> {
+pub fn decode_art(thumb: &windows::Storage::Streams::IRandomAccessStreamReference) -> Result<(Vec<u8>, Vec<u8>)> {
     unsafe {
         let stream = thumb.OpenReadAsync()?.get()?;
         let istream: IStream = CreateStreamOverRandomAccessStream(&stream)?;
