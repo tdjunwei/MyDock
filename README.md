@@ -1,62 +1,62 @@
 # MyDock
 
-轻量的一体化 Windows 桌面美化工具（Rust + Win32 + DirectComposition / Windows.UI.Composition 自绘）。调研见 [RESEARCH.md](RESEARCH.md)。
+**English** | [简体中文](README.zh-CN.md) | [繁體中文](README.zh-TW.md)
 
-## 下载使用
-1. 打开 [Releases](https://github.com/tdjunwei/MyDock/releases)，下载最新的 `MyDock-vX.Y.Z-win-x64.zip`。
-2. 解压到任意文件夹，双击 `mydock.exe`。
-3. 首次运行如果出现 Windows SmartScreen"已保护你的电脑"：点"更多信息" →"仍要运行"（exe 未做付费代码签名）。
-4. 右键 Dock 空白处打开 MyDock 菜单，点"设置…"打开设置窗口（任务栏、灵动岛、壁纸、桌面、语言），也可以直接在菜单里切换；"开机自动启动"由你自己决定是否开启。
-5. 退出：MyDock 菜单 →"退出 MyDock"，系统任务栏会自动恢复。
+A lightweight, all-in-one Windows desktop customization tool, self-drawn with Rust + Win32 + DirectComposition / Windows.UI.Composition. Background research: [RESEARCH.md](RESEARCH.md).
 
-系统要求：Windows 10/11 64 位。内置 YouTube Music 需要 Microsoft Edge WebView2 运行时（Windows 11 自带）。
+## Download and use
+1. Open [Releases](https://github.com/tdjunwei/MyDock/releases) and download the latest `MyDock-vX.Y.Z-win-x64.zip`.
+2. Unzip it into any folder and double-click `mydock.exe`.
+3. If Windows SmartScreen says "Windows protected your PC" on first run, click "More info" → "Run anyway" (the exe has no paid code signature).
+4. Right-click an empty spot on the dock to open the MyDock menu. "Settings…" opens the settings window (taskbar, Dynamic Island, wallpaper, desktop, language); most options can also be toggled right in the menu. "Start with Windows" is off until you turn it on.
+5. To quit: MyDock menu → "Quit MyDock". The Windows taskbar comes back automatically.
 
-## 从源码构建
+Requirements: Windows 10/11, 64-bit. The built-in YouTube Music panel, the settings window and web wallpapers need the Microsoft Edge WebView2 runtime (included with Windows 11).
+
+## Build from source
 
 ```powershell
 cargo build --release
 .\target\release\mydock.exe
 ```
-- 右键 Dock 空白处 → MyDock 菜单（任务管理器、任务栏设置、壁纸（图片 / 视频）、任务栏、样式、透明度、放大、灵动岛、桌面收纳、桌面组件、开机自启、退出）。
-- 也可在菜单里打开"开机自动启动"。
-- 配置文件：`%APPDATA%\MyDock\config.json`
+- Config file: `%APPDATA%\MyDock\config.json`
 
-## 功能
-- **设置窗口**：任务栏与外观 / 灵动岛 / 壁纸 / 桌面 / 通用，和右键菜单始终同步（WebView2，只在打开时占用资源）。
-- **界面语言**：English / 简体中文 / 繁體中文，默认跟随 Windows 显示语言（其他语言用英文），可在设置 → 通用里切换，即时生效。翻译表在 `assets/lang.json`。
-- **Wallpaper Engine 壁纸库**：自动找到 Steam 创意工坊里下载的 Wallpaper Engine 壁纸；视频、网页壁纸直接动态播放（网页壁纸支持音频律动 API），场景壁纸提取高清静态图；鼠标悬停卡片平滑预览动态效果。副屏可选择是否也播放动态壁纸（关闭时显示静态画面，省 CPU 和内存）。
-- **壁纸**：图片或视频（mp4 / mkv / webm / mov…），铺满并居中裁剪，兼容 Win11 24H2 新桌面层级。视频用 Media Foundation 硬件解码，交换链直接交给 DWM 合成（几乎不占 CPU），静音循环；全屏程序在前台、所有屏幕都被最大化窗口盖住、或使用电池时自动暂停。
-- **Dock 任务栏**（替换系统任务栏，AppBar 占位；全屏 / 无边框全屏程序在前台时，该屏的 Dock 和灵动岛自动隐藏）
-  - Liquid Glass 材质：DWM 模糊背景 + 可调透明度 + 双层高光边 + 投影；样式可选液态玻璃 / 渐变（无边框）/ 深色亚克力 / 模糊 / 全透明
-  - macOS 式悬停放大（以光标为锚点，缓出动画，可开关，`bar.magnify_scale` 调倍数）
-  - 窗口状态：打开 = 圆点，前台 = 短横线，最小化 = 图标变淡
-  - 右键任务 = Windows 同款跳转列表（应用自己的分类、最近 / 常用、任务，带图标）+ 应用名（新窗口；右键它 = 系统菜单：固定到开始屏幕、属性等）+ 关闭窗口；Shift+右键 = 还原 / 最小化 / 最大化；管理员权限的窗口也能切换；右键开始按钮 = Win+X 菜单
-  - 高清图标（Dock、开始菜单、收纳盒共用一套）：按 Explorer 的方式取图标来源再按 256px 提取（不用系统渲染的缩略图，避免"框中小图标"）；开始菜单的 AppID / exe / steam:// 条目按目标程序或 .url 取图标；裁掉透明边后铺满；商店应用用安装包 Logo
-- **时钟**：显示到秒。全屏游戏中按 Win 键，Dock 会和开始菜单一起临时出现，回到游戏后自动隐藏。
-- **输入法指示**：托盘显示 中 / 英（或键盘语言如 EN），左键切换中英（Shift），右键打开输入法切换（Win+空格）。
-- **系统托盘**：接管 `Shell_TrayWnd` 消息并转发给 Explorer（ManagedShell 同款做法）；左/右键转发给图标所属程序，弹出它自己的菜单；悬停高亮在图标间滑动、按下变暗；"^" 展开隐藏图标；网络/音量 → 快速设置；时钟 → 通知中心
-- **开始菜单**：Liquid Glass 弹窗，布局同 Win11："已固定"（读取你 Windows 开始菜单的固定项，`Export-StartLayout`）↔ "所有应用"（`shell:AppsFolder`，含商店应用）；即时搜索（I 形指针、闪烁插入光标、聚焦 / 悬停样式，Ctrl+Backspace 清空）、平滑滚动（合成器动画 + 后台线程加载图标）、右键 = 系统原生菜单（固定到开始屏幕、打开文件位置、以管理员身份运行、卸载、属性）、电源菜单；Win 键单按打开（Win+组合键不受影响）
-- **灵动岛**：与 Dock 同款液态玻璃（带随形状变化的柔和投影），形状由合成器动画驱动（带轻微回弹的变形）；收起时显示封面 + 随真实音量跳动的声波条（取封面主色）；悬停展开为封面色晕染的卡片：标题/歌手、可点击跳转的进度条、播放控制，点封面切到播放器；优先显示正在播放的媒体会话；音量变化提示（在灵动岛上滚动滚轮可调系统音量）；全屏时隐藏
-- **YouTube Music**（菜单 "YouTube Music"，或灵动岛展开卡片上的音符按钮）：灵动岛下方的圆角面板，内嵌 music.youtube.com（系统 WebView2，登录状态保存在 `%APPDATA%\MyDock\WebView2`）；打开时有系统窗口动画 + 从灵动岛滑出，收起时上滑淡出；不会因点别处消失，标题栏可拖动、带音量滑杆（滚轮也可调，音量会记住）和收起按钮（收起后继续播放），边缘可调整大小；照常显示在灵动岛上
-- **音乐律动**：WASAPI 回环采集 + FFT 实时频谱（静音时空闲）；灵动岛声波条跟随真实频段、背景光晕随低音呼吸；桌面底部镜像频谱 + 倒影 + 低音光晕（菜单"桌面音乐律动"，被窗口挡住时自动暂停）
-- **桌面收纳**（菜单开启）：桌面项目按类型自动分组到玻璃收纳盒（系统 / 应用 / 文件夹 / 文档 / 图片 / 媒体 / 压缩包 / 其他；"系统"盒固定包含此电脑、回收站，以及在 Windows 桌面图标设置里开启的用户文件 / 网络 / 控制面板），**不移动任何文件**，开启期间隐藏系统桌面图标；双击打开、右键系统菜单、拖动标题移动（自动吸附屏幕边距和其他卡片）、单击标题折叠、滚轮滚动，位置自动保存；桌面文件变化自动更新（不闪烁）。
-- **桌面组件**（菜单开启）：时钟、日历、系统监控（CPU / 内存 / 所有本地磁盘，右键可勾选显示哪些盘），可拖动（同样吸附）；菜单"收纳盒和组件放在"可选择屏幕（默认主屏幕），新卡片自动找空位摆放；卡片带投影和悬停高亮。收纳盒和组件画在壁纸层上（Win+D 显示桌面时仍在），玻璃是背后壁纸（含视频）的实时模糊。
-- **安全**：系统任务栏设置先备份；被强制结束时守护进程自动恢复
+## Features
+- **Settings window**: Taskbar & look / Dynamic Island / Wallpaper / Desktop / General, always in sync with the right-click menu (WebView2; it only uses resources while open).
+- **UI language**: English / 简体中文 / 繁體中文. Follows the Windows display language by default (English for any other language); change it under Settings → General, it applies instantly. The translations live in `assets/lang.json`.
+- **Wallpaper Engine library**: finds the Wallpaper Engine wallpapers you downloaded from the Steam Workshop. Video and web wallpapers play animated (web wallpapers get the audio visualizer API), scene wallpapers are rendered to an HD still, and hovering a card eases into a live preview. Secondary screens can play the animated wallpaper too, or show a still to save CPU and memory.
+- **Wallpaper**: images or videos (mp4 / mkv / webm / mov…), filled and center-cropped, compatible with the new desktop layering in Windows 11 24H2. Videos are hardware-decoded with Media Foundation and their swap chain is handed straight to DWM for composition (almost no CPU), muted and looped. They pause automatically while a fullscreen app is in front, while every screen is covered by maximized windows, or on battery.
+- **Dock taskbar** (replaces the Windows taskbar, reserves its space as an AppBar; the dock and island hide on a screen while a fullscreen or borderless-fullscreen app is in front)
+  - Liquid Glass material: DWM blur + adjustable transparency + double highlight edge + shadow. Styles: Liquid Glass / Gradient (borderless) / Dark acrylic / Blur / Transparent
+  - macOS-style magnification on hover (anchored at the cursor, eased, can be turned off, scale set by `bar.magnify_scale`); with it off, icons still react to hover and press
+  - Window state: open = dot, foreground = short bar, minimized = faded icon
+  - Right-click a task = the Windows jump list (the app's own categories, recent / frequent, tasks, with icons) + the app name (new window; right-click it for the system menu: pin to Start, properties…) + close window. Shift+right-click = restore / minimize / maximize. Windows running as administrator can be switched too. Right-click the Start button = the Win+X menu
+  - Sharp icons (shared by the dock, Start menu and desktop boxes): the icon source is resolved the way Explorer does it and extracted at 256 px (not the system-rendered thumbnail, which gives "small icon in a frame"). Start menu AppID / exe / steam:// entries take the icon of their target program or .url. Transparent borders are trimmed; Store apps use their package logo
+- **Clock**: shows seconds. Pressing Win in a fullscreen game shows the dock together with the Start menu; it hides again when you go back to the game.
+- **Input method indicator**: the tray shows 中 / 英 (or the keyboard language, e.g. EN). Left-click toggles Chinese / English (Shift), right-click opens the input method switcher (Win+Space).
+- **System tray**: takes over the `Shell_TrayWnd` messages and forwards them to Explorer (the same approach as ManagedShell). Left / right clicks go to the icon's own program, which shows its own menu. The hover highlight glides between icons and dims on press. "^" shows hidden icons; network / volume → Quick Settings; clock → Notification Center
+- **Start menu**: a Liquid Glass popup laid out like Windows 11: "Pinned" (read from your Windows Start menu pins, `Export-StartLayout`) ↔ "All apps" (`shell:AppsFolder`, including Store apps). Instant search (I-beam pointer, blinking caret, focus / hover styles, Ctrl+Backspace clears), smooth scrolling (compositor animation + icons loaded on a background thread), right-click = the native system menu (pin to Start, open file location, run as administrator, uninstall, properties), power menu. A single Win key press opens it (Win+key shortcuts are unaffected)
+- **Dynamic Island**: the same liquid glass as the dock (with a soft shadow that follows its shape), its shape driven by compositor animations (morphs with a slight bounce). Collapsed, it shows the cover art and sound bars that move with the real volume (tinted with the cover's main color). On hover it expands into a card washed in the cover's color: title / artist, a clickable seek bar, playback controls; click the cover to switch to the player. The session that is actually playing wins. Volume change indicator (scroll on the island to change the system volume); hidden in fullscreen. Notifications from other apps (Discord, browsers…) appear on the island with the notification sound; click one to open the app
+- **YouTube Music** (menu "YouTube Music", or the music note button on the expanded island; the button can also open another music app): a rounded panel below the island with music.youtube.com inside (system WebView2; sign-in is kept in `%APPDATA%\MyDock\WebView2`). It opens with the system window animation and slides out of the island, and slides up and fades when hidden. It doesn't close when you click elsewhere; the title bar drags it, it has a volume slider (the wheel works too, the volume is remembered) and a hide button (music keeps playing), and the edges resize it. It still shows on the island as usual
+- **Music visualizer**: WASAPI loopback capture + FFT real-time spectrum (idle while silent). The island's sound bars follow the real frequency bands and its glow breathes with the bass. At the bottom of the desktop: a mirrored spectrum + reflection + bass glow (menu "Desktop music visualizer"; pauses while covered by windows)
+- **Desktop boxes** (turn on in the menu): desktop items are grouped by type into glass boxes (System / Apps / Folders / Documents / Images / Media / Archives / Other; the "System" box always holds This PC, the Recycle Bin, and whichever of user files / network / Control Panel are turned on in the Windows desktop icon settings). **No files are moved**; the Windows desktop icons are hidden while it's on. Double-click opens, right-click shows the system menu, drag the header to move (snaps to the screen margins and other cards), click the header to fold, scroll with the wheel; positions are saved. Changes in the desktop folders update the boxes (without flicker).
+- **Desktop widgets** (turn on in the menu): clock, calendar, system monitor (CPU / memory / every local disk; right-click to choose which disks), draggable (with the same snapping). The menu item "Show boxes, widgets and visualizer on" picks the screen (main screen by default). Cards never overlap: new cards find a free spot, and a card dropped onto another slides to a free spot. Cards have shadows and a hover highlight and fade in and out. Boxes and widgets are drawn on the wallpaper layer (still there after Win+D), and their glass is a live blur of the wallpaper behind them (video included).
+- **Safety**: the Windows taskbar settings are backed up first; if MyDock is killed, a watchdog process restores them
 
-## 目录结构
-- `src/app.rs`：宿主窗口、菜单、弹窗路由、Win 键钩子、消息循环
-- `src/gfx.rs` / `src/comp.rs`：GPU 对象、合成层工具、共享 `Glass` 材质
-- `src/bar/`：Dock（`panel.rs` 视觉与布局、`tasks.rs` 窗口与图标、`tray.rs` 托盘、`system.rs` 系统任务栏）
-- `src/startmenu.rs`、`src/apps.rs`、`src/overflow.rs`、`src/popup.rs`：开始菜单与弹窗
-- `src/island.rs`、`src/media.rs`：灵动岛（媒体读取在后台线程）
-- `src/bar/jumplist.rs`：任务右键的跳转列表；`src/shellmenu.rs`：系统原生右键菜单；`src/bar/ime.rs`：输入法指示
-- `src/desk.rs`：桌面收纳与组件；`src/wallpaper/video.rs`：视频壁纸
-- `src/audio.rs`：实时频谱；`src/viz.rs`：桌面律动；`src/musicpanel.rs`：YouTube Music 面板
-- `src/wallpaper/`：壁纸（`web.rs` 网页壁纸）；`src/we.rs`、`src/we_scene.rs`、`src/walllib.rs`、`src/wallpreview.rs`：Wallpaper Engine 壁纸库
-- `src/settings.rs` + `assets/settings.html`：设置窗口；`src/i18n.rs` + `assets/lang.json`：界面语言
-- `src/autostart.rs`：开机自启与守护进程
-- `assets/`：应用图标（`mydock.ico` 由 `make_icon.py` 生成，构建时嵌入 exe）
+## Project layout
+- `src/app.rs`: host window, menu, popup routing, Win key hook, message loop
+- `src/gfx.rs` / `src/comp.rs`: GPU objects, composition helpers, the shared `Glass` material
+- `src/bar/`: the dock (`panel.rs` visuals and layout, `tasks.rs` windows and icons, `tray.rs` tray, `system.rs` Windows taskbar)
+- `src/startmenu.rs`, `src/apps.rs`, `src/overflow.rs`, `src/popup.rs`: Start menu and popups
+- `src/island.rs`, `src/media.rs`, `src/notify.rs`: Dynamic Island (media read on a background thread) and notifications
+- `src/bar/jumplist.rs`: jump lists for tasks; `src/shellmenu.rs`: native system context menus; `src/bar/ime.rs`: input method indicator
+- `src/desk.rs`: desktop boxes and widgets; `src/wallpaper/video.rs`: video wallpaper
+- `src/audio.rs`: real-time spectrum; `src/viz.rs`: desktop visualizer; `src/musicpanel.rs`: YouTube Music panel
+- `src/wallpaper/`: wallpaper (`web.rs` web wallpapers); `src/we.rs`, `src/we_scene.rs`, `src/walllib.rs`, `src/wallpreview.rs`: Wallpaper Engine library
+- `src/settings.rs` + `assets/settings.html`: settings window; `src/i18n.rs` + `assets/lang.json`: UI language
+- `src/autostart.rs`: start with Windows and the watchdog
+- `assets/`: app icon (`mydock.ico` is generated by `make_icon.py` and embedded in the exe at build time)
 
-## 待做
-- 收纳盒：拖动文件进出、手动建盒
-- 更多组件（天气需要位置与网络服务，暂未做）
+## To do
+- Desktop boxes: drag files in and out, user-made boxes
+- More widgets (weather needs location and a web service, not done yet)
