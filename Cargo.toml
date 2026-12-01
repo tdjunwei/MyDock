@@ -1,6 +1,6 @@
 [package]
 name = "mydock"
-version = "0.1.5"
+version = "0.1.6"
 edition = "2021"
 description = "Lightweight all-in-one Windows desktop customization (wallpaper, taskbar, dock, island, widgets)"
 build = "build.rs"

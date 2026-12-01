@@ -55,6 +55,9 @@ const TIMER_TICK: usize = 4;
 const TIMER_HIDE: usize = 5;
 const TIMER_REGION: usize = 6;
 const TIMER_NOTICE: usize = 7;
+const TIMER_IDLE: usize = 8;
+/// After the music pauses the island stays this long (to resume it), then tucks away.
+const PAUSE_LINGER_MS: u32 = 6000;
 /// How long a notification stays (hovering keeps it).
 const NOTICE_MS: u32 = 6000;
 const WM_MOUSELEAVE: u32 = 0x02A3;
@@ -239,6 +242,11 @@ pub struct Island {
     meter: Option<IAudioMeterInformation>,
     hover: Option<Hit>,
     tracking: bool,
+    /// When the music last stopped playing (it stays out a little while after).
+    paused_at: Option<Instant>,
+    /// Tucked away but listening: the window is only a thin invisible strip on the top edge,
+    /// and the mouse touching it brings the island out.
+    peeking: bool,
 }
 
 impl Island {
@@ -503,9 +511,12 @@ impl Island {
                 meter: None,
                 hover: None,
                 tracking: false,
+                paused_at: None,
+                peeking: false,
             };
             island.watch_audio();
             island.set_look(look);
+            island.peek();
             Ok(island)
         }
     }
@@ -584,7 +595,11 @@ impl Island {
         if self.mode == Mode::Notice && self.notice.is_some() {
             return Mode::Notice;
         }
-        if !self.has_media() {
+        // Nothing going on: tucked away above the screen. Out while music plays, for a moment
+        // after it pauses, while hovered and while the music panel hangs below it.
+        let lingering = self.paused_at.is_some_and(|t| t.elapsed().as_millis() < PAUSE_LINGER_MS as u128);
+        let active = self.media.playing || lingering || (self.tracking && self.shown) || crate::musicpanel::MusicPanel::is_open();
+        if !active || (!self.has_media() && !self.tracking) {
             return Mode::Hidden;
         }
         if self.tracking {
@@ -616,6 +631,7 @@ impl Island {
                 if self.shown {
                     // Shrink away, then hide the window.
                     let _ = self.spring(comp, HIDDEN);
+                    let _ = self.slide(comp, -self.tuck(), 300);
                     let _ = self.root.SetOpacity(0.0);
                     SetTimer(self.hwnd, TIMER_HIDE, 320, None);
                 }
@@ -630,9 +646,12 @@ impl Island {
                 let _ = self.props.StopAnimation(h!("Radius"));
                 let _ = self.props.InsertVector2(h!("Size"), v2(HIDDEN.0 * s, HIDDEN.1 * s));
                 let _ = self.props.InsertScalar(h!("Radius"), HIDDEN.2 * s);
+                let _ = self.root.StopAnimation(h!("Offset"));
+                let _ = self.root.SetOffset(v3(0.0, -self.tuck(), 0.0));
                 let _ = ShowWindow(self.hwnd, SW_SHOWNA);
                 self.shown = true;
             }
+            let _ = self.slide(comp, 0.0, 420);
         }
         self.adapt_to_backdrop();
         let _ = self.root.SetOpacity(1.0);
@@ -663,6 +682,22 @@ impl Island {
                 let _ = KillTimer(self.hwnd, TIMER_TICK);
             }
         }
+    }
+
+    /// How far up the island goes when tucked away (fully behind the top edge, shadow too).
+    fn tuck(&self) -> f32 {
+        ((TOP + HIDDEN.1 + 24.0) * self.s).round()
+    }
+
+    /// Move the whole island vertically (0 = in place, negative = up behind the edge).
+    fn slide(&self, comp: &Comp, y: f32, ms: u64) -> Result<()> {
+        let c = &comp.compositor;
+        let a = c.CreateVector3KeyFrameAnimation()?;
+        let ease = if y < 0.0 { c.CreateCubicBezierEasingFunction(v2(0.4, 0.0), v2(0.7, 0.2))? } else { c.CreateCubicBezierEasingFunction(v2(0.2, 0.9), v2(0.3, 1.0))? };
+        a.InsertKeyFrameWithEasingFunction(1.0, v3(0.0, y, 0.0), &ease)?;
+        a.SetDuration(TimeSpan::from(Duration::from_millis(ms)))?;
+        self.root.StartAnimation(h!("Offset"), &a)?;
+        Ok(())
     }
 
     /// Morph the capsule to a shape. Growing overshoots a little and settles (like iOS);
@@ -854,7 +889,8 @@ impl Island {
                     dc.DrawText(&t, f, &r, &b, D2D1_DRAW_TEXT_OPTIONS_CLIP, DWRITE_MEASURING_MODE_NATURAL);
                 }
             };
-            text(&media.title, &ui(16.0, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_LEADING), layout.title, 0.98);
+            let title = if media.title.is_empty() { crate::i18n::tr("没有正在播放的音乐") } else { media.title.as_str() };
+            text(title, &ui(16.0, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_LEADING), layout.title, if media.title.is_empty() { 0.7 } else { 0.98 });
             text(&media.artist, &ui(13.0, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_LEADING), layout.artist, 0.62);
 
             // Progress.
@@ -1076,12 +1112,31 @@ impl Island {
     pub fn on_foreground(&mut self, _comp: &Comp, _gfx: &Gfx) {
         if self.shown {
             self.adapt_to_backdrop();
+            unsafe {
+                let _ = ShowWindow(self.hwnd, if Self::fullscreen() { SW_HIDE } else { SW_SHOWNA });
+            }
+        } else {
+            self.peek();
         }
-        if !self.shown {
-            return;
-        }
+    }
+
+    /// Tucked away: keep only a thin strip at the top edge for the mouse to find (none while a
+    /// fullscreen app is in front).
+    fn peek(&mut self) {
+        let s = self.s;
         unsafe {
-            let _ = ShowWindow(self.hwnd, if Self::fullscreen() { SW_HIDE } else { SW_SHOWNA });
+            if Self::fullscreen() {
+                let _ = ShowWindow(self.hwnd, SW_HIDE);
+                self.peeking = false;
+                return;
+            }
+            let w = COMPACT.0 * s;
+            let x = ((self.win_w - w) / 2.0).round();
+            let rgn = CreateRectRgn(x as i32, 0, (x + w) as i32, (3.0 * s).round().max(2.0) as i32);
+            SetWindowRgn(self.hwnd, rgn, true);
+            self.region = (0.0, 0.0);
+            let _ = ShowWindow(self.hwnd, SW_SHOWNA);
+            self.peeking = true;
         }
     }
 
@@ -1091,7 +1146,15 @@ impl Island {
             match msg {
                 WM_ISLAND_MEDIA => {
                     let Ok(latest) = self.worker.latest.lock().map(|m| m.clone()) else { return true };
+                    let was_playing = self.media.playing;
                     self.media = latest;
+                    if self.media.playing {
+                        self.paused_at = None;
+                        let _ = KillTimer(self.hwnd, TIMER_IDLE);
+                    } else if was_playing {
+                        self.paused_at = Some(Instant::now());
+                        SetTimer(self.hwnd, TIMER_IDLE, PAUSE_LINGER_MS + 50, None);
+                    }
                     self.apply_media(comp, gfx);
                 }
                 WM_ISLAND_VOLUME => {
@@ -1133,15 +1196,32 @@ impl Island {
                 WM_TIMER if wp.0 == TIMER_HIDE => {
                     let _ = KillTimer(self.hwnd, TIMER_HIDE);
                     if self.mode == Mode::Hidden || Self::fullscreen() {
-                        let _ = ShowWindow(self.hwnd, SW_HIDE);
                         self.shown = false;
-                        self.region = (0.0, 0.0);
+                        self.peek();
+                    }
+                }
+                WM_TIMER if wp.0 == TIMER_IDLE => {
+                    let _ = KillTimer(self.hwnd, TIMER_IDLE);
+                    // Paused long enough: tuck away (not under the mouse, not over a notice).
+                    if self.tracking {
+                        SetTimer(self.hwnd, TIMER_IDLE, 1500, None);
+                    } else if matches!(self.mode, Mode::Compact | Mode::Expanded) {
+                        let m = self.settle_mode();
+                        self.set_mode(comp, gfx, m);
                     }
                 }
                 WM_TIMER if wp.0 == TIMER_REGION => {
                     let _ = KillTimer(self.hwnd, TIMER_REGION);
                     let (w, h, _) = self.mode.shape();
                     self.apply_region((w, h));
+                }
+                WM_MOUSEMOVE if !self.shown && self.peeking => {
+                    let mut tme = TRACKMOUSEEVENT { cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32, dwFlags: TME_LEAVE, hwndTrack: self.hwnd, dwHoverTime: 0 };
+                    let _ = TrackMouseEvent(&mut tme);
+                    self.tracking = true;
+                    self.peeking = false;
+                    let mode = if crate::musicpanel::MusicPanel::is_open() { Mode::Compact } else { Mode::Expanded };
+                    self.set_mode(comp, gfx, mode);
                 }
                 WM_MOUSEMOVE => {
                     if !self.tracking {
@@ -1191,7 +1271,7 @@ impl Island {
                 WM_MOUSELEAVE => {
                     self.tracking = false;
                     self.hover = None;
-                    if self.mode == Mode::Expanded {
+                    if matches!(self.mode, Mode::Expanded | Mode::Compact) {
                         let m = self.settle_mode();
                         self.set_mode(comp, gfx, m);
                     }

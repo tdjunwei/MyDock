@@ -146,5 +146,6 @@
   "使用 Windows 自己的壁纸": ["Using the Windows wallpaper", "使用 Windows 本身的桌布"],
   "语言": ["Language", "語言"],
   "界面显示的语言（默认跟随 Windows 的显示语言）": ["The language MyDock uses (follows the Windows display language by default)", "介面顯示的語言（預設跟隨 Windows 的顯示語言）"],
-  "跟随系统": ["Follow system", "跟隨系統"]
+  "跟随系统": ["Follow system", "跟隨系統"],
+  "没有正在播放的音乐": ["Nothing playing", "沒有正在播放的音樂"]
 }

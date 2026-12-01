@@ -548,18 +548,21 @@ impl Panel {
         let s = self.s;
         let w = (CLOCK_WIDTH * s).round();
         let h = self.bar_h;
-        let (main, dim) = (self.text_color(0.95), self.text_color(0.65));
+        // Like the Windows 11 clock: two lines in the same weight, stacked tight and centered
+        // together, the date in the user's short date format.
+        let (main, dim) = (self.text_color(0.95), self.text_color(0.88));
         comp::draw(&self.clock_surface, |dc| unsafe {
             let st = GetLocalTime();
             let time: Vec<u16> = format!("{:02}:{:02}:{:02}", st.wHour, st.wMinute, st.wSecond).encode_utf16().collect();
-            let date: Vec<u16> = format!("{}/{}/{}", st.wYear, st.wMonth, st.wDay).encode_utf16().collect();
-            let (Some(tf), Some(df)) = (text_format(gfx, 13.0 * s, DWRITE_FONT_WEIGHT_SEMI_BOLD), text_format(gfx, 11.0 * s, DWRITE_FONT_WEIGHT_NORMAL)) else { return };
+            let date = short_date(&st);
+            let (Some(tf), Some(df)) = (text_format(gfx, 12.0 * s, DWRITE_FONT_WEIGHT_NORMAL), text_format(gfx, 12.0 * s, DWRITE_FONT_WEIGHT_NORMAL)) else { return };
             let Ok(main) = dc.CreateSolidColorBrush(&main, None) else { return };
             let Ok(dim) = dc.CreateSolidColorBrush(&dim, None) else { return };
             let Ok(shade) = dc.CreateSolidColorBrush(&D2D1_COLOR_F { r: 0.0, g: 0.0, b: 0.0, a: 0.35 }, None) else { return };
-            let mid = h / 2.0;
-            let top = D2D_RECT_F { left: 0.0, top: 0.0, right: w, bottom: mid + 2.0 * s };
-            let bottom = D2D_RECT_F { left: 0.0, top: mid - 2.0 * s, right: w, bottom: h };
+            let line = 16.0 * s;
+            let y = ((h - 2.0 * line) / 2.0).round();
+            let top = D2D_RECT_F { left: 0.0, top: y, right: w, bottom: y + line };
+            let bottom = D2D_RECT_F { left: 0.0, top: y + line, right: w, bottom: y + 2.0 * line };
             let down = |r: D2D_RECT_F| D2D_RECT_F { top: r.top + s, bottom: r.bottom + s, ..r };
             // Soft shadow keeps white text readable on any wallpaper behind clear glass.
             dc.DrawText(&time, &tf, &down(top), &shade, D2D1_DRAW_TEXT_OPTIONS_NONE, DWRITE_MEASURING_MODE_NATURAL);
@@ -567,6 +570,18 @@ impl Panel {
             dc.DrawText(&time, &tf, &top, &main, D2D1_DRAW_TEXT_OPTIONS_NONE, DWRITE_MEASURING_MODE_NATURAL);
             dc.DrawText(&date, &df, &bottom, &dim, D2D1_DRAW_TEXT_OPTIONS_NONE, DWRITE_MEASURING_MODE_NATURAL);
         })
+    }
+}
+
+/// The date in the user's short date format (as the Windows clock shows it).
+fn short_date(st: &SYSTEMTIME) -> Vec<u16> {
+    use windows::Win32::Globalization::{GetDateFormatEx, DATE_SHORTDATE};
+    let mut buf = [0u16; 64];
+    let n = unsafe { GetDateFormatEx(windows::core::PCWSTR::null(), DATE_SHORTDATE, Some(st), windows::core::PCWSTR::null(), Some(&mut buf), windows::core::PCWSTR::null()) };
+    if n > 1 {
+        buf[..n as usize - 1].to_vec()
+    } else {
+        format!("{}/{}/{}", st.wYear, st.wMonth, st.wDay).encode_utf16().collect()
     }
 }
 
