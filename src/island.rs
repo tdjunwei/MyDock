@@ -56,6 +56,9 @@ const TIMER_HIDE: usize = 5;
 const TIMER_REGION: usize = 6;
 const TIMER_NOTICE: usize = 7;
 const TIMER_IDLE: usize = 8;
+/// While hovered: check the cursor is still there (a WM_MOUSELEAVE can get lost while the
+/// app is busy, which would leave the island stuck open).
+const TIMER_HOVER: usize = 9;
 /// After the music pauses the island stays this long (to resume it), then tucks away.
 const PAUSE_LINGER_MS: u32 = 6000;
 /// How long a notification stays (hovering keeps it).
@@ -1120,6 +1123,22 @@ impl Island {
         }
     }
 
+    /// The mouse is gone (WM_MOUSELEAVE, or the hover check noticed).
+    fn mouse_left(&mut self, comp: &Comp, gfx: &Gfx) {
+        unsafe {
+            let _ = KillTimer(self.hwnd, TIMER_HOVER);
+        }
+        if !self.tracking {
+            return;
+        }
+        self.tracking = false;
+        self.hover = None;
+        if matches!(self.mode, Mode::Expanded | Mode::Compact) {
+            let m = self.settle_mode();
+            self.set_mode(comp, gfx, m);
+        }
+    }
+
     /// Tucked away: keep only a thin strip at the top edge for the mouse to find (none while a
     /// fullscreen app is in front).
     fn peek(&mut self) {
@@ -1220,6 +1239,7 @@ impl Island {
                     let _ = TrackMouseEvent(&mut tme);
                     self.tracking = true;
                     self.peeking = false;
+                    SetTimer(self.hwnd, TIMER_HOVER, 250, None);
                     let mode = if crate::musicpanel::MusicPanel::is_open() { Mode::Compact } else { Mode::Expanded };
                     self.set_mode(comp, gfx, mode);
                 }
@@ -1228,6 +1248,7 @@ impl Island {
                         let mut tme = TRACKMOUSEEVENT { cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32, dwFlags: TME_LEAVE, hwndTrack: self.hwnd, dwHoverTime: 0 };
                         let _ = TrackMouseEvent(&mut tme);
                         self.tracking = true;
+                        SetTimer(self.hwnd, TIMER_HOVER, 250, None);
                         // While the music panel is open it sits right under the island: expanding
                         // would cover its header (and the hide button), so stay compact.
                         if self.mode == Mode::Compact && !crate::musicpanel::MusicPanel::is_open() {
@@ -1268,12 +1289,12 @@ impl Island {
                         SetCursor(c);
                     }
                 }
-                WM_MOUSELEAVE => {
-                    self.tracking = false;
-                    self.hover = None;
-                    if matches!(self.mode, Mode::Expanded | Mode::Compact) {
-                        let m = self.settle_mode();
-                        self.set_mode(comp, gfx, m);
+                WM_MOUSELEAVE => self.mouse_left(comp, gfx),
+                WM_TIMER if wp.0 == TIMER_HOVER => {
+                    let mut pt = POINT::default();
+                    let _ = GetCursorPos(&mut pt);
+                    if !self.tracking || WindowFromPoint(pt) != self.hwnd {
+                        self.mouse_left(comp, gfx);
                     }
                 }
                 WM_LBUTTONUP => {
