@@ -19,6 +19,7 @@ mod musicpanel;
 mod notify;
 mod overflow;
 mod popup;
+mod menu;
 mod settings;
 mod shellmenu;
 mod spotlight;

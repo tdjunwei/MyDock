@@ -13,6 +13,8 @@ use windows::UI::Composition::*;
 use crate::comp::{self, v2, Comp, Glass, Look};
 
 const CLASS: PCWSTR = w!("MyDock.Popup");
+/// Menus (see `menu`): never activated, input read by the menu's own loop.
+const MENU_CLASS: PCWSTR = w!("MyDock.Menu");
 
 pub struct Popup {
     pub hwnd: HWND,
@@ -36,17 +38,35 @@ pub fn register(hinstance: HINSTANCE) {
             ..Default::default()
         };
         RegisterClassW(&wc);
+        let wc = WNDCLASSW { lpfnWndProc: Some(menu_wndproc), lpszClassName: MENU_CLASS, ..wc };
+        RegisterClassW(&wc);
     }
 }
 
 impl Popup {
     /// Create and show (activated) at `rect` (screen pixels).
     pub fn new(comp: &Comp, hinstance: HINSTANCE, rect: RECT, s: f32, look: Look, radius: f32) -> Result<Self> {
+        Self::create(comp, hinstance, rect, s, look, radius, false)
+    }
+
+    /// A menu's popup: shown without taking the focus and without the entrance animation
+    /// (the menu runs its own, see `root_visual`).
+    pub fn new_menu(comp: &Comp, hinstance: HINSTANCE, rect: RECT, s: f32, look: Look, radius: f32) -> Result<Self> {
+        Self::create(comp, hinstance, rect, s, look, radius, true)
+    }
+
+    /// The popup's root visual (for animations).
+    pub fn root_visual(&self) -> Option<Visual> {
+        self.root.cast().ok()
+    }
+
+    fn create(comp: &Comp, hinstance: HINSTANCE, rect: RECT, s: f32, look: Look, radius: f32, menu: bool) -> Result<Self> {
         let (w, h) = ((rect.right - rect.left) as f32, (rect.bottom - rect.top) as f32);
         unsafe {
+            let ex = if menu { WS_EX_NOACTIVATE } else { WINDOW_EX_STYLE(0) };
             let hwnd = CreateWindowExW(
-                WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOREDIRECTIONBITMAP,
-                CLASS,
+                WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOREDIRECTIONBITMAP | ex,
+                if menu { MENU_CLASS } else { CLASS },
                 w!("MyDock"),
                 WS_POPUP,
                 rect.left,
@@ -66,7 +86,10 @@ impl Popup {
             let glass = Glass::new(comp, look, w, h, radius * s, s, false)?;
             // Over a bright page (white website, light app) white text would vanish: darken
             // the glass by how bright the area is (sampled before the popup covers it).
-            let _ = glass.set_dim(comp::dim_for(comp::screen_luminance(rect)));
+            // Menus are read in a glance: always a little darker, so what's behind (widgets,
+            // windows) doesn't show through the text.
+            let floor = if menu { 0.3 } else { 0.0 };
+            let _ = glass.set_dim(comp::dim_for(comp::screen_luminance(rect)).max(floor));
             root.Children()?.InsertAtTop(&glass.root)?;
 
             let surface = comp.surface(w, h)?;
@@ -74,9 +97,13 @@ impl Popup {
             content.SetSize(v2(w, h))?;
             glass.root.Children()?.InsertAtTop(&content)?;
 
-            let _ = comp.animate_in(&root.cast()?, w, h, s);
-            let _ = ShowWindow(hwnd, SW_SHOW);
-            let _ = SetForegroundWindow(hwnd);
+            if menu {
+                let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+            } else {
+                let _ = comp.animate_in(&root.cast()?, w, h, s);
+                let _ = ShowWindow(hwnd, SW_SHOW);
+                let _ = SetForegroundWindow(hwnd);
+            }
             Ok(Self { hwnd, w, h, s, _target: target, root, glass, surface, content })
         }
     }
@@ -138,5 +165,16 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             LRESULT(0)
         }
         _ => crate::app::popup_event(hwnd, msg, wp, lp).unwrap_or_else(|| DefWindowProcW(hwnd, msg, wp, lp)),
+    }
+}
+
+unsafe extern "system" fn menu_wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    match msg {
+        WM_PAINT => {
+            let _ = windows::Win32::Graphics::Gdi::ValidateRect(hwnd, None);
+            LRESULT(0)
+        }
+        WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
+        _ => DefWindowProcW(hwnd, msg, wp, lp),
     }
 }

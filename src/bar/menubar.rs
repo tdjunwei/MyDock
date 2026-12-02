@@ -657,7 +657,7 @@ pub fn run_menu(owner: HWND, menu: Option<usize>, anchor: POINT, target: HWND, n
             }
         }
         let _ = SetForegroundWindow(owner);
-        let cmd = TrackPopupMenu(popup, TPM_RETURNCMD | TPM_TOPALIGN | TPM_LEFTALIGN, anchor.x, anchor.y, 0, owner, None);
+        let cmd = crate::menu::track_popup_menu(popup, TPM_RETURNCMD | TPM_TOPALIGN | TPM_LEFTALIGN, anchor.x, anchor.y, 0, owner, None);
         let _ = PostMessageW(owner, WM_NULL, WPARAM(0), LPARAM(0));
         let _ = DestroyMenu(popup);
         cmd.0 as usize

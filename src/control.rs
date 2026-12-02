@@ -154,7 +154,12 @@ fn radios() -> (Option<bool>, Option<bool>) {
 
 /// Switch a radio (in the background).
 pub fn set_radio(wifi: bool, on: bool) {
-    std::thread::spawn(move || {
+    std::thread::spawn(move || set_radio_now(wifi, on));
+}
+
+/// Switch a radio, waiting for it (on a helper thread: it blocks).
+pub fn set_radio_now(wifi: bool, on: bool) {
+    {
         use windows::Devices::Radios::*;
         unsafe {
             let _ = windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_MULTITHREADED);
@@ -170,7 +175,7 @@ pub fn set_radio(wifi: bool, on: bool) {
             Ok(())
         };
         let _ = run();
-    });
+    }
 }
 
 /// The brightness (0..1) of the monitor at `pt`, if it takes DDC/CI commands.

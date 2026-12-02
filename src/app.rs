@@ -98,6 +98,8 @@ const WM_UPDATE: u32 = WM_APP + 43;
 const WM_UPDATE_READY: u32 = WM_APP + 44;
 /// New AI usage numbers (from the log watcher).
 const WM_AI: u32 = WM_APP + 45;
+/// A Wi-Fi scan the menu asked for is done (see `bar::net::scanned`).
+const WM_WIFI_SCANNED: u32 = WM_APP + 46;
 thread_local! {
     /// Claude Code / Codex usage from their local logs (for the menu bar).
     static AI: std::cell::RefCell<Option<crate::aiusage::AiUsage>> = const { std::cell::RefCell::new(None) };
@@ -497,6 +499,7 @@ impl App {
     fn apply_look(&mut self) {
         let settings = bar::Settings::from(&self.cfg.bar);
         self.bars.update_settings(settings);
+        crate::menu::set_look(settings.look());
         if let Some(i) = &self.island {
             i.set_look(settings.look());
         }
@@ -579,7 +582,7 @@ pub fn bar_event(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT
             Some(LRESULT(0))
         }
         BarResult::WifiMenu(anchor) => {
-            bar::net::wifi_menu(hwnd, anchor);
+            bar::net::wifi_menu(hwnd, anchor, (HOST.with(|h| h.get()).0 as isize, WM_WIFI_SCANNED));
             with_app(|a| a.bars.top_menu_closed());
             Some(LRESULT(0))
         }
@@ -727,6 +730,7 @@ pub fn run() -> Result<()> {
 
         // On its own thread: a busy UI thread would get the hook removed by Windows.
         HOST_FOR_HOOKS.store(hwnd.0 as isize, Ordering::Relaxed);
+        with_app(|a| crate::menu::init(a.comp.clone(), a.gfx.clone(), a.hinstance, a.bars.look()));
         schedule_update_checks(hwnd);
         {
             let host = hwnd.0 as isize;
@@ -950,6 +954,13 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             on_update_checked(hwnd, wp.0 == 1);
             LRESULT(0)
         }
+        WM_WIFI_SCANNED => {
+            if let Some((owner, anchor)) = bar::net::scanned() {
+                bar::net::wifi_menu(owner, anchor, (hwnd.0 as isize, WM_WIFI_SCANNED));
+                with_app(|a| a.bars.top_menu_closed());
+            }
+            LRESULT(0)
+        }
         WM_AI => {
             if let Some(summary) = AI.with(|a| a.borrow().as_ref().map(|w| w.latest())) {
                 with_app(|a| {
@@ -1142,7 +1153,7 @@ fn show_menu(hwnd: HWND) {
         let mut pt = POINT::default();
         let _ = GetCursorPos(&mut pt);
         let _ = SetForegroundWindow(hwnd);
-        let cmd = TrackPopupMenu(
+        let cmd = crate::menu::track_popup_menu(
             menu,
             TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_BOTTOMALIGN,
             pt.x,
@@ -1594,7 +1605,7 @@ fn logo_menu(owner: HWND, anchor: POINT) {
         let _ = AppendMenuW(menu, MF_STRING, ID_UPDATE, PCWSTR(update.as_ptr()));
         item(ID_EXIT, "退出 MyDock");
         let _ = SetForegroundWindow(owner);
-        let cmd = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_TOPALIGN | TPM_LEFTALIGN, anchor.x, anchor.y, 0, owner, None);
+        let cmd = crate::menu::track_popup_menu(menu, TPM_RETURNCMD | TPM_TOPALIGN | TPM_LEFTALIGN, anchor.x, anchor.y, 0, owner, None);
         let _ = PostMessageW(owner, WM_NULL, WPARAM(0), LPARAM(0));
         let _ = DestroyMenu(menu);
         cmd.0 as usize
@@ -2150,7 +2161,7 @@ fn show_power_menu(owner: HWND) {
         let _ = AppendMenuW(menu, MF_STRING, PWR_SHUTDOWN, &crate::i18n::h("关机"));
         let mut pt = POINT::default();
         let _ = GetCursorPos(&mut pt);
-        let cmd = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_BOTTOMALIGN | TPM_RIGHTALIGN, pt.x, pt.y, 0, owner, None);
+        let cmd = crate::menu::track_popup_menu(menu, TPM_RETURNCMD | TPM_BOTTOMALIGN | TPM_RIGHTALIGN, pt.x, pt.y, 0, owner, None);
         let _ = DestroyMenu(menu);
         cmd.0 as usize
     };

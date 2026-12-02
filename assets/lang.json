@@ -255,5 +255,12 @@
   "Wi‑Fi：打开": ["Wi‑Fi: On", "Wi‑Fi：開啟"],
   "打开 Wi‑Fi": ["Turn Wi‑Fi On", "開啟 Wi‑Fi"],
   "关闭 Wi‑Fi": ["Turn Wi‑Fi Off", "關閉 Wi‑Fi"],
-  "网络设置…": ["Network Settings…", "網路設定…"]
+  "网络设置…": ["Network Settings…", "網路設定…"],
+  "正在打开 Wi‑Fi…": ["Turning Wi‑Fi On…", "正在開啟 Wi‑Fi…"],
+  "正在搜索网络…": ["Looking for networks…", "正在搜尋網路…"],
+  "以太网": ["Ethernet", "乙太網路"],
+  "已连接": ["Connected", "已連線"],
+  "已知网络": ["Known Networks", "已知網路"],
+  "其他网络": ["Other Networks", "其他網路"],
+  "其他…": ["Other…", "其他…"]
 }

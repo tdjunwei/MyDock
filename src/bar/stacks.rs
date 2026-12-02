@@ -158,7 +158,7 @@ unsafe fn track(owner: HWND, menu: HMENU) -> usize {
     let mut pt = POINT::default();
     let _ = GetCursorPos(&mut pt);
     let _ = SetForegroundWindow(owner);
-    let cmd = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_BOTTOMALIGN | TPM_CENTERALIGN, pt.x, pt.y, 0, owner, None);
+    let cmd = crate::menu::track_popup_menu(menu, TPM_RETURNCMD | TPM_BOTTOMALIGN | TPM_CENTERALIGN, pt.x, pt.y, 0, owner, None);
     let _ = PostMessageW(owner, WM_NULL, WPARAM(0), LPARAM(0));
     cmd.0 as usize
 }

@@ -208,89 +208,212 @@ fn networks(wlan: &Wlan) -> Vec<Network> {
     out
 }
 
-/// Wi-Fi menu: the wired connection, a Wi-Fi switch, the connected network and nearby ones
-/// (known ones join directly; others open Windows' network flyout, which asks for the
-/// password), and the network settings.
-pub fn wifi_menu(owner: HWND, anchor: POINT) {
+/// Where the Wi-Fi menu was opened (owner window, anchor), to open it again after a scan.
+static MENU_AT: std::sync::Mutex<Option<(isize, POINT)>> = std::sync::Mutex::new(None);
+/// The Wi-Fi menu is open right now.
+static MENU_OPEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// Work was started on the menu's behalf (switching, scanning): show it again when done.
+static SCAN_WANTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// Close the open menu and show it again (with the new state).
+static REOPEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// Wi-Fi is being switched: 1 = on, 2 = off (the switch shows where it is going).
+static SWITCHING: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+/// When the menu last asked for a scan (not again and again while nothing is found).
+static LAST_SCAN: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
+
+/// On a helper thread: switch Wi-Fi (`turn`), scan for networks when it is on, then post
+/// `wake` (window, message) so the menu shows the result (see `scanned`).
+fn work_then_wake(turn: Option<bool>, wake: (isize, u32)) {
+    use std::sync::atomic::Ordering;
+    SCAN_WANTED.store(true, Ordering::SeqCst);
+    SWITCHING.store(match turn {
+        Some(true) => 1,
+        Some(false) => 2,
+        None => 0,
+    }, Ordering::SeqCst);
+    if let Ok(mut t) = LAST_SCAN.lock() {
+        *t = Some(std::time::Instant::now());
+    }
+    std::thread::spawn(move || {
+        let wait = |ms: u64| std::thread::sleep(std::time::Duration::from_millis(ms));
+        if let Some(on) = turn {
+            crate::control::set_radio_now(true, on);
+            // The adapter needs a moment to follow.
+            for _ in 0..20 {
+                wait(250);
+                if Wlan::open().and_then(|w| w.any_radio_on()) == Some(on) {
+                    break;
+                }
+            }
+        }
+        if turn != Some(false) {
+            if turn == Some(true) {
+                wait(800);
+            }
+            if let Some(wlan) = Wlan::open() {
+                for iface in wlan.interfaces() {
+                    unsafe {
+                        let _ = WlanScan(wlan.0, &iface, None, None, None);
+                    }
+                }
+            }
+            // Windows takes a few seconds to finish a scan.
+            wait(3500);
+        }
+        SWITCHING.store(0, Ordering::SeqCst);
+        unsafe {
+            let _ = PostMessageW(HWND(wake.0 as *mut _), wake.1, WPARAM(0), LPARAM(0));
+        }
+    });
+}
+
+/// Work the menu started is done: the menu to show again (owner, anchor), or None. When the
+/// menu is still open it is closed here and shows itself again.
+pub fn scanned() -> Option<(HWND, POINT)> {
+    use std::sync::atomic::Ordering;
+    if !SCAN_WANTED.swap(false, Ordering::SeqCst) {
+        return None;
+    }
+    if MENU_OPEN.load(Ordering::SeqCst) {
+        REOPEN.store(true, Ordering::SeqCst);
+        crate::menu::cancel();
+        return None;
+    }
+    MENU_AT.lock().ok().and_then(|m| *m).map(|(h, p)| (HWND(h as *mut _), p))
+}
+
+/// Signal glyph (Segoe Fluent Icons) for 0..=4 bars.
+fn wifi_glyph(bars: u8) -> char {
+    match bars {
+        0 | 1 => '\u{E872}',
+        2 => '\u{E873}',
+        3 => '\u{E874}',
+        _ => '\u{E701}',
+    }
+}
+
+/// Wi-Fi menu, like macOS's: a Wi-Fi switch, the wired connection, known networks (join
+/// directly) and other ones (Windows' own flyout asks for their password), and the settings.
+/// Switching Wi-Fi or opening the menu before any network was seen keeps it open and fills it
+/// in when done (`wake` is posted, see `scanned`).
+pub fn wifi_menu(owner: HWND, anchor: POINT, wake: (isize, u32)) {
+    use crate::i18n::tr;
+    use crate::menu::{HAlign, Item, VAlign};
+    use std::sync::atomic::Ordering;
     const SETTINGS: usize = 1;
     const MORE: usize = 2;
     const TOGGLE: usize = 3;
     const NETWORK: usize = 4;
     const BASE: usize = 100;
-    let wlan = Wlan::open();
-    let radio = wlan.as_ref().and_then(|w| w.any_radio_on());
-    let nets = match (&wlan, radio) {
-        (Some(w), Some(true)) => networks(w),
-        _ => Vec::new(),
-    };
-    let wired = route_is_wifi() == Some(false);
-    let cmd = unsafe {
-        let Ok(menu) = CreatePopupMenu() else { return };
-        let grey = |text: &str| {
-            let w = crate::util::wide(text);
-            let _ = AppendMenuW(menu, MF_STRING | MF_GRAYED, 0, PCWSTR(w.as_ptr()));
+    if let Ok(mut m) = MENU_AT.lock() {
+        *m = Some((owner.0 as isize, anchor));
+    }
+    loop {
+        let wlan = Wlan::open();
+        let radio = wlan.as_ref().and_then(|w| w.any_radio_on());
+        let switching = SWITCHING.load(Ordering::SeqCst);
+        let nets = match (&wlan, radio) {
+            (Some(w), Some(true)) if switching != 2 => networks(w),
+            _ => Vec::new(),
         };
-        if wired {
-            grey(crate::i18n::tr("以太网：已连接"));
-            let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
+        // Nothing seen yet (Wi-Fi just came on): scan, and fill the menu in when done.
+        let recent = LAST_SCAN.lock().ok().and_then(|t| *t).is_some_and(|t| t.elapsed().as_secs() < 10);
+        let busy = SCAN_WANTED.load(Ordering::SeqCst);
+        if radio == Some(true) && nets.is_empty() && !recent && !busy {
+            work_then_wake(None, wake);
+        }
+        let busy = SCAN_WANTED.load(Ordering::SeqCst);
+        let on = match switching {
+            1 => true,
+            2 => false,
+            _ => radio == Some(true),
+        };
+
+        let mut items: Vec<Item> = Vec::new();
+        match radio {
+            None => items.push(Item::header(tr("Wi‑Fi"))),
+            Some(_) => items.push(Item::switch(TOGGLE, tr("Wi‑Fi"), on).enabled(switching == 0)),
+        }
+        if route_is_wifi() == Some(false) {
+            items.push(Item::separator());
+            items.push(Item::header(tr("以太网")));
+            items.push(Item::badge(0, tr("已连接"), '\u{E839}', true, None).enabled(false));
         }
         match radio {
-            None => grey(crate::i18n::tr("没有 Wi‑Fi 网卡")),
-            Some(false) => {
-                grey(crate::i18n::tr("Wi‑Fi：关闭"));
-                let _ = AppendMenuW(menu, MF_STRING, TOGGLE, &crate::i18n::h("打开 Wi‑Fi"));
-            }
-            Some(true) => {
-                grey(crate::i18n::tr("Wi‑Fi：打开"));
-                let _ = AppendMenuW(menu, MF_STRING, TOGGLE, &crate::i18n::h("关闭 Wi‑Fi"));
-                let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
+            None => items.push(Item::note(tr("没有 Wi‑Fi 网卡"))),
+            _ if switching == 1 => items.push(Item::note(tr("正在打开 Wi‑Fi…"))),
+            Some(true) if on => {
+                let entry = |k: usize, n: &Network| {
+                    Item::badge(BASE + k, n.ssid.clone(), wifi_glyph(bars(n.quality)), n.connected, n.secured.then_some('\u{E72E}'))
+                };
+                let known: Vec<usize> = (0..nets.len()).filter(|&k| nets[k].connected || nets[k].profile.is_some()).collect();
+                let other: Vec<usize> = (0..nets.len()).filter(|k| !known.contains(k)).collect();
+                if !known.is_empty() {
+                    items.push(Item::separator());
+                    items.push(Item::header(tr("已知网络")));
+                    items.extend(known.iter().map(|&k| entry(k, &nets[k])));
+                }
+                items.push(Item::separator());
+                items.push(Item::header(tr("其他网络")));
                 if nets.is_empty() {
-                    grey(crate::i18n::tr("没有找到网络"));
+                    items.push(Item::note(tr(if busy { "正在搜索网络…" } else { "没有找到网络" })));
                 }
-                for (k, n) in nets.iter().enumerate() {
-                    let lock = if n.secured { "  🔒" } else { "" };
-                    let signal = ["▂", "▂▄", "▂▄▆", "▂▄▆█", "▂▄▆█"][bars(n.quality) as usize];
-                    let label = crate::util::wide(format!("{}{lock}\t{signal}", n.ssid.replace('&', "&&")));
-                    let flags = if n.connected { MF_STRING | MF_CHECKED } else { MF_STRING };
-                    let _ = AppendMenuW(menu, flags, BASE + k, PCWSTR(label.as_ptr()));
-                }
-                let _ = AppendMenuW(menu, MF_STRING, MORE, &crate::i18n::h("其他网络…"));
+                items.extend(other.iter().map(|&k| entry(k, &nets[k])));
+                items.push(Item::action(MORE, tr("其他…")));
             }
+            _ => {}
         }
-        let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
+        items.push(Item::separator());
         if radio.is_some() {
-            let _ = AppendMenuW(menu, MF_STRING, SETTINGS, &crate::i18n::h("Wi‑Fi 设置…"));
+            items.push(Item::action(SETTINGS, tr("Wi‑Fi 设置…")));
         }
-        let _ = AppendMenuW(menu, MF_STRING, NETWORK, &crate::i18n::h("网络设置…"));
-        let _ = SetForegroundWindow(owner);
-        let cmd = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_TOPALIGN | TPM_CENTERALIGN, anchor.x, anchor.y, 0, owner, None);
-        let _ = PostMessageW(owner, WM_NULL, WPARAM(0), LPARAM(0));
-        let _ = DestroyMenu(menu);
-        cmd.0 as usize
-    };
-    match cmd {
-        SETTINGS => super::launch_target("ms-settings:network-wifi"),
-        NETWORK => super::launch_target("ms-settings:network"),
-        MORE => super::launch_target("ms-availablenetworks:"),
-        TOGGLE => crate::control::set_radio(true, radio != Some(true)),
-        c if c >= BASE => {
-            let (Some(wlan), Some(n)) = (&wlan, nets.get(c - BASE)) else { return };
-            if n.connected {
-                return;
+        items.push(Item::action(NETWORK, tr("网络设置…")));
+
+        unsafe {
+            let _ = SetForegroundWindow(owner);
+        }
+        MENU_OPEN.store(true, Ordering::SeqCst);
+        let cmd = crate::menu::track(owner, items, anchor, HAlign::Center, VAlign::Top);
+        MENU_OPEN.store(false, Ordering::SeqCst);
+        // The work finished while the menu was open: show it again with the new state.
+        if REOPEN.swap(false, Ordering::SeqCst) {
+            crate::menu::quiet_next();
+            continue;
+        }
+        match cmd {
+            0 => {
+                // Closed: don't pop up again by itself.
+                SCAN_WANTED.store(false, Ordering::SeqCst);
             }
-            match &n.profile {
-                Some(profile) => {
-                    let name = crate::util::wide(profile);
-                    let params = WLAN_CONNECTION_PARAMETERS { wlanConnectionMode: wlan_connection_mode_profile, strProfile: PCWSTR(name.as_ptr()), ..Default::default() };
-                    unsafe {
-                        WlanConnect(wlan.0, &n.iface, &params, None);
-                    }
+            SETTINGS => super::launch_target("ms-settings:network-wifi"),
+            NETWORK => super::launch_target("ms-settings:network"),
+            MORE => super::launch_target("ms-availablenetworks:"),
+            // Switch Wi-Fi, keeping the menu open meanwhile.
+            TOGGLE => {
+                work_then_wake(Some(!on), wake);
+                crate::menu::quiet_next();
+                continue;
+            }
+            c if c >= BASE => {
+                let (Some(wlan), Some(n)) = (&wlan, nets.get(c - BASE)) else { return };
+                if n.connected {
+                    return;
                 }
-                // A new network needs its password: Windows' own flyout asks for it.
-                None => super::launch_target("ms-availablenetworks:"),
+                match &n.profile {
+                    Some(profile) => {
+                        let name = crate::util::wide(profile);
+                        let params = WLAN_CONNECTION_PARAMETERS { wlanConnectionMode: wlan_connection_mode_profile, strProfile: PCWSTR(name.as_ptr()), ..Default::default() };
+                        unsafe {
+                            WlanConnect(wlan.0, &n.iface, &params, None);
+                        }
+                    }
+                    // A new network needs its password: Windows' own flyout asks for it.
+                    None => super::launch_target("ms-availablenetworks:"),
+                }
             }
+            _ => {}
         }
-        _ => {}
+        return;
     }
 }
 
@@ -321,7 +444,7 @@ pub fn battery_menu(owner: HWND, anchor: POINT) {
         let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
         let _ = AppendMenuW(menu, MF_STRING, SETTINGS, &crate::i18n::h("电池设置…"));
         let _ = SetForegroundWindow(owner);
-        let cmd = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_TOPALIGN | TPM_CENTERALIGN, anchor.x, anchor.y, 0, owner, None);
+        let cmd = crate::menu::track_popup_menu(menu, TPM_RETURNCMD | TPM_TOPALIGN | TPM_CENTERALIGN, anchor.x, anchor.y, 0, owner, None);
         let _ = PostMessageW(owner, WM_NULL, WPARAM(0), LPARAM(0));
         let _ = DestroyMenu(menu);
         cmd.0 as usize

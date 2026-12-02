@@ -1726,7 +1726,7 @@ impl Desk {
                 let _ = AppendMenuW(menu, MF_STRING, CLOSE_WIDGET, &crate::i18n::h("关闭此组件"));
             }
             let _ = SetForegroundWindow(self.host);
-            let cmd = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON, pt.x, pt.y, 0, self.host, None);
+            let cmd = crate::menu::track_popup_menu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON, pt.x, pt.y, 0, self.host, None);
             let _ = DestroyMenu(menu);
             let _ = PostMessageW(self.host, WM_NULL, WPARAM(0), LPARAM(0));
             cmd.0 as usize

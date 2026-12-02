@@ -2011,7 +2011,7 @@ pub fn task_menu(owner: HWND, task: Option<HWND>, pin: &DockPin, pinned: bool, c
         let _ = GetCursorPos(&mut pt);
         let _ = SetForegroundWindow(owner);
         APP_MENU.with(|m| *m.borrow_mut() = shell_name.map(|n| (menu, NEW, n)));
-        let cmd = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_BOTTOMALIGN | TPM_CENTERALIGN, pt.x, pt.y, 0, owner, None);
+        let cmd = crate::menu::track_popup_menu(menu, TPM_RETURNCMD | TPM_BOTTOMALIGN | TPM_CENTERALIGN, pt.x, pt.y, 0, owner, None);
         APP_MENU.with(|m| *m.borrow_mut() = None);
         let _ = DestroyMenu(menu);
         for b in bitmaps {
@@ -2147,7 +2147,7 @@ fn window_menu(owner: HWND, task: HWND) {
         let mut pt = POINT::default();
         let _ = GetCursorPos(&mut pt);
         let _ = SetForegroundWindow(owner);
-        let cmd = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_BOTTOMALIGN | TPM_CENTERALIGN, pt.x, pt.y, 0, owner, None);
+        let cmd = crate::menu::track_popup_menu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_BOTTOMALIGN | TPM_CENTERALIGN, pt.x, pt.y, 0, owner, None);
         let _ = DestroyMenu(menu);
         let _ = PostMessageW(owner, WM_NULL, WPARAM(0), LPARAM(0));
         let sys = |sc: u32| {

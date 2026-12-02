@@ -162,7 +162,7 @@ pub fn show_pins(owner: HWND, parsing_name: &str, pt: POINT, nested: bool, pinne
         if nested {
             flags |= TPM_RECURSE;
         }
-        let cmd = TrackPopupMenuEx(menu, flags.0, pt.x, pt.y, owner, None).0 as u32;
+        let cmd = crate::menu::track_hmenu(menu, flags, pt.x, pt.y, owner) as u32;
         ACTIVE.with(|a| *a.borrow_mut() = None);
         PIN_MENU.with(|m| m.set(None));
         let _ = DestroyMenu(menu);
