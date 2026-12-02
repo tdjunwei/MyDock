@@ -32,6 +32,8 @@ thread_local! {
     static CONTROLLER: RefCell<Option<ICoreWebView2Controller>> = const { RefCell::new(None) };
     static INBOX: RefCell<VecDeque<String>> = const { RefCell::new(VecDeque::new()) };
     static SCALE: Cell<f32> = const { Cell::new(1.0) };
+    /// The page to show next time the state is sent ("widgets", "widgets:<id>"), once.
+    static TAB: RefCell<String> = const { RefCell::new(String::new()) };
 }
 
 /// The UI language changed: the window title follows.
@@ -42,6 +44,16 @@ pub fn retitle() {
             let _ = SetWindowTextW(hwnd, &crate::i18n::h("MyDock 设置"));
         }
     }
+}
+
+/// Show this page (and widget) the next time the window gets its state.
+pub fn show_tab(tab: &str) {
+    TAB.with(|t| *t.borrow_mut() = tab.to_string());
+}
+
+/// The page asked for with `show_tab` (empty when none), once.
+pub fn take_tab() -> String {
+    TAB.with(|t| std::mem::take(&mut *t.borrow_mut()))
 }
 
 pub fn is_open() -> bool {

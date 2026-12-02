@@ -241,6 +241,9 @@ const SETTINGS: usize = 1;
 const MORE: usize = 2;
 const TOGGLE: usize = 3;
 const NETWORK: usize = 4;
+const REFRESH: usize = 5;
+/// While the Wi-Fi menu stays open it scans again this often.
+const RESCAN_SECS: u64 = 15;
 const BASE: usize = 100;
 
 /// On a helper thread: switch Wi-Fi (`turn`), scan for networks when it is on, then post the
@@ -348,6 +351,8 @@ fn wifi_items() -> Vec<crate::menu::Item> {
     let mut items: Vec<Item> = Vec::new();
     match radio {
         None => items.push(Item::header(tr("Wi‑Fi"))),
+        // With Wi-Fi on: a refresh button beside the switch, turning while a scan runs.
+        Some(_) if on && switching == 0 => items.push(Item::switch(TOGGLE, tr("Wi‑Fi"), on).with_refresh(REFRESH, busy)),
         Some(_) => items.push(Item::switch(TOGGLE, tr("Wi‑Fi"), on).enabled(switching == 0)),
     }
     if route_is_wifi() == Some(false) {
@@ -400,7 +405,25 @@ pub fn wifi_menu(owner: HWND, anchor: POINT, wake: (isize, u32)) {
         let _ = SetForegroundWindow(owner);
     }
     MENU_OPEN.store(true, Ordering::SeqCst);
+    // Scan again now and then while the menu stays open (it updates in place).
+    std::thread::spawn(|| {
+        let mut waited = 0;
+        while MENU_OPEN.load(Ordering::SeqCst) {
+            std::thread::sleep(std::time::Duration::from_secs(1));
+            waited += 1;
+            if waited >= RESCAN_SECS && MENU_OPEN.load(Ordering::SeqCst) && !SCAN_WANTED.load(Ordering::SeqCst) && Wlan::open().and_then(|w| w.any_radio_on()) == Some(true) {
+                waited = 0;
+                work_then_wake(None);
+            }
+        }
+    });
     let cmd = crate::menu::track_live(owner, wifi_items(), anchor, HAlign::Center, VAlign::Top, &mut |id| {
+        if id == REFRESH {
+            if !SCAN_WANTED.load(Ordering::SeqCst) {
+                work_then_wake(None);
+            }
+            return Some(wifi_items());
+        }
         if id != TOGGLE {
             return None;
         }

@@ -178,6 +178,27 @@
   .about .logo::after { left: 9px; right: 9px; bottom: 9px; height: 14px; }
   .about b { font-size: 18px; }
   .about .v { color: var(--dim); font-size: 12px; margin-top: 4px; }
+  /* Widget editor */
+  .field {
+    font: inherit; font-size: 13px; color: var(--text); width: 220px;
+    padding: 7px 12px; border-radius: 9px; outline: none;
+    background: rgba(255, 255, 255, 0.08); border: 1px solid rgba(255, 255, 255, 0.14);
+  }
+  .field:focus { border-color: var(--accent); background: rgba(255, 255, 255, 0.12); }
+  textarea.field { width: 100%; min-height: 84px; resize: vertical; line-height: 1.5; }
+  input[type=date].field { width: 170px; color-scheme: dark; }
+  .wcard { margin-bottom: 12px; transition: box-shadow .3s; }
+  .wcard.flash { box-shadow: 0 0 0 2px var(--accent2); }
+  .wcard .row { gap: 10px; flex-wrap: wrap; }
+  .wname { font-size: 14px; font-weight: 600; flex: 1; min-width: 90px; }
+  .swatches { display: flex; gap: 6px; }
+  .swatch { width: 20px; height: 20px; border-radius: 50%; cursor: pointer; border: 2px solid transparent; box-shadow: inset 0 0 0 1px rgba(255,255,255,.25); }
+  .swatch.on { border-color: #fff; }
+  .ib { padding: 6px 9px; font-family: "Segoe Fluent Icons"; font-size: 12px; }
+  .tasks { display: flex; flex-direction: column; gap: 6px; width: 100%; }
+  .task { display: flex; gap: 8px; align-items: center; }
+  .task .field { flex: 1; width: auto; }
+  .empty { color: var(--faint); font-size: 13px; padding: 18px; }
   a.link { color: #b9a8ff; cursor: pointer; text-decoration: none; }
   a.link:hover { text-decoration: underline; }
 </style>
@@ -189,6 +210,7 @@
   <a data-tab="island"><span class="ico">&#xE8D6;</span>灵动岛</a>
   <a data-tab="wall"><span class="ico">&#xE91B;</span>壁纸</a>
   <a data-tab="desk"><span class="ico">&#xE8A9;</span>桌面</a>
+  <a data-tab="widgets"><span class="ico">&#xECA5;</span>小组件</a>
   <a data-tab="general"><span class="ico">&#xE713;</span>通用</a>
 </nav>
 <main>
@@ -281,8 +303,25 @@
       <div class="row" id="monitorRow"><div class="txt"><div class="t">放在哪个屏幕</div><div class="d">收纳盒、组件和律动显示的屏幕</div></div>
         <select id="deskMonitor"></select></div>
     </div>
-    <h2>桌面组件</h2>
-    <div class="group"><div class="row" style="border:none"><div class="txt"><div class="d">点选要显示的组件</div></div></div><div class="checks" id="widgets"></div></div>
+  </section>
+
+  <section id="widgets">
+    <h1>小组件</h1>
+    <p class="lead">桌面上的小组件：添加、调整大小和颜色。直接在桌面上拖动卡片可以随意摆放，右键卡片也能改大小和样式。</p>
+    <div class="group">
+      <div class="row"><div class="txt"><div class="t">添加小组件</div></div>
+        <select id="wkind"></select><button class="primary" id="wadd">添加</button></div>
+      <div class="row"><div class="txt"><div class="t">小组件大小</div><div class="d">所有小组件一起缩放</div></div>
+        <div class="slider"><input type="range" id="wscale" min="70" max="150" step="5"><div class="ticks"><span>70%</span><span id="wscaleVal" class="on"></span><span>150%</span></div></div></div>
+      <div class="row"><div class="txt"><div class="t">自动排列</div><div class="d">按下面的顺序整齐排在屏幕的一个角落</div></div>
+        <select id="wcorner"><option value="tr">右上角</option><option value="tl">左上角</option><option value="br">右下角</option><option value="bl">左下角</option></select>
+        <select id="wcols"><option value="1">1 列</option><option value="2" selected>2 列</option><option value="3">3 列</option><option value="4">4 列</option></select>
+        <button id="warrange">排列</button></div>
+      <div class="row"><div class="txt"><div class="t">天气城市</div><div class="d" id="wplace">留空则使用 Windows 定位</div></div>
+        <input type="text" class="field" id="wcity" placeholder="例如：台北"></div>
+    </div>
+    <h2>已添加的小组件</h2>
+    <div id="wlist"></div>
   </section>
 
   <section id="general">
@@ -293,6 +332,8 @@
         <select id="language"></select></div>
       <div class="row"><div class="txt"><div class="t">开机自动启动</div><div class="d">登录 Windows 时自动运行 MyDock</div></div>
         <label class="sw"><input type="checkbox" data-bind="autostart" data-id="autostart"><i></i></label></div>
+      <div class="row"><div class="txt"><div class="t">恢复默认设置</div><div class="d">所有设置回到初始状态，MyDock 随后重新启动。保留在程序坞的应用、自定义图标、壁纸和桌面布局不变</div></div>
+        <button class="danger" id="resetBtn">恢复默认</button></div>
     </div>
     <h2>关于</h2>
     <div class="group">
@@ -352,8 +393,136 @@
   document.getElementById('deskMonitor').addEventListener('change', e => send({ id: S.ids.desk_screen_base + Number(e.target.value) }));
   document.getElementById('language').addEventListener('change', e => send({ language: e.target.value }));
   document.getElementById('github').addEventListener('click', () => send({ open: 'github' }));
+  // Reset to Defaults: the first click asks, a second one within 3 s does it.
+  let resetArmed = null;
+  const resetBtn = document.getElementById('resetBtn');
+  resetBtn.addEventListener('click', () => {
+    if (resetArmed) {
+      clearTimeout(resetArmed);
+      resetArmed = null;
+      resetBtn.textContent = T('正在恢复…');
+      send({ reset: true });
+      return;
+    }
+    resetBtn.textContent = T('再点一次确认');
+    resetArmed = setTimeout(() => { resetArmed = null; resetBtn.textContent = T('恢复默认'); }, 3000);
+  });
 
   const styleClass = ['glass', 'gradient', 'acrylic', 'blur', 'transparent'];
+
+  // Widget editor.
+  document.getElementById('wadd').addEventListener('click', () => send({ wadd: document.getElementById('wkind').value }));
+  const wscale = document.getElementById('wscale');
+  wscale.addEventListener('input', () => { document.getElementById('wscaleVal').textContent = wscale.value + '%'; });
+  wscale.addEventListener('change', () => send({ wscale: Number(wscale.value) / 100 }));
+  document.getElementById('warrange').addEventListener('click', () => send({ warrange: { corner: document.getElementById('wcorner').value, cols: Number(document.getElementById('wcols').value) } }));
+  const wcity = document.getElementById('wcity');
+  wcity.addEventListener('change', () => send({ wcity: wcity.value }));
+  wcity.addEventListener('keydown', e => { if (e.key === 'Enter') wcity.blur(); });
+  // Text typed into a field is sent once typing pauses (and when the field is left).
+  const later = {};
+  const debounce = (key, fn) => { clearTimeout(later[key]); later[key] = setTimeout(fn, 600); };
+  // While a field in the list is being typed in, new state leaves the list alone.
+  const editing = () => { const a = document.activeElement; return a && a.closest && a.closest('#wlist') && (a.tagName === 'INPUT' || a.tagName === 'TEXTAREA'); };
+
+  function el(tag, cls, text) { const e = document.createElement(tag); if (cls) e.className = cls; if (text != null) e.textContent = text; return e; }
+  function select(options, value, onChange) {
+    const s = el('select');
+    options.forEach(o => { const opt = el('option', null, o.name); opt.value = o.id; s.appendChild(opt); });
+    s.value = value;
+    s.addEventListener('change', () => onChange(s.value));
+    return s;
+  }
+  function renderWidgets(W) {
+    const kinds = document.getElementById('wkind');
+    kinds.innerHTML = '';
+    W.kinds.forEach(k => { const o = el('option', null, k.name); o.value = k.id; kinds.appendChild(o); });
+    wscale.value = Math.round(W.scale * 100);
+    document.getElementById('wscaleVal').textContent = wscale.value + '%';
+    if (document.activeElement !== wcity) wcity.value = W.city;
+    document.getElementById('wplace').textContent = W.place ? T('已找到：') + W.place : T('留空则使用 Windows 定位');
+    if (editing()) return;
+    const list = document.getElementById('wlist');
+    list.innerHTML = '';
+    if (!W.items.length) { list.appendChild(el('div', 'group empty', T('还没有小组件，从上面添加一个吧。'))); return; }
+    const name = id => (W.kinds.find(k => k.id === id) || { name: id }).name;
+    const btn = (glyph, title, fn, disabled) => {
+      const b = el('button', 'ib', glyph); b.title = title; b.disabled = !!disabled;
+      if (disabled) b.style.opacity = .35;
+      b.addEventListener('click', fn);
+      return b;
+    };
+    W.items.forEach((w, i) => {
+      const card = el('div', 'group wcard'); card.id = 'w' + w.id;
+      const head = el('div', 'row');
+      head.appendChild(el('div', 'wname', name(w.kind)));
+      head.appendChild(select(W.sizes, w.size, v => send({ wset: { id: w.id, key: 'size', value: v } })));
+      head.appendChild(select(W.styles, w.style, v => send({ wset: { id: w.id, key: 'style', value: v } })));
+      if (w.style !== 'glass') {
+        const sw = el('div', 'swatches');
+        W.colors.forEach((c, k) => {
+          const d = el('div', 'swatch' + (k === w.color ? ' on' : ''));
+          d.style.background = c.css; d.title = c.name;
+          d.addEventListener('click', () => send({ wset: { id: w.id, key: 'color', value: k } }));
+          sw.appendChild(d);
+        });
+        head.appendChild(sw);
+      }
+      head.appendChild(btn('', T('上移'), () => send({ wmove: { id: w.id, dir: -1 } }), i === 0));
+      head.appendChild(btn('', T('下移'), () => send({ wmove: { id: w.id, dir: 1 } }), i === W.items.length - 1));
+      head.appendChild(btn('', T('移除'), () => send({ wdel: w.id })));
+      card.appendChild(head);
+      const extra = el('div', 'row');
+      if (w.kind === 'countdown') {
+        const t = el('input', 'field'); t.placeholder = T('倒计时的名字'); t.value = w.title;
+        const sendTitle = () => send({ wset: { id: w.id, key: 'title', value: t.value } });
+        t.addEventListener('input', () => debounce('t' + w.id, sendTitle));
+        t.addEventListener('change', sendTitle);
+        const d = el('input', 'field'); d.type = 'date'; d.value = w.date;
+        d.addEventListener('change', () => send({ wset: { id: w.id, key: 'date', value: d.value } }));
+        extra.appendChild(t); extra.appendChild(d); card.appendChild(extra);
+      } else if (w.kind === 'notes') {
+        const t = el('textarea', 'field'); t.placeholder = T('写点什么…'); t.value = w.text;
+        const sendText = () => send({ wset: { id: w.id, key: 'text', value: t.value } });
+        t.addEventListener('input', () => debounce('n' + w.id, sendText));
+        t.addEventListener('change', sendText);
+        extra.appendChild(t); card.appendChild(extra);
+      } else if (w.kind === 'tasks') {
+        const box = el('div', 'tasks');
+        w.tasks.forEach((task, k) => {
+          const r = el('div', 'task');
+          const f = el('input', 'field'); f.value = task.text;
+          f.addEventListener('change', () => send({ wtask: { id: w.id, op: 'edit', index: k, text: f.value } }));
+          r.appendChild(f);
+          r.appendChild(btn('', T('移除'), () => send({ wtask: { id: w.id, op: 'del', index: k } })));
+          box.appendChild(r);
+        });
+        const r = el('div', 'task');
+        const f = el('input', 'field'); f.placeholder = T('新的待办，按回车添加');
+        const add = () => { if (f.value.trim()) { send({ wtask: { id: w.id, op: 'add', text: f.value } }); f.value = ''; f.blur(); } };
+        f.addEventListener('keydown', e => { if (e.key === 'Enter') add(); });
+        r.appendChild(f);
+        const a = el('button', null, T('添加')); a.addEventListener('click', add); r.appendChild(a);
+        box.appendChild(r);
+        extra.appendChild(box); card.appendChild(extra);
+      }
+      list.appendChild(card);
+    });
+  }
+  // Settings opened for a page (and a widget, "widgets:<id>"): go there.
+  function showTab(tab) {
+    if (!tab) return;
+    const [page, id] = tab.split(':');
+    const link = document.querySelector(`nav a[data-tab="${page}"]`);
+    if (link) link.click();
+    if (id) setTimeout(() => {
+      const card = document.getElementById('w' + id);
+      if (!card) return;
+      card.scrollIntoView({ block: 'center' });
+      card.classList.add('flash');
+      setTimeout(() => card.classList.remove('flash'), 1200);
+    }, 60);
+  }
 
   function render(state) {
     S = state;
@@ -410,16 +579,8 @@
     dm.innerHTML = S.desk.monitors.map((m, i) => `<option value="${i}">${m}</option>`).join('');
     dm.value = String(S.desk.monitor);
     document.getElementById('monitorRow').classList.toggle('disabled', S.desk.monitors.length < 2);
-    const ws = document.getElementById('widgets');
-    ws.innerHTML = '';
-    S.desk.widgets.forEach((w, i) => {
-      const c = document.createElement('div');
-      c.className = 'check' + (w.on ? ' on' : '');
-      c.innerHTML = `<span class="box">${w.on ? '&#xE73E;' : ''}</span><span></span>`;
-      c.lastChild.textContent = w.label;
-      c.addEventListener('click', () => send({ id: S.ids.widget_base + i }));
-      ws.appendChild(c);
-    });
+    renderWidgets(S.desk.widgets);
+    showTab(S.desk.tab);
   }
 
   window.chrome.webview.addEventListener('message', e => render(e.data));

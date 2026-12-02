@@ -5,7 +5,8 @@
 //!   hidden while boxes are on (shown again when they are turned off, or by Explorer restarting).
 //!   Double-click opens an item, right-click gives its system menu, the header drags the box
 //!   and a click on it folds the box; the wheel scrolls.
-//! * Widgets: clock, month calendar, system monitor (CPU / memory / disk).
+//! * Widgets: clocks, date and calendar, battery, system, countdown, music, AI usage, notes, daily
+//!   tasks and weather, in three sizes and three styles (see `widgets`).
 //!
 //! Cards live in the wallpaper windows' DirectComposition trees, so they stay under every
 //! window and survive "Show desktop". Their frosted glass is a blurred copy of the actual
@@ -29,7 +30,7 @@ use windows::Win32::Graphics::DirectComposition::*;
 use windows::Win32::Graphics::DirectWrite::*;
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_ALPHA_MODE_PREMULTIPLIED, DXGI_FORMAT_B8G8R8A8_UNORM};
 use windows::Win32::Storage::FileSystem::*;
-use windows::Win32::System::SystemInformation::{GetLocalTime, GlobalMemoryStatusEx, MEMORYSTATUSEX};
+use windows::Win32::System::SystemInformation::GetLocalTime;
 use windows::Win32::System::Threading::{GetSystemTimes, WaitForMultipleObjects};
 use windows::Win32::UI::Shell::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
@@ -40,6 +41,9 @@ use crate::gfx::Gfx;
 use crate::iconloader::{IconLoader, Source, ICON_PX};
 use crate::util::log;
 use crate::wallpaper::DeskScreen;
+
+#[path = "widgets.rs"]
+mod widgets;
 
 /// Mouse event routed from the hook: wParam = message, lParam = packed screen point.
 pub const WM_DESK_MOUSE: u32 = WM_APP + 60;
@@ -67,7 +71,9 @@ const ANIM_MS: f32 = 240.0;
 /// Hover highlight glide length.
 const GLIDE_MS: f32 = 120.0;
 
-pub const WIDGETS: [(&str, &str); 3] = [("clock", "时钟"), ("calendar", "日历"), ("system", "系统监控")];
+/// A widget asks to be edited in Settings (wParam = its id).
+pub const WM_DESK_EDIT: u32 = WM_APP + 64;
+pub use widgets::{today, COLORS, KINDS, SIZES, STYLES};
 
 // Layout in DIPs.
 const HEADER: f32 = 36.0;
@@ -78,11 +84,8 @@ const ICON: f32 = 40.0;
 const COLS: f32 = 4.0;
 const MAX_ROWS: f32 = 3.0;
 const RADIUS: f32 = 16.0;
-const WIDGET_W: f32 = 280.0;
 const GAP: f32 = 18.0;
 const MARGIN: f32 = 24.0;
-/// Height of one system-monitor row (label + bar).
-const SYS_ROW: f32 = 46.0;
 /// Shadow reach around a card.
 const SHADOW: f32 = 18.0;
 /// Drag snapping distance.
@@ -144,9 +147,8 @@ enum BoxId {
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Kind {
     Box(BoxId),
-    Clock,
-    Calendar,
-    System,
+    /// A widget (its id in the config).
+    Widget(u32),
 }
 
 impl Kind {
@@ -154,9 +156,7 @@ impl Kind {
         match self {
             Kind::Box(BoxId::Cat(c)) => format!("box:{}", c.name()),
             Kind::Box(BoxId::Custom(n)) => format!("custom:{n}"),
-            Kind::Clock => "clock".into(),
-            Kind::Calendar => "calendar".into(),
-            Kind::System => "system".into(),
+            Kind::Widget(n) => format!("w:{n}"),
         }
     }
 }
@@ -264,6 +264,12 @@ pub struct Desk {
     last_click: Option<(usize, usize, Instant)>,
     cpu_last: Option<(u64, u64)>,
     cpu: f32,
+    /// What the widgets show besides the time (music, AI usage, weather…).
+    feeds: widgets::Feeds,
+    /// Widgets were not redrawn while a fullscreen app was in front: catch up after.
+    behind: bool,
+    /// The day, to reset daily tasks and turn the countdowns over.
+    day: u16,
     /// Last seen Recycle Bin state (full?), to refresh its icon.
     bin_full: Option<bool>,
     minute: (u16, u16),
@@ -312,6 +318,9 @@ impl Desk {
             last_click: None,
             cpu_last: None,
             cpu: 0.0,
+            feeds: widgets::Feeds::default(),
+            behind: false,
+            day: 0,
             bin_full: None,
             minute: (99, 99),
             ticks: 0,
@@ -611,7 +620,6 @@ impl Desk {
     }
 
     fn build_cards(&mut self) {
-        let drives = self.visible_drives().len();
         let mut old: Vec<Card> = std::mem::take(&mut self.cards);
         let s = self.s;
         let mut cards = Vec::new();
@@ -635,21 +643,13 @@ impl Desk {
                 push(BoxId::Custom(b.id), true);
             }
         }
-        for (id, _) in WIDGETS {
-            if !self.cfg.widgets.iter().any(|w| w == id) {
-                continue;
-            }
-            let kind = match id {
-                "clock" => Kind::Clock,
-                "calendar" => Kind::Calendar,
-                _ => Kind::System,
-            };
-            cards.push(Card { kind, x: i32::MIN, y: 0, w: 0, h: 0, scroll: 0.0, collapsed: false, items: Vec::new(), view: None });
+        for wg in &self.cfg.items {
+            cards.push(Card { kind: Kind::Widget(wg.id), x: i32::MIN, y: 0, w: 0, h: 0, scroll: 0.0, collapsed: false, items: Vec::new(), view: None });
         }
         // Cards that come back at a remembered spot (not already on screen).
         let mut restored = Vec::new();
         for (k, card) in cards.iter_mut().enumerate() {
-            let (w, h) = size_of(card, s, drives);
+            let (w, h) = size_of(card, s, &self.cfg);
             card.w = w;
             card.h = h;
             // Keep the place (and visuals: no flicker) of cards that existed before (rescan).
@@ -883,13 +883,26 @@ impl Desk {
             self.sample_cpu();
             self.check_recycle_bin();
         }
+        let new_day = st.wDay != self.day;
+        self.day = st.wDay;
+        // Nobody sees the desktop under a fullscreen game or video: catch up afterwards.
+        if fullscreen_in_front() {
+            self.behind |= new_minute || sample;
+            return;
+        }
+        let catch_up = std::mem::take(&mut self.behind);
         let mut changed = false;
         for i in 0..self.cards.len() {
-            let redraw = match self.cards[i].kind {
-                Kind::Clock | Kind::Calendar => new_minute,
-                Kind::System => sample,
-                Kind::Box(_) => false,
-            };
+            let Kind::Widget(id) = self.cards[i].kind else { continue };
+            let Some(kind) = self.widget(id).map(|w| w.kind.clone()) else { continue };
+            let redraw = catch_up
+                || match kind.as_str() {
+                    "system" => sample,
+                    "battery" => self.ticks % 20 == 0 || new_minute,
+                    "countdown" | "tasks" | "date" => new_day || new_minute,
+                    "music" | "ai" | "weather" | "notes" => false,
+                    _ => new_minute,
+                };
             if redraw {
                 self.draw(i);
                 changed = true;
@@ -933,6 +946,7 @@ impl Desk {
                 let dt = total.saturating_sub(pt);
                 if dt > 0 {
                     self.cpu = 1.0 - (idle.saturating_sub(pi) as f32 / dt as f32);
+                    self.feeds.cpu = self.cpu;
                 }
             }
             self.cpu_last = Some((idle, total));
@@ -1290,6 +1304,45 @@ impl Desk {
     unsafe fn paint(&self, dc: &ID2D1DeviceContext, i: usize, w: f32, h: f32) {
         let s = self.s;
         let card = &self.cards[i];
+        let widget = match card.kind {
+            Kind::Widget(id) => self.widget(id),
+            Kind::Box(_) => None,
+        };
+        // A vivid widget is a card in its own colour, no glass.
+        if let Some(c) = widget.and_then(|wg| widgets::vivid_fill(wg, &self.feeds)) {
+            widgets::paint_vivid(dc, w, h, RADIUS * s, s, c);
+        } else {
+            self.paint_glass(dc, i, w, h);
+            if let Some(wg) = widget {
+                widgets::paint_tint(dc, w, h, RADIUS * s, wg);
+            }
+        }
+        let p = Painter { dc, gfx: &self.gfx, s };
+        // Hover / drag feedback: widgets light up as a whole, boxes on their header.
+        let dragging = self.drag.as_ref().is_some_and(|d| d.card == i && d.moved);
+        let hovered = self.hover == Some((i, Part::Header)) || dragging;
+        if hovered {
+            let a = if dragging { 0.12 } else { 0.07 };
+            match card.kind {
+                Kind::Box(_) => p.round(rect(3.0 * s, 3.0 * s, w - 3.0 * s, HEADER * s - 1.0 * s), (RADIUS - 3.0) * s, a),
+                _ => p.round(rect(0.0, 0.0, w, h), RADIUS * s, a),
+            }
+        }
+        match card.kind {
+            Kind::Box(b) => self.paint_box(&p, i, &self.box_title(b), w, h),
+            Kind::Widget(_) => {
+                if let Some(wg) = widget {
+                    widgets::paint(&p, wg, &self.feeds, &self.cfg.hidden_drives, w, h);
+                }
+            }
+        }
+    }
+
+    /// The card's frosted glass: the blurred wallpaper behind it, darkened over a bright
+    /// one, with the shared tint and rim.
+    unsafe fn paint_glass(&self, dc: &ID2D1DeviceContext, i: usize, w: f32, h: f32) {
+        let s = self.s;
+        let card = &self.cards[i];
         // Frosted glass: the blurred wallpaper behind the card, in an anti-aliased shape.
         if let Some(v) = &card.view {
             let m = Material::of(self.look);
@@ -1316,27 +1369,6 @@ impl Desk {
             }
         }
         glass(dc, w, h, RADIUS * s, s, self.look);
-        let p = Painter { dc, gfx: &self.gfx, s };
-        // Hover / drag feedback: widgets light up as a whole, boxes on their header.
-        let dragging = self.drag.as_ref().is_some_and(|d| d.card == i && d.moved);
-        let hovered = self.hover == Some((i, Part::Header)) || dragging;
-        if hovered {
-            let a = if dragging { 0.12 } else { 0.07 };
-            match card.kind {
-                Kind::Box(_) => p.round(rect(3.0 * s, 3.0 * s, w - 3.0 * s, HEADER * s - 1.0 * s), (RADIUS - 3.0) * s, a),
-                _ => p.round(rect(0.0, 0.0, w, h), RADIUS * s, a),
-            }
-        }
-        match card.kind {
-            Kind::Box(b) => self.paint_box(&p, i, &self.box_title(b), w, h),
-            Kind::Clock => {
-                let st = GetLocalTime();
-                p.text(&format!("{:02}:{:02}", st.wHour, st.wMinute), "Segoe UI Variable Display", 58.0, DWRITE_FONT_WEIGHT_SEMI_LIGHT, DWRITE_TEXT_ALIGNMENT_CENTER, rect(0.0, 10.0 * s, w, 92.0 * s), 0.97);
-                p.text(&crate::i18n::clock_date(st.wMonth, st.wDay, st.wDayOfWeek), "Segoe UI Variable Text", 15.0, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_CENTER, rect(0.0, 90.0 * s, w, 120.0 * s), 0.75);
-            }
-            Kind::Calendar => self.paint_calendar(&p, w),
-            Kind::System => self.paint_system(&p, w),
-        }
     }
 
     unsafe fn paint_box(&self, p: &Painter, i: usize, title: &str, w: f32, h: f32) {
@@ -1383,70 +1415,6 @@ impl Desk {
             p.round(rect(w - 6.0 * s, top + 2.0 * s, w - 3.0 * s, top + bar_h - 2.0 * s), 1.5 * s, 0.35);
         }
         p.dc.PopAxisAlignedClip();
-    }
-
-    unsafe fn paint_calendar(&self, p: &Painter, w: f32) {
-        let s = self.s;
-        let st = GetLocalTime();
-        p.text(&crate::i18n::month_title(st.wYear, st.wMonth), "Segoe UI Variable Text", 15.0, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_LEADING, rect(18.0 * s, 8.0 * s, w, 40.0 * s), 0.97);
-        let cw = (w - 24.0 * s) / 7.0;
-        let ch = 28.0 * s;
-        let top = 44.0 * s;
-        for (k, d) in crate::i18n::weekday_heads().iter().enumerate() {
-            p.text(d, "Segoe UI Variable Text", 11.5, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_CENTER, rect(12.0 * s + k as f32 * cw, top, 12.0 * s + (k + 1) as f32 * cw, top + 20.0 * s), 0.55);
-        }
-        let first = (st.wDayOfWeek as i32 - (st.wDay as i32 - 1) % 7 + 7) % 7;
-        let days = days_in_month(st.wYear as i32, st.wMonth as i32);
-        for day in 1..=days {
-            let n = first + day - 1;
-            let (row, col) = (n / 7, n % 7);
-            let x = 12.0 * s + col as f32 * cw;
-            let y = top + 22.0 * s + row as f32 * ch;
-            let r = rect(x, y, x + cw, y + ch);
-            if day == st.wDay as i32 {
-                let c = D2D_POINT_2F { x: x + cw / 2.0, y: y + ch / 2.0 };
-                if let Ok(b) = p.dc.CreateSolidColorBrush(&D2D1_COLOR_F { r: 1.0, g: 1.0, b: 1.0, a: 0.92 }, None) {
-                    p.dc.FillEllipse(&D2D1_ELLIPSE { point: c, radiusX: 12.0 * s, radiusY: 12.0 * s }, &b);
-                }
-                p.text_color(&day.to_string(), 12.5, DWRITE_FONT_WEIGHT_SEMI_BOLD, r, D2D1_COLOR_F { r: 0.1, g: 0.1, b: 0.12, a: 1.0 });
-            } else {
-                let weekend = col == 0 || col == 6;
-                p.text(&day.to_string(), "Segoe UI Variable Text", 12.5, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_CENTER, r, if weekend { 0.65 } else { 0.92 });
-            }
-        }
-    }
-
-    unsafe fn paint_system(&self, p: &Painter, w: f32) {
-        let s = self.s;
-        let mut mem = MEMORYSTATUSEX { dwLength: std::mem::size_of::<MEMORYSTATUSEX>() as u32, ..Default::default() };
-        let mem_load = if GlobalMemoryStatusEx(&mut mem).is_ok() { mem.dwMemoryLoad as f32 / 100.0 } else { 0.0 };
-        const GB: f64 = 1073741824.0;
-        let mut rows: Vec<(String, f32, String)> = vec![
-            ("CPU".into(), self.cpu.clamp(0.0, 1.0), String::new()),
-            (crate::i18n::tr("内存").into(), mem_load, format!("{:.1} / {:.0} GB", (mem.ullTotalPhys - mem.ullAvailPhys) as f64 / GB, mem.ullTotalPhys as f64 / GB)),
-        ];
-        for (letter, label) in self.visible_drives() {
-            let (mut total, mut free) = (0u64, 0u64);
-            let root = HSTRING::from(format!("{letter}\\"));
-            if GetDiskFreeSpaceExW(&root, None, Some(&mut total), Some(&mut free)).is_ok() && total > 0 {
-                let used = total - free;
-                let name = if label.is_empty() { crate::i18n::fill(crate::i18n::tr("磁盘 {}"), &[&letter]) } else { format!("{label} ({letter})") };
-                let size = |b: u64| if b as f64 >= 1024.0 * GB { format!("{:.1} TB", b as f64 / GB / 1024.0) } else { format!("{:.0} GB", b as f64 / GB) };
-                rows.push((name, used as f32 / total as f32, format!("{} / {}", size(used), size(total))));
-            }
-        }
-        for (k, (label, value, detail)) in rows.iter().enumerate() {
-            let y = 14.0 * s + k as f32 * SYS_ROW * s;
-            p.text(label, "Segoe UI Variable Text", 12.5, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_LEADING, rect(18.0 * s, y, w / 2.0, y + 20.0 * s), 0.95);
-            let right = if detail.is_empty() { format!("{:.0}%", value * 100.0) } else { format!("{detail}   {:.0}%", value * 100.0) };
-            p.text(&right, "Segoe UI Variable Text", 11.5, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_TRAILING, rect(w / 3.0, y, w - 18.0 * s, y + 20.0 * s), 0.7);
-            let track = rect(18.0 * s, y + 26.0 * s, w - 18.0 * s, y + 31.0 * s);
-            p.round(track, 2.5 * s, 0.2);
-            let fill = rect(track.left, track.top, track.left + (track.right - track.left) * value.clamp(0.0, 1.0), track.bottom);
-            if *value > 0.0 {
-                p.round(fill, 2.5 * s, 0.9);
-            }
-        }
     }
 
     // ---------------------------------------------------------------- input
@@ -1589,6 +1557,8 @@ impl Desk {
                         self.dirty = true;
                     } else if matches!(self.cards[i].kind, Kind::Box(_)) {
                         self.toggle_fold(i);
+                    } else if let Kind::Widget(id) = self.cards[i].kind {
+                        self.widget_click(i, id, pt);
                     }
                     self.press = None;
                     return;
@@ -1756,10 +1726,9 @@ impl Desk {
     /// Animate card `i` to its current natural size; cards stacked below it in the same
     /// column move along so nothing overlaps.
     fn resize_card(&mut self, i: usize) {
-        let drives = self.visible_drives().len();
+        let (w, h) = size_of(&self.cards[i], self.s, &self.cfg);
         let card = &mut self.cards[i];
         let (old_h, (x, y)) = (card.h, (card.x, card.y));
-        let (w, h) = size_of(card, self.s, drives);
         card.w = w;
         card.h = h;
         // Unfolding: draw the full content now and let the clip reveal it. Folding: keep the
@@ -1810,8 +1779,16 @@ impl Desk {
         const RENAME: usize = 5;
         const DELETE: usize = 6;
         const RESTORE: usize = 7;
+        const EDIT: usize = 8;
+        const SIZE_BASE: usize = 10;
+        const STYLE_BASE: usize = 20;
+        const COLOR_BASE: usize = 30;
         const DRIVE_BASE: usize = 100;
         let kind = self.cards[i].kind;
+        let widget_now = match kind {
+            Kind::Widget(id) => self.widget(id).cloned(),
+            Kind::Box(_) => None,
+        };
         let cmd = unsafe {
             let Ok(menu) = CreatePopupMenu() else { return };
             if let Kind::Box(b) = kind {
@@ -1831,7 +1808,28 @@ impl Desk {
                 let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
                 let _ = AppendMenuW(menu, MF_STRING, CLOSE_BOXES, &crate::i18n::h("关闭桌面收纳"));
             } else {
-                if kind == Kind::System {
+                if let Some(wg) = widget_now.as_ref() {
+                    let sizes = CreatePopupMenu().unwrap_or_default();
+                    for (k, (id, label)) in SIZES.iter().enumerate() {
+                        let _ = AppendMenuW(sizes, if wg.size == *id { MF_STRING | MF_CHECKED } else { MF_STRING }, SIZE_BASE + k, &crate::i18n::h(label));
+                    }
+                    let _ = AppendMenuW(menu, MF_POPUP, sizes.0 as usize, &crate::i18n::h("大小"));
+                    let styles = CreatePopupMenu().unwrap_or_default();
+                    for (k, (id, label)) in STYLES.iter().enumerate() {
+                        let _ = AppendMenuW(styles, if wg.style == *id { MF_STRING | MF_CHECKED } else { MF_STRING }, STYLE_BASE + k, &crate::i18n::h(label));
+                    }
+                    let _ = AppendMenuW(menu, MF_POPUP, styles.0 as usize, &crate::i18n::h("样式"));
+                    if wg.style != "glass" {
+                        let colors = CreatePopupMenu().unwrap_or_default();
+                        for (k, (_, label)) in COLORS.iter().enumerate() {
+                            let _ = AppendMenuW(colors, if wg.color as usize == k { MF_STRING | MF_CHECKED } else { MF_STRING }, COLOR_BASE + k, &crate::i18n::h(label));
+                        }
+                        let _ = AppendMenuW(menu, MF_POPUP, colors.0 as usize, &crate::i18n::h("颜色"));
+                    }
+                    let _ = AppendMenuW(menu, MF_STRING, EDIT, &crate::i18n::h("编辑小组件…"));
+                    let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
+                }
+                if widget_now.as_ref().is_some_and(|w| w.kind == "system") {
                     // Which disks to list.
                     for (k, (letter, label)) in fixed_drives().iter().enumerate() {
                         let text = if label.is_empty() { crate::i18n::fill(crate::i18n::tr("显示 {}"), &[&letter]) } else { crate::i18n::fill(crate::i18n::tr("显示 {} ({})"), &[label, &letter]) };
@@ -1897,11 +1895,49 @@ impl Desk {
                 self.dirty = true;
             }
             CLOSE_WIDGET => {
-                let mut cfg = self.cfg.clone();
-                let id = kind.id();
-                cfg.widgets.retain(|w| *w != id);
-                self.set_config(cfg);
-                self.dirty = true;
+                if let Kind::Widget(id) = kind {
+                    let mut cfg = self.cfg.clone();
+                    cfg.items.retain(|w| w.id != id);
+                    cfg.positions.remove(&kind.id());
+                    self.set_config(cfg);
+                    self.dirty = true;
+                }
+            }
+            EDIT => {
+                if let Kind::Widget(id) = kind {
+                    unsafe {
+                        let _ = PostMessageW(self.host, WM_DESK_EDIT, WPARAM(id as usize), LPARAM(0));
+                    }
+                }
+            }
+            c if (SIZE_BASE..SIZE_BASE + SIZES.len()).contains(&c) => {
+                if let Kind::Widget(id) = kind {
+                    if let Some(wg) = self.cfg.items.iter_mut().find(|w| w.id == id) {
+                        wg.size = SIZES[c - SIZE_BASE].0.to_string();
+                    }
+                    self.dirty = true;
+                    self.resize_widget(i);
+                }
+            }
+            c if (STYLE_BASE..STYLE_BASE + STYLES.len()).contains(&c) => {
+                if let Kind::Widget(id) = kind {
+                    if let Some(wg) = self.cfg.items.iter_mut().find(|w| w.id == id) {
+                        wg.style = STYLES[c - STYLE_BASE].0.to_string();
+                    }
+                    self.dirty = true;
+                    self.draw(i);
+                    self.commit();
+                }
+            }
+            c if (COLOR_BASE..COLOR_BASE + COLORS.len()).contains(&c) => {
+                if let Kind::Widget(id) = kind {
+                    if let Some(wg) = self.cfg.items.iter_mut().find(|w| w.id == id) {
+                        wg.color = (c - COLOR_BASE) as u8;
+                    }
+                    self.dirty = true;
+                    self.draw(i);
+                    self.commit();
+                }
             }
             c if c >= DRIVE_BASE => {
                 if let Some((letter, _)) = fixed_drives().get(c - DRIVE_BASE) {
@@ -1912,11 +1948,190 @@ impl Desk {
                         hidden.push(letter.clone());
                     }
                     self.dirty = true;
-                    self.resize_card(i);
+                    self.draw(i);
+                    self.commit();
                 }
             }
             _ => {}
         }
+    }
+
+    // ---------------------------------------------------------------- widgets
+
+    fn widget(&self, id: u32) -> Option<&crate::config::Widget> {
+        self.cfg.items.iter().find(|w| w.id == id)
+    }
+
+    /// A widget changed size: its card glides to it (and the width follows at once).
+    fn resize_widget(&mut self, i: usize) {
+        let (w, _) = size_of(&self.cards[i], self.s, &self.cfg);
+        if w != self.cards[i].w {
+            self.cards[i].w = w;
+            self.draw(i);
+        }
+        self.resize_card(i);
+    }
+
+    fn widget_click(&mut self, i: usize, id: u32, pt: POINT) {
+        let Some(wg) = self.widget(id) else { return };
+        let card = &self.cards[i];
+        let (x, y) = ((pt.x - card.x) as f32, (pt.y - card.y) as f32);
+        match widgets::click(wg, x, y, card.w as f32, card.h as f32, self.s) {
+            widgets::Click::Nothing => {}
+            widgets::Click::Open(target) => crate::bar::launch_target(target),
+            widgets::Click::Player => {
+                if let Some(m) = &self.feeds.media {
+                    crate::bar::activate_app(&m.app);
+                }
+            }
+            widgets::Click::Edit => unsafe {
+                let _ = PostMessageW(self.host, WM_DESK_EDIT, WPARAM(id as usize), LPARAM(0));
+            },
+            widgets::Click::Task(k) => {
+                let today = widgets::today();
+                if let Some(t) = self.cfg.items.iter_mut().find(|w| w.id == id).and_then(|w| w.tasks.get_mut(k)) {
+                    t.done_on = if t.done_on == today { String::new() } else { today };
+                }
+                self.dirty = true;
+                self.draw(i);
+                self.commit();
+            }
+        }
+    }
+
+    /// Redraw the widgets of one kind.
+    fn redraw_kind(&mut self, kind: &str) {
+        let mut any = false;
+        for i in 0..self.cards.len() {
+            if let Kind::Widget(id) = self.cards[i].kind {
+                if self.widget(id).is_some_and(|w| w.kind == kind) {
+                    self.draw(i);
+                    any = true;
+                }
+            }
+        }
+        if any {
+            self.commit();
+        }
+    }
+
+    /// Some widget shows this kind.
+    pub fn shows(&self, kind: &str) -> bool {
+        self.cfg.items.iter().any(|w| w.kind == kind)
+    }
+
+    /// The music playing changed.
+    pub fn set_media(&mut self, info: Option<crate::media::MediaInfo>) {
+        if !self.shows("music") {
+            self.feeds.media = info;
+            return;
+        }
+        let hash = info.as_ref().map_or(0, |m| m.art_hash);
+        if self.feeds.art.as_ref().map(|(h, _)| *h) != Some(hash) {
+            let px = crate::media::ART_PX;
+            self.feeds.art = info.as_ref().and_then(|m| m.art.as_ref()).and_then(|a| self.gfx.bitmap_from_pixels(a, px, px)).map(|b| (hash, b));
+        }
+        let changed = match (&self.feeds.media, &info) {
+            (Some(a), Some(b)) => a.title != b.title || a.artist != b.artist || a.playing != b.playing || a.art_hash != b.art_hash,
+            (None, None) => false,
+            _ => true,
+        };
+        self.feeds.media = info;
+        if changed {
+            self.redraw_kind("music");
+        }
+    }
+
+    /// New AI usage numbers.
+    pub fn set_ai(&mut self, summary: crate::aiusage::Summary) {
+        if self.feeds.ai.as_ref() == Some(&summary) {
+            return;
+        }
+        self.feeds.ai = Some(summary);
+        self.redraw_kind("ai");
+    }
+
+    /// New weather (None with `missing`: no place to ask for).
+    pub fn set_weather(&mut self, weather: Option<crate::weather::Weather>, missing: bool) {
+        self.feeds.weather_missing = missing && weather.is_none();
+        if weather.is_some() || missing {
+            self.feeds.weather = weather;
+        }
+        self.redraw_kind("weather");
+    }
+
+    /// The widgets were edited in Settings: redraw or resize what changed, rebuild when
+    /// widgets came or went (or the size setting changed).
+    pub fn set_widgets(&mut self, items: Vec<crate::config::Widget>, scale: f32) {
+        let same_set = items.len() == self.cfg.items.len() && items.iter().zip(&self.cfg.items).all(|(a, b)| a.id == b.id && a.kind == b.kind);
+        if !same_set || (scale - self.cfg.widget_scale).abs() > 0.001 {
+            let mut cfg = self.cfg.clone();
+            cfg.items = items;
+            cfg.widget_scale = scale;
+            self.set_config(cfg);
+            return;
+        }
+        let old = std::mem::replace(&mut self.cfg.items, items);
+        for i in 0..self.cards.len() {
+            let Kind::Widget(id) = self.cards[i].kind else { continue };
+            let (Some(a), Some(b)) = (old.iter().find(|w| w.id == id), self.cfg.items.iter().find(|w| w.id == id)) else { continue };
+            if a.size != b.size {
+                self.resize_widget(i);
+            } else if a != b {
+                self.draw(i);
+            }
+        }
+        self.commit();
+    }
+
+    /// Lay the widgets out in a grid in a corner of the screen they are on ("tl", "tr",
+    /// "bl", "br"), `cols` per row, in their order.
+    pub fn arrange_widgets(&mut self, corner: &str, cols: usize) {
+        let monitors = ordered_monitors(self.screens.iter().map(|s| s.monitor).collect());
+        let Some(m) = monitors.get(self.cfg.monitor).or(monitors.first()).copied() else { return };
+        let s = self.s;
+        let (margin, gap) = ((MARGIN * s) as i32, (widgets::UNIT_GAP * s * widget_scale(&self.cfg)) as i32);
+        let unit = (widgets::UNIT * s * widget_scale(&self.cfg)) as i32;
+        let cols = cols.clamp(1, 6) as i32;
+        let right = corner.ends_with('r');
+        let bottom = corner.starts_with('b');
+        let top = self.top_of(&m) + self.top_margin();
+        // Place by grid units: wide and large widgets take two columns.
+        let mut taken: Vec<(i32, i32, i32, i32)> = Vec::new();
+        let order: Vec<usize> = (0..self.cards.len()).filter(|&i| matches!(self.cards[i].kind, Kind::Widget(_))).collect();
+        for &i in &order {
+            let (w, h) = (self.cards[i].w, self.cards[i].h);
+            let span_c = if w > unit + gap / 2 { 2 } else { 1 };
+            let span_r = if h > unit + gap / 2 { 2 } else { 1 };
+            let mut spot = (0, 0);
+            'find: for row in 0..64 {
+                for col in 0..cols {
+                    if col + span_c > cols.max(span_c) {
+                        continue;
+                    }
+                    let free = !taken.iter().any(|&(c, r, sc, sr)| col < c + sc && c < col + span_c && row < r + sr && r < row + span_r);
+                    if free {
+                        spot = (col, row);
+                        break 'find;
+                    }
+                }
+            }
+            taken.push((spot.0, spot.1, span_c, span_r));
+            let gx = spot.0 * (unit + gap);
+            let gy = spot.1 * (unit + gap);
+            let x = if right { m.right - margin - gx - w } else { m.left + margin + gx };
+            let y = if bottom { m.bottom - margin - gy - h - (110.0 * s) as i32 } else { top + gy };
+            let (fx, fy) = (self.cards[i].x, self.cards[i].y);
+            self.cards[i].x = x;
+            self.cards[i].y = y;
+            if fx != i32::MIN {
+                self.slide_card(i, fx, fy);
+            }
+            let id = self.cards[i].kind.id();
+            self.cfg.positions.insert(id, [x, y]);
+        }
+        self.dirty = true;
+        self.refresh_all();
     }
 
     // ---------------------------------------------------------------- desktop icons
@@ -1959,7 +2174,7 @@ impl Drop for Desk {
 }
 
 /// Card size. `drives`: how many disks the system monitor lists.
-fn size_of(card: &Card, s: f32, drives: usize) -> (i32, i32) {
+fn size_of(card: &Card, s: f32, cfg: &DeskConfig) -> (i32, i32) {
     match card.kind {
         Kind::Box(_) => {
             let w = (COLS * CELL_W + 2.0 * PAD) * s;
@@ -1969,17 +2184,26 @@ fn size_of(card: &Card, s: f32, drives: usize) -> (i32, i32) {
             let rows = (card.items.len() as f32 / COLS).ceil().clamp(1.0, MAX_ROWS);
             (w as i32, ((HEADER + 4.0 + rows * CELL_H + 6.0) * s) as i32)
         }
-        Kind::Clock => ((WIDGET_W * s) as i32, (132.0 * s) as i32),
-        Kind::Calendar => ((WIDGET_W * s) as i32, (240.0 * s) as i32),
-        Kind::System => ((WIDGET_W * s) as i32, ((14.0 + (2 + drives) as f32 * SYS_ROW + 4.0) * s) as i32),
+        Kind::Widget(id) => {
+            let size = cfg.items.iter().find(|w| w.id == id).map_or("small", |w| w.size.as_str());
+            widgets::size_px(size, s, widget_scale(cfg))
+        }
     }
 }
 
-impl Desk {
-    /// The local disks the system monitor shows (all fixed disks unless hidden in its menu).
-    fn visible_drives(&self) -> Vec<(String, String)> {
-        fixed_drives().into_iter().filter(|(l, _)| !self.cfg.hidden_drives.iter().any(|d| d.eq_ignore_ascii_case(l))).collect()
+/// The widget size setting (1.0 = normal), kept sensible.
+fn widget_scale(cfg: &DeskConfig) -> f32 {
+    if cfg.widget_scale > 0.0 {
+        cfg.widget_scale.clamp(0.7, 1.5)
+    } else {
+        1.0
     }
+}
+
+/// A fullscreen game, video or presentation is in front.
+fn fullscreen_in_front() -> bool {
+    use windows::Win32::UI::Shell::{SHQueryUserNotificationState, QUNS_BUSY, QUNS_PRESENTATION_MODE, QUNS_RUNNING_D3D_FULL_SCREEN};
+    unsafe { matches!(SHQueryUserNotificationState(), Ok(q) if q == QUNS_BUSY || q == QUNS_RUNNING_D3D_FULL_SCREEN || q == QUNS_PRESENTATION_MODE) }
 }
 
 /// Fixed (local) disks: ("C:", volume label).
@@ -2071,10 +2295,23 @@ impl Painter<'_> {
         }
     }
 
-    unsafe fn text_color(&self, text: &str, size: f32, weight: DWRITE_FONT_WEIGHT, r: D2D_RECT_F, color: D2D1_COLOR_F) {
-        if let Some(f) = self.format("Segoe UI Variable Text", size, weight, DWRITE_TEXT_ALIGNMENT_CENTER, false) {
-            self.draw(text, &f, r, color, false);
+    /// Text in a colour (with the usual soft shadow).
+    unsafe fn text_rgba(&self, text: &str, family: &str, size: f32, weight: DWRITE_FONT_WEIGHT, align: DWRITE_TEXT_ALIGNMENT, r: D2D_RECT_F, color: D2D1_COLOR_F) {
+        if let Some(f) = self.format(family, size, weight, align, false) {
+            self.draw(text, &f, r, color, true);
         }
+    }
+
+    /// Width of one line of text (pixels).
+    unsafe fn measure(&self, text: &str, size: f32) -> f32 {
+        let Some(f) = self.format("Segoe UI Variable Text", size, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_LEADING, false) else { return 0.0 };
+        let t: Vec<u16> = text.encode_utf16().collect();
+        let Ok(layout) = self.gfx.dwrite.CreateTextLayout(&t, &f, 10000.0, 100.0) else { return 0.0 };
+        let mut m = DWRITE_TEXT_METRICS::default();
+        if layout.GetMetrics(&mut m).is_err() {
+            return 0.0;
+        }
+        m.width
     }
 
     /// Item label: up to two centered lines.

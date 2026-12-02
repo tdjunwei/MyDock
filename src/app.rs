@@ -55,7 +55,6 @@ const ID_TASKBAR_SETTINGS: usize = 8;
 /// MyDock's own wallpaper.
 const ID_DEFAULT_WALL: usize = 9;
 const ID_DESK_BOXES: usize = 40;
-const ID_WIDGET_BASE: usize = 50;
 const ID_DESK_SCREEN_BASE: usize = 60;
 const ID_VIZ: usize = 41;
 /// Desktop visualizer frames (fast while music plays, slow polling otherwise).
@@ -66,6 +65,15 @@ const ID_EXIT: usize = 99;
 // 70..=90 are the music apps.
 const ID_AUTOHIDE: usize = 93;
 const ID_GROUP_APPS: usize = 190;
+/// Desktop widgets: open the editor; add one of each kind (`crate::desk::KINDS`).
+const ID_EDIT_WIDGETS: usize = 199;
+const ID_ADD_WIDGET_BASE: usize = 200;
+/// The music playing changed (the island's player watch), for the desktop widgets.
+pub const WM_DESK_MEDIA: u32 = WM_APP + 65;
+/// The weather was fetched (see `refresh_weather`).
+const WM_WEATHER: u32 = WM_APP + 66;
+/// Fetch the weather again every half hour.
+const TIMER_WEATHER: usize = 0x5E47;
 const ID_WINDOW_FAN: usize = 191;
 const ID_SWITCHER: usize = 94;
 const ID_SPOTLIGHT: usize = 95;
@@ -454,6 +462,14 @@ impl App {
     }
 
     /// Save desk changes made by the user (dragging, folding, closing from its menu).
+    /// Take the desk's own copy of its settings (cards moved, tasks ticked) before changing
+    /// them from elsewhere, so nothing it changed is lost.
+    fn pull_desk(&mut self) {
+        if let Some(d) = &self.desk {
+            self.cfg.desk = d.cfg.clone();
+        }
+    }
+
     fn save_desk(&mut self) {
         let Some(d) = &mut self.desk else { return };
         if !d.take_dirty() {
@@ -740,6 +756,8 @@ pub fn run() -> Result<()> {
         HOST_FOR_HOOKS.store(hwnd.0 as isize, Ordering::Relaxed);
         with_app(|a| crate::menu::init(a.comp.clone(), a.gfx.clone(), a.hinstance, a.bars.look()));
         schedule_update_checks(hwnd);
+        // The first weather for the widgets, once things have settled (then every half hour).
+        SetTimer(hwnd, TIMER_WEATHER, 4000, None);
         {
             let host = hwnd.0 as isize;
             let watcher = crate::aiusage::AiUsage::start(move || {
@@ -748,9 +766,11 @@ pub fn run() -> Result<()> {
             AI.with(|a| *a.borrow_mut() = Some(watcher));
         }
         let keys = crate::util::HookThread::start(WH_KEYBOARD_LL, Some(keyboard_hook));
+        crate::hang::start(hwnd);
 
         let mut msg = MSG::default();
         while GetMessageW(&mut msg, HWND::default(), 0, 0).as_bool() {
+            crate::hang::dispatching(&msg);
             let _ = TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }
@@ -977,6 +997,29 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             on_update_checked(hwnd, wp.0 == 1);
             LRESULT(0)
         }
+        WM_DESK_MEDIA => {
+            with_app(|a| {
+                let media = a.island.as_ref().map(|i| i.media()).filter(|m| !m.title.is_empty());
+                if let Some(d) = &mut a.desk {
+                    d.set_media(media);
+                }
+            });
+            LRESULT(0)
+        }
+        WM_WEATHER => {
+            on_weather();
+            LRESULT(0)
+        }
+        WM_TIMER if wp.0 == TIMER_WEATHER => {
+            refresh_weather();
+            LRESULT(0)
+        }
+        m if m == crate::desk::WM_DESK_EDIT => {
+            crate::settings::show_tab(&format!("widgets:{}", wp.0));
+            open_settings();
+            push_settings();
+            LRESULT(0)
+        }
         WM_WIFI_SCANNED => {
             bar::net::scanned();
             LRESULT(0)
@@ -985,6 +1028,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             if let Some(summary) = AI.with(|a| a.borrow().as_ref().map(|w| w.latest())) {
                 with_app(|a| {
                     a.bars.set_ai(summary.present.then(|| (summary.rate5, summary.tightest())));
+                    if let Some(d) = &mut a.desk {
+                        d.set_ai(summary.clone());
+                    }
                     if let Some(ActivePopup::Ai(p)) = &mut a.popup {
                         p.set_summary(summary.clone());
                         p.draw(&a.gfx);
@@ -1150,12 +1196,15 @@ fn show_menu(hwnd: HWND) {
         let _ = AppendMenuW(menu, checked(desk.boxes), ID_DESK_BOXES, &crate::i18n::h("桌面收纳（按类型自动整理）"));
         let _ = AppendMenuW(menu, checked(desk.hide_icons), ID_HIDE_ICONS, &crate::i18n::h("隐藏桌面图标"));
         if let Ok(wsub) = CreatePopupMenu() {
-            for (i, (id, label)) in crate::desk::WIDGETS.iter().enumerate() {
+            // Add a widget of a kind (shown ticked when one is on the desktop).
+            for (i, (id, label)) in crate::desk::KINDS.iter().enumerate() {
                 let label = wide(crate::i18n::tr(label));
-                let on = desk.widgets.iter().any(|w| w == id);
-                let _ = AppendMenuW(wsub, checked(on), ID_WIDGET_BASE + i, PCWSTR(label.as_ptr()));
+                let on = desk.items.iter().any(|w| w.kind == *id);
+                let _ = AppendMenuW(wsub, checked(on), ID_ADD_WIDGET_BASE + i, PCWSTR(label.as_ptr()));
             }
-            let _ = AppendMenuW(menu, MF_POPUP, wsub.0 as usize, &crate::i18n::h("桌面组件"));
+            let _ = AppendMenuW(wsub, MF_SEPARATOR, 0, PCWSTR::null());
+            let _ = AppendMenuW(wsub, MF_STRING, ID_EDIT_WIDGETS, &crate::i18n::h("编辑小组件…"));
+            let _ = AppendMenuW(menu, MF_POPUP, wsub.0 as usize, &crate::i18n::h("桌面小组件"));
         }
         let _ = AppendMenuW(menu, checked(!desk.visualizer_off), ID_VIZ, &crate::i18n::h("桌面音乐律动"));
         let monitors = monitor_labels();
@@ -1253,10 +1302,18 @@ fn settings_state() -> Option<String> {
         let mut apps = a.catalog.music_apps();
         apps.truncate(MUSIC_APPS_MAX);
         let music_apps: Vec<serde_json::Value> = apps.iter().map(|e| serde_json::json!({ "id": e.parsing_name(), "name": e.name })).collect();
-        let widgets: Vec<serde_json::Value> = crate::desk::WIDGETS
-            .iter()
-            .map(|(id, label)| serde_json::json!({ "label": crate::i18n::tr(label), "on": a.cfg.desk.widgets.iter().any(|w| w == id) }))
-            .collect();
+        let label_list = |list: &[(&str, &'static str)]| list.iter().map(|(id, name)| serde_json::json!({ "id": id, "name": crate::i18n::tr(name) })).collect::<Vec<_>>();
+        let widgets = serde_json::json!({
+            "items": a.cfg.desk.items,
+            "kinds": label_list(&crate::desk::KINDS),
+            "sizes": label_list(&crate::desk::SIZES),
+            "styles": label_list(&crate::desk::STYLES),
+            "colors": crate::desk::COLORS.iter().map(|((r, g, b), name)| serde_json::json!({ "name": crate::i18n::tr(name), "css": format!("rgb({},{},{})", (r * 255.0) as u8, (g * 255.0) as u8, (b * 255.0) as u8) })).collect::<Vec<_>>(),
+            "scale": if a.cfg.desk.widget_scale > 0.0 { a.cfg.desk.widget_scale } else { 1.0 },
+            "city": a.cfg.desk.weather_city,
+            "place": a.cfg.desk.weather_place.as_ref().map(|p| p.2.clone()).unwrap_or_default(),
+            "today": crate::desk::today(),
+        });
         let wall = a.cfg.wallpaper.clone();
         let wall_name = wall.as_ref().map(|p| {
             // A Wallpaper Engine wallpaper by its title.
@@ -1274,7 +1331,7 @@ fn settings_state() -> Option<String> {
                 "secondary": ID_SECONDARY_ANIM, "clear": ID_CLEAR, "boxes": ID_DESK_BOXES, "hide_icons": ID_HIDE_ICONS, "viz": ID_VIZ,
                 "autostart": ID_AUTOSTART, "exit": ID_EXIT, "taskmgr": ID_TASKMGR, "taskbar_settings": ID_TASKBAR_SETTINGS,
                 "style_base": ID_STYLE_BASE, "transparency_base": ID_TRANSPARENCY_BASE,
-                "widget_base": ID_WIDGET_BASE, "desk_screen_base": ID_DESK_SCREEN_BASE,
+                "desk_screen_base": ID_DESK_SCREEN_BASE,
             },
             "bar": {
                 "enabled": a.cfg.bar.enabled, "magnify": a.cfg.bar.magnify, "autohide": a.cfg.bar.autohide, "menubar": a.cfg.bar.menubar,
@@ -1293,7 +1350,7 @@ fn settings_state() -> Option<String> {
                 "secondary": a.cfg.wallpaper_secondary_animated, "multi": labels.len() > 1,
             },
             "desk": {
-                "boxes": a.cfg.desk.boxes, "hide_icons": a.cfg.desk.hide_icons, "viz": !a.cfg.desk.visualizer_off, "widgets": widgets,
+                "boxes": a.cfg.desk.boxes, "hide_icons": a.cfg.desk.hide_icons, "viz": !a.cfg.desk.visualizer_off, "widgets": widgets, "tab": crate::settings::take_tab(),
                 "monitor": a.cfg.desk.monitor, "monitors": labels,
             },
             "autostart": autostart,
@@ -1337,6 +1394,21 @@ fn settings_messages(host: HWND) {
             }
         } else if v.get("ready").is_some() {
             changed = true;
+        } else if widget_edit(&v) {
+            changed = true;
+        } else if v.get("reset").is_some() {
+            // Every part of MyDock reads its settings when it starts: save the defaults and
+            // start over, as an update does.
+            with_app(|a| {
+                a.cfg = a.cfg.defaults_keeping_content();
+                a.cfg.save();
+            });
+            if crate::update::relaunch() {
+                unsafe {
+                    let _ = DestroyWindow(host);
+                }
+                return;
+            }
         }
     }
     if changed && crate::settings::is_open() {
@@ -1509,18 +1581,14 @@ fn handle_command(hwnd: HWND, cmd: usize) {
                 a.sync_desk();
             });
         }
-        c if (ID_WIDGET_BASE..ID_WIDGET_BASE + crate::desk::WIDGETS.len()).contains(&c) => {
-            let id = crate::desk::WIDGETS[c - ID_WIDGET_BASE].0.to_string();
-            with_app(|a| {
-                let w = &mut a.cfg.desk.widgets;
-                if w.contains(&id) {
-                    w.retain(|x| *x != id);
-                } else {
-                    w.push(id);
-                }
-                a.cfg.save();
-                a.sync_desk();
-            });
+        c if (ID_ADD_WIDGET_BASE..ID_ADD_WIDGET_BASE + crate::desk::KINDS.len()).contains(&c) => {
+            let kind = crate::desk::KINDS[c - ID_ADD_WIDGET_BASE].0;
+            add_widget(kind);
+        }
+        ID_EDIT_WIDGETS => {
+            crate::settings::show_tab("widgets");
+            open_settings();
+            push_settings();
         }
         ID_ISLAND => {
             with_app(|a| {
@@ -1776,6 +1844,189 @@ fn on_update_checked(host: HWND, asked: bool) {
             }
         }
     }
+}
+
+/// The island's player watch saw a change: tell the desktop widgets (posted, as the island
+/// handles its messages while the app is borrowed).
+pub fn notify_media() {
+    unsafe {
+        let _ = PostMessageW(HOST.with(|h| h.get()), WM_DESK_MEDIA, WPARAM(0), LPARAM(0));
+    }
+}
+
+/// Add a widget of `kind` at its usual size, and show the desktop with it.
+/// A change made in the widget editor (Settings › Widgets). False if `v` is not one.
+fn widget_edit(v: &serde_json::Value) -> bool {
+    if let Some(kind) = v.get("wadd").and_then(|x| x.as_str()) {
+        if let Some((k, _)) = crate::desk::KINDS.iter().find(|(k, _)| *k == kind) {
+            add_widget(k);
+        }
+        return true;
+    }
+    let mut weather = false;
+    let handled = with_app(|a| {
+        a.pull_desk();
+        let d = &mut a.cfg.desk;
+        let id_of = |o: &serde_json::Value| o.get("id").and_then(|x| x.as_u64()).map(|x| x as u32);
+        if let Some(o) = v.get("wset") {
+            let Some(id) = id_of(o) else { return true };
+            let Some(w) = d.items.iter_mut().find(|w| w.id == id) else { return true };
+            let key = o.get("key").and_then(|x| x.as_str()).unwrap_or("");
+            let text = o.get("value").and_then(|x| x.as_str()).unwrap_or("").to_string();
+            match key {
+                "size" if crate::desk::SIZES.iter().any(|(k, _)| *k == text) => w.size = text,
+                "style" if crate::desk::STYLES.iter().any(|(k, _)| *k == text) => w.style = text,
+                "color" => w.color = o.get("value").and_then(|x| x.as_u64()).unwrap_or(0).min(crate::desk::COLORS.len() as u64 - 1) as u8,
+                "title" => w.title = text.chars().take(40).collect(),
+                "date" => w.date = text,
+                "text" => w.text = text.chars().take(2000).collect(),
+                _ => {}
+            }
+        } else if let Some(o) = v.get("wmove") {
+            let Some(id) = id_of(o) else { return true };
+            let dir = o.get("dir").and_then(|x| x.as_i64()).unwrap_or(0);
+            if let Some(k) = d.items.iter().position(|w| w.id == id) {
+                let to = (k as i64 + dir).clamp(0, d.items.len() as i64 - 1) as usize;
+                d.items.swap(k, to);
+            }
+        } else if let Some(id) = v.get("wdel").and_then(|x| x.as_u64()) {
+            d.items.retain(|w| w.id != id as u32);
+            d.positions.remove(&format!("w:{id}"));
+        } else if let Some(o) = v.get("wtask") {
+            let Some(id) = id_of(o) else { return true };
+            let Some(w) = d.items.iter_mut().find(|w| w.id == id) else { return true };
+            let index = o.get("index").and_then(|x| x.as_u64()).map(|x| x as usize);
+            let text: String = o.get("text").and_then(|x| x.as_str()).unwrap_or("").chars().take(80).collect();
+            match o.get("op").and_then(|x| x.as_str()) {
+                Some("add") if !text.trim().is_empty() && w.tasks.len() < 20 => w.tasks.push(crate::config::Task { text, done_on: String::new() }),
+                Some("del") => {
+                    if let Some(k) = index.filter(|&k| k < w.tasks.len()) {
+                        w.tasks.remove(k);
+                    }
+                }
+                Some("edit") => {
+                    if let Some(t) = index.and_then(|k| w.tasks.get_mut(k)) {
+                        t.text = text;
+                    }
+                }
+                _ => {}
+            }
+        } else if let Some(k) = v.get("wscale").and_then(|x| x.as_f64()) {
+            d.widget_scale = (k as f32).clamp(0.7, 1.5);
+        } else if let Some(city) = v.get("wcity").and_then(|x| x.as_str()) {
+            if city.trim() != d.weather_city.trim() {
+                d.weather_city = city.trim().to_string();
+                d.weather_place = None;
+                weather = true;
+            }
+        } else if let Some(o) = v.get("warrange") {
+            let corner = o.get("corner").and_then(|x| x.as_str()).unwrap_or("tr").to_string();
+            let cols = o.get("cols").and_then(|x| x.as_u64()).unwrap_or(2) as usize;
+            if let Some(desk) = &mut a.desk {
+                desk.arrange_widgets(&corner, cols);
+            }
+            a.save_desk();
+            return true;
+        } else {
+            return false;
+        }
+        a.cfg.save();
+        if let Some(desk) = &mut a.desk {
+            desk.cfg.weather_city = a.cfg.desk.weather_city.clone();
+            desk.cfg.weather_place = a.cfg.desk.weather_place.clone();
+            desk.cfg.positions = a.cfg.desk.positions.clone();
+            desk.set_widgets(a.cfg.desk.items.clone(), a.cfg.desk.widget_scale);
+        }
+        if !a.cfg.desk.any() {
+            a.sync_desk();
+        }
+        true
+    })
+    .unwrap_or(false);
+    if weather {
+        refresh_weather();
+    }
+    handled
+}
+
+/// Send the settings window its state now (when it is open).
+fn push_settings() {
+    if crate::settings::is_open() {
+        if let Some(state) = settings_state() {
+            crate::settings::push_state(&state);
+        }
+    }
+}
+
+fn add_widget(kind: &str) {
+    let size = match kind {
+        "calendar" => "large",
+        "system" | "music" | "weather" => "wide",
+        _ => "small",
+    };
+    with_app(|a| {
+        a.pull_desk();
+        a.cfg.desk.add_widget(kind, size);
+        a.cfg.save();
+        a.sync_desk();
+    });
+    refresh_weather();
+    if crate::settings::is_open() {
+        if let Some(state) = settings_state() {
+            crate::settings::push_state(&state);
+        }
+    }
+}
+
+/// Weather fetched off the UI thread: (weather, no place to ask for, the place found).
+static WEATHER: std::sync::Mutex<Option<(Option<crate::weather::Weather>, bool, Option<(f64, f64, String)>)>> = std::sync::Mutex::new(None);
+
+/// Fetch the weather for the desktop widgets (when one shows it): for the city set in the
+/// editor, else where Windows says this PC is.
+fn refresh_weather() {
+    let Some((wanted, city, place)) = with_app(|a| (a.desk.as_ref().is_some_and(|d| d.shows("weather")), a.cfg.desk.weather_city.clone(), a.cfg.desk.weather_place.clone())) else { return };
+    let host = HOST.with(|h| h.get()).0 as isize;
+    unsafe {
+        let _ = KillTimer(HWND(host as *mut _), TIMER_WEATHER);
+        if !wanted {
+            return;
+        }
+        SetTimer(HWND(host as *mut _), TIMER_WEATHER, 30 * 60 * 1000, None);
+    }
+    let lang = crate::i18n::tag().to_string();
+    std::thread::spawn(move || {
+        let found = if city.trim().is_empty() {
+            crate::weather::locate().map(|(la, lo)| (la, lo, String::new()))
+        } else {
+            place.clone().or_else(|| crate::weather::geocode(city.trim(), &lang))
+        };
+        let result = match &found {
+            Some((la, lo, name)) => (crate::weather::fetch(*la, *lo, name), false, (!city.trim().is_empty()).then(|| found.clone()).flatten()),
+            None => (None, true, None),
+        };
+        if let Ok(mut w) = WEATHER.lock() {
+            *w = Some(result);
+        }
+        unsafe {
+            let _ = PostMessageW(HWND(host as *mut _), WM_WEATHER, WPARAM(0), LPARAM(0));
+        }
+    });
+}
+
+fn on_weather() {
+    let Some((weather, missing, place)) = WEATHER.lock().ok().and_then(|mut w| w.take()) else { return };
+    with_app(|a| {
+        if place.is_some() && a.cfg.desk.weather_place != place {
+            a.cfg.desk.weather_place = place.clone();
+            if let Some(d) = &mut a.desk {
+                d.cfg.weather_place = place;
+            }
+            a.cfg.save();
+        }
+        if let Some(d) = &mut a.desk {
+            d.set_weather(weather, missing);
+        }
+    });
 }
 
 fn open_spotlight() {

@@ -1195,6 +1195,7 @@ impl Island {
                         SetTimer(self.hwnd, TIMER_IDLE, PAUSE_LINGER_MS + 50, None);
                     }
                     self.apply_media(comp, gfx);
+                    crate::app::notify_media();
                 }
                 WM_ISLAND_VOLUME => {
                     let level = wp.0 & 0xFFFF;

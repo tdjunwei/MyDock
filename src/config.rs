@@ -117,6 +117,27 @@ pub struct Config {
 }
 
 impl Config {
+    /// Every setting back to its default ("Reset to Defaults"), keeping what the user made
+    /// rather than chose: kept and recent apps, custom icons, the wallpaper, the desktop
+    /// boxes and widgets as laid out, and MyDock's own bookkeeping.
+    pub fn defaults_keeping_content(&self) -> Self {
+        let mut c = Self::default();
+        c.wallpaper = self.wallpaper.clone();
+        c.bar.pinned = self.bar.pinned.clone();
+        c.bar.pins_seeded = self.bar.pins_seeded;
+        c.bar.recent = self.bar.recent.clone();
+        c.bar.icons = self.bar.icons.clone();
+        c.desk.custom_boxes = self.desk.custom_boxes.clone();
+        c.desk.removed_boxes = self.desk.removed_boxes.clone();
+        c.desk.widgets = self.desk.widgets.clone();
+        c.desk.positions = self.desk.positions.clone();
+        c.desk.collapsed = self.desk.collapsed.clone();
+        c.start_pins_added = self.start_pins_added.clone();
+        c.start_pins_removed = self.start_pins_removed.clone();
+        c.taskbar_autohide_backup = self.taskbar_autohide_backup;
+        c
+    }
+
     fn path() -> Option<PathBuf> {
         std::env::var_os("APPDATA").map(|p| PathBuf::from(p).join("MyDock").join("config.json"))
     }
@@ -126,7 +147,7 @@ impl Config {
     pub fn load() -> Self {
         let Some(path) = Self::path() else { return Self::default() };
         let parse = |p: &Path| std::fs::read(p).ok().map(|b| serde_json::from_slice::<Self>(&b));
-        match parse(&path) {
+        let mut cfg = match parse(&path) {
             Some(Ok(cfg)) => cfg,
             // Unreadable (a save cut off by a crash or power loss before saves were atomic):
             // fall back to the copy kept from the save before.
@@ -135,7 +156,9 @@ impl Config {
                 _ => Self::default(),
             },
             None => Self { wallpaper: default_wallpaper(), ..Self::default() },
-        }
+        };
+        cfg.desk.migrate_widgets();
+        cfg
     }
 
     pub fn save(&self) {
@@ -194,8 +217,18 @@ pub struct DeskConfig {
     pub custom_boxes: Vec<CustomBox>,
     /// Built-in boxes the user removed (their names, "文档"…); their items go to "其他".
     pub removed_boxes: Vec<String>,
-    /// Enabled widgets: "clock", "calendar", "system".
+    /// Widgets of older versions ("clock", "calendar", "system"): moved into `items` at start.
     pub widgets: Vec<String>,
+    /// The desktop widgets, in order (see `Widget`).
+    pub items: Vec<Widget>,
+    /// Size of all widgets (1.0 = normal).
+    pub widget_scale: f32,
+    /// The next widget's id.
+    pub next_widget: u32,
+    /// Weather: the city typed in the editor ("" = where Windows says this PC is), and the
+    /// place last found for it (latitude, longitude, name).
+    pub weather_city: String,
+    pub weather_place: Option<(f64, f64, String)>,
     /// Card positions (screen pixels) by id ("box:文档", "clock"…).
     pub positions: std::collections::HashMap<String, [i32; 2]>,
     /// Collapsed boxes by id.
@@ -210,8 +243,74 @@ pub struct DeskConfig {
 
 impl DeskConfig {
     pub fn any(&self) -> bool {
-        self.boxes || self.hide_icons || !self.widgets.is_empty()
+        self.boxes || self.hide_icons || !self.items.is_empty()
     }
+
+    /// Bring widgets saved by older versions over (once): same kinds, same places.
+    pub fn migrate_widgets(&mut self) {
+        if self.widgets.is_empty() {
+            return;
+        }
+        for old in std::mem::take(&mut self.widgets) {
+            let (kind, size) = match old.as_str() {
+                "clock" => ("digital", "wide"),
+                "calendar" => ("calendar", "large"),
+                "system" => ("system", "wide"),
+                _ => continue,
+            };
+            let id = self.add_widget(kind, size);
+            if let Some(p) = self.positions.remove(&old) {
+                self.positions.insert(format!("w:{id}"), p);
+            }
+        }
+    }
+
+    /// Add a widget; its id.
+    pub fn add_widget(&mut self, kind: &str, size: &str) -> u32 {
+        self.next_widget = self.next_widget.max(self.items.iter().map(|w| w.id + 1).max().unwrap_or(1)).max(1);
+        let id = self.next_widget;
+        self.next_widget += 1;
+        self.items.push(Widget { id, kind: kind.into(), size: size.into(), ..Widget::default() });
+        id
+    }
+}
+
+/// One desktop widget.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Widget {
+    pub id: u32,
+    /// "analog", "digital", "date", "calendar", "battery", "system", "countdown", "music",
+    /// "ai", "notes", "tasks" or "weather".
+    pub kind: String,
+    /// "small", "wide" or "large".
+    pub size: String,
+    /// "glass", "tint" (glass washed with `color`) or "vivid" (a card in `color`).
+    pub style: String,
+    /// Index into the widget colours.
+    pub color: u8,
+    /// Countdown: what it counts to, and the day ("2026-12-25").
+    pub title: String,
+    pub date: String,
+    /// Notes: the text.
+    pub text: String,
+    /// Daily tasks: each task and the day it was last ticked ("" = not done).
+    pub tasks: Vec<Task>,
+}
+
+impl Default for Widget {
+    fn default() -> Self {
+        Self { id: 0, kind: "digital".into(), size: "small".into(), style: "glass".into(), color: 0, title: String::new(), date: String::new(), text: String::new(), tasks: Vec::new() }
+    }
+}
+
+/// A daily task.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Task {
+    pub text: String,
+    /// The day it was ticked ("2026-12-02"); it counts as done only on that day.
+    pub done_on: String,
 }
 
 /// A box the user made: its name and what was moved into it (desktop item keys).

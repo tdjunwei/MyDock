@@ -67,11 +67,14 @@ pub struct Item {
     /// A submenu still in its HMENU (menu, position in its parent): read when it opens, so
     /// shell menus ("Send to", ...) only fill what is looked at.
     native: Option<(isize, u32)>,
+    /// A switch row's refresh button left of the switch: the id it returns, and whether it
+    /// spins (work under way).
+    refresh: Option<(usize, bool)>,
 }
 
 impl Item {
     pub fn action(id: usize, text: impl Into<String>) -> Self {
-        Self { id, text: text.into(), keys: String::new(), kind: Kind::Action, enabled: true, checked: false, bold: false, native: None }
+        Self { id, text: text.into(), keys: String::new(), kind: Kind::Action, enabled: true, checked: false, bold: false, native: None, refresh: None }
     }
     pub fn separator() -> Self {
         Self { kind: Kind::Separator, enabled: false, ..Self::action(0, "") }
@@ -92,6 +95,12 @@ impl Item {
     pub fn sub(text: impl Into<String>, items: Vec<Item>) -> Self {
         Self { kind: Kind::Sub(items), ..Self::action(0, text) }
     }
+    /// A refresh button on a switch row (see `refresh`).
+    pub fn with_refresh(mut self, id: usize, spinning: bool) -> Self {
+        self.refresh = Some((id, spinning));
+        self
+    }
+
     pub fn keys(mut self, keys: impl Into<String>) -> Self {
         self.keys = keys.into();
         self
@@ -345,6 +354,8 @@ struct Level {
     switch_t: Option<(usize, f32)>,
     /// Gliding to a new size: (start, from, to, flipped switch (row, now on)).
     anim: Option<(std::time::Instant, RECT, RECT, Option<(usize, bool)>)>,
+    /// When the spinners started turning (their angle comes from the time since).
+    spin_start: std::time::Instant,
 }
 
 impl Level {
@@ -384,7 +395,7 @@ fn width_for(gfx: &Gfx, items: &[Item]) -> f32 {
         let need = match &it.kind {
             Kind::Separator => 0.0,
             Kind::Header => 14.0 + measure(&it.text, 11.5, DWRITE_FONT_WEIGHT_SEMI_BOLD) + 14.0,
-            Kind::Switch(_) => 14.0 + text + 20.0 + 40.0 + 12.0,
+            Kind::Switch(_) => 14.0 + text + 20.0 + 40.0 + 12.0 + if it.refresh.is_some() { 36.0 } else { 0.0 },
             Kind::Badge { .. } => 12.0 + 28.0 + 10.0 + text + 16.0 + 30.0,
             Kind::Sub(_) => left + text + 40.0,
             Kind::Action => left + text + if it.keys.is_empty() { 18.0 } else { 36.0 + measure(&it.keys, 13.0, DWRITE_FONT_WEIGHT_NORMAL) + 14.0 },
@@ -465,7 +476,7 @@ fn open_level(ctx: &Ctx, items: Vec<Item>, at: POINT, row: Option<RECT>, h: HAli
         Ok(hl)
     })()
     .ok();
-    let level = Level { popup, items, tops, rect, hover: None, highlight, parent_row, switch_t: None, anim: None };
+    let level = Level { popup, items, tops, rect, hover: None, highlight, parent_row, switch_t: None, anim: None, spin_start: std::time::Instant::now() };
     draw(ctx, &level);
     // Entrance: a quick fade and a short slide away from where it opened.
     {
@@ -509,6 +520,12 @@ fn draw(ctx: &Ctx, level: &Level) {
     let arrow = glyph(10.0, DWRITE_TEXT_ALIGNMENT_CENTER);
     let badge_glyph = glyph(14.0, DWRITE_TEXT_ALIGNMENT_CENTER);
     let trailing = glyph(12.0, DWRITE_TEXT_ALIGNMENT_CENTER);
+    let spin_glyph = gfx.text_format(ICONS, 13.0 * s, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_CENTER, false).map(|f| {
+        unsafe {
+            let _ = f.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+        }
+        f
+    });
     let left = text_left(&level.items) * s;
     let _ = level.popup.redraw(|dc| unsafe {
         dc.Clear(None);
@@ -536,7 +553,24 @@ fn draw(ctx: &Ctx, level: &Level) {
                     text(&it.text, &head, D2D_RECT_F { left: 14.0 * s, top: top + 4.0 * s, right: w - 12.0 * s, bottom: top + h }, ink(0.5));
                 }
                 Kind::Switch(on) => {
-                    text(&it.text, &bold, D2D_RECT_F { left: 14.0 * s, right: w - 60.0 * s, ..row }, ink(0.95));
+                    let room = if it.refresh.is_some() { 96.0 } else { 60.0 };
+                    text(&it.text, &bold, D2D_RECT_F { left: 14.0 * s, right: w - room * s, ..row }, ink(0.95));
+                    if let Some((_, spinning)) = it.refresh {
+                        // Refresh: a circular arrow, turning while the work runs.
+                        let r = refresh_rect(w, top, h, s);
+                        let (cx, cy) = ((r.left + r.right) / 2.0, (r.top + r.bottom) / 2.0);
+                        let before = {
+                            let mut m = windows::Foundation::Numerics::Matrix3x2::default();
+                            dc.GetTransform(&mut m);
+                            m
+                        };
+                        if spinning {
+                            let deg = (level.spin_start.elapsed().as_secs_f32() * 360.0) % 360.0;
+                            dc.SetTransform(&(windows::Foundation::Numerics::Matrix3x2::rotation(deg, cx, cy) * before));
+                        }
+                        text("\u{E72C}", &spin_glyph, r, ink(if spinning { 0.95 } else { 0.7 }));
+                        dc.SetTransform(&before);
+                    }
                     // The switch: a pill, accent-filled when on, with a white knob.
                     let (sw, sh) = (38.0 * s, 22.0 * s);
                     let r = D2D_RECT_F { left: w - 14.0 * s - sw, top: top + (h - sh) / 2.0, right: w - 14.0 * s, bottom: top + (h + sh) / 2.0 };
@@ -630,6 +664,31 @@ fn set_hover(level: &mut Level, k: Option<usize>) {
 }
 
 /// Screen rectangle of row `k` of a level.
+/// Where a switch row's refresh button sits (popup pixels): just left of the switch.
+fn refresh_rect(w: f32, top: f32, h: f32, s: f32) -> D2D_RECT_F {
+    let right = w - 14.0 * s - 38.0 * s - 6.0 * s;
+    D2D_RECT_F { left: right - 28.0 * s, top: top + (h - 28.0 * s) / 2.0, right, bottom: top + (h + 28.0 * s) / 2.0 }
+}
+
+/// The id a click at `pt` on row `k` chooses: a refresh button's own, else the row's.
+fn picked_id(level: &Level, k: usize, pt: POINT) -> usize {
+    let it = &level.items[k];
+    if let Some((id, _)) = it.refresh {
+        let s = level.popup.s;
+        let r = refresh_rect(level.popup.w, level.tops[k], it.height() * s, s);
+        let x = (pt.x - level.rect.left) as f32;
+        if x >= r.left - 4.0 * s && x < r.right + 4.0 * s {
+            return id;
+        }
+    }
+    it.id
+}
+
+/// Something on the level is spinning (it needs redrawing every frame meanwhile).
+fn spinning(level: &Level) -> bool {
+    level.items.iter().any(|it| it.refresh.is_some_and(|(_, s)| s))
+}
+
 fn row_rect(level: &Level, k: usize) -> RECT {
     let top = level.rect.top + level.tops[k] as i32;
     RECT { left: level.rect.left, top, right: level.rect.right, bottom: top + (level.items[k].height() * level.popup.s) as i32 }
@@ -739,10 +798,20 @@ fn modal(ctx: &Ctx, owner: HWND, first: Level, (at, ha, va): (POINT, HAlign, VAl
     const TICK: usize = 0x4D4E;
     // Frames of a glide (see `relayout`).
     const ANIM: usize = 0x4D4F;
+    // Frames of a turning refresh button (only while one turns).
+    const SPIN: usize = 0x4D50;
+    let spin_timer = |levels: &[Level]| unsafe {
+        if spinning(&levels[0]) {
+            SetTimer(capture, SPIN, 33, None);
+        } else {
+            let _ = KillTimer(capture, SPIN);
+        }
+    };
     unsafe {
         let _ = SetCapture(capture);
         SetTimer(capture, TICK, 100, None);
     }
+    spin_timer(&levels);
     let cursor = || {
         let mut p = POINT::default();
         unsafe {
@@ -794,6 +863,7 @@ fn modal(ctx: &Ctx, owner: HWND, first: Level, (at, ha, va): (POINT, HAlign, VAl
                     SetTimer(capture, ANIM, 15, None);
                 }
             }
+            spin_timer(&levels);
             if let Some((l, k)) = hit(&levels, cursor()) {
                 hover(&mut levels, l, k);
             }
@@ -816,6 +886,12 @@ fn modal(ctx: &Ctx, owner: HWND, first: Level, (at, ha, va): (POINT, HAlign, VAl
                     unsafe {
                         let _ = KillTimer(capture, ANIM);
                     }
+                }
+                continue;
+            }
+            WM_TIMER if msg.hwnd == capture && msg.wParam.0 == SPIN => {
+                if levels[0].anim.is_none() {
+                    draw(ctx, &levels[0]);
                 }
                 continue;
             }
@@ -862,7 +938,7 @@ fn modal(ctx: &Ctx, owner: HWND, first: Level, (at, ha, va): (POINT, HAlign, VAl
                         if opened.elapsed().as_millis() < 250 {
                             continue;
                         }
-                        let id = levels[l].items[k].id;
+                        let id = picked_id(&levels[l], k, p);
                         match on_pick(id) {
                             // Stays open, showing the new state.
                             Some(new) => {
@@ -871,6 +947,7 @@ fn modal(ctx: &Ctx, owner: HWND, first: Level, (at, ha, va): (POINT, HAlign, VAl
                                         SetTimer(capture, ANIM, 15, None);
                                     }
                                 }
+                                spin_timer(&levels);
                                 if let Some((l, k)) = hit(&levels, cursor()) {
                                     hover(&mut levels, l, k);
                                 }
@@ -963,12 +1040,14 @@ fn modal(ctx: &Ctx, owner: HWND, first: Level, (at, ha, va): (POINT, HAlign, VAl
             WM_KEYUP | WM_SYSKEYUP | WM_CHAR | WM_SYSCHAR if ours => continue,
             _ => {}
         }
+        crate::hang::dispatching(&msg);
         unsafe {
             let _ = TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }
     }
     unsafe {
+        let _ = KillTimer(capture, SPIN);
         let _ = KillTimer(capture, TICK);
         let _ = KillTimer(capture, ANIM);
         let _ = ReleaseCapture();
@@ -1210,6 +1289,7 @@ fn ask(ctx: &Ctx, title: &str, initial: &str) -> Option<String> {
             WM_LBUTTONDOWN | WM_LBUTTONDBLCLK | WM_MOUSEMOVE if mine => continue,
             _ => {}
         }
+        crate::hang::dispatching(&msg);
         unsafe {
             let _ = TranslateMessage(&msg);
             DispatchMessageW(&msg);
