@@ -50,6 +50,22 @@ pub struct Calendar {
     slide: std::cell::Cell<(f32, f32)>,
     /// A slide under way: (start, direction); stepped by `tick`.
     anim: Option<(std::time::Instant, i32)>,
+    /// Christmas theme: count down to the 25th and mark it.
+    pub christmas: bool,
+}
+
+/// Days from `today` to the next Christmas Day (0 on the day).
+fn days_to_christmas(today: (i32, u32, u32)) -> i32 {
+    let ordinal = |y: i32, m: u32, d: u32| (1..m).map(|k| days_in(y, k) as i32).sum::<i32>() + d as i32;
+    let (y, m, d) = today;
+    let now = ordinal(y, m, d);
+    let this = ordinal(y, 12, 25);
+    if now <= this {
+        this - now
+    } else {
+        // After the 25th: to next year's (the rest of this year, then next year's day).
+        (ordinal(y, 12, 31) - now) + ordinal(y + 1, 12, 25)
+    }
 }
 
 /// Popup rectangle hanging below `anchor` (the clock's bottom center), kept on its screen.
@@ -88,7 +104,7 @@ impl Calendar {
     pub fn new(popup: Popup) -> Self {
         let st = unsafe { GetLocalTime() };
         let today = (st.wYear as i32, st.wMonth as u32, st.wDay as u32);
-        Self { popup, year: today.0, month: today.1, today, hover: None, dir: 0, slide: std::cell::Cell::new((0.0, 1.0)), anim: None }
+        Self { popup, year: today.0, month: today.1, today, hover: None, dir: 0, slide: std::cell::Cell::new((0.0, 1.0)), anim: None, christmas: false }
     }
 
     fn spot_rect(&self, spot: Spot) -> D2D_RECT_F {
@@ -202,6 +218,11 @@ impl Calendar {
         let month_title = crate::i18n::month_title(year as u16, month as u16);
         let heads = crate::i18n::weekday_heads();
         let rows = [crate::i18n::tr("通知中心"), crate::i18n::tr("日期和时间设置…")];
+        let christmas = self.christmas;
+        let countdown = match days_to_christmas(today) {
+            0 => crate::i18n::tr("圣诞快乐！").to_string(),
+            n => crate::i18n::fill(crate::i18n::tr("距圣诞节 {} 天"), &[&n]),
+        };
         let (dx, fade) = self.slide.get();
         let _ = self.popup.redraw(|dc| unsafe {
             dc.Clear(None);
@@ -226,7 +247,16 @@ impl Calendar {
                     Spot::Title => text(&month_title, &title, D2D_RECT_F { left: r.left + 4.0 * s + dx * 0.5, right: r.right + dx * 0.5, ..*r }, 0.95 * fade),
                     Spot::Prev => text("\u{E76B}", &icons, *r, 0.85),
                     Spot::Next => text("\u{E76C}", &icons, *r, 0.85),
-                    Spot::Notifications => text(rows[0], &row, D2D_RECT_F { left: r.left + 10.0 * s, ..*r }, 0.9),
+                    Spot::Notifications => {
+                        text(rows[0], &row, D2D_RECT_F { left: r.left + 10.0 * s, ..*r }, 0.9);
+                        if christmas {
+                            if let (Some(f), Ok(b)) = (fmt(UI_FONT, 12.5, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_TRAILING), dc.CreateSolidColorBrush(&D2D1_COLOR_F { r: 0.35, g: 0.88, b: 0.52, a: 1.0 }, None)) {
+                                let _ = f.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+                                let t: Vec<u16> = countdown.encode_utf16().collect();
+                                dc.DrawText(&t, &f, &D2D_RECT_F { right: r.right - 10.0 * s, ..*r }, &b, D2D1_DRAW_TEXT_OPTIONS_CLIP, DWRITE_MEASURING_MODE_NATURAL);
+                            }
+                        }
+                    }
                     Spot::DateSettings => text(rows[1], &row, D2D_RECT_F { left: r.left + 10.0 * s, ..*r }, 0.9),
                 }
             }
@@ -262,6 +292,13 @@ impl Calendar {
                         dc.FillEllipse(&D2D1_ELLIPSE { point: windows::Win32::Graphics::Direct2D::Common::D2D_POINT_2F { x: cx, y: cy }, radiusX: rad, radiusY: rad }, &red);
                     }
                 }
+                // Christmas Day: a green ring round it.
+                if christmas && inside && month == 12 && day == 25 && !is_today {
+                    if let Ok(green) = dc.CreateSolidColorBrush(&D2D1_COLOR_F { r: 0.30, g: 0.85, b: 0.48, a: fade }, None) {
+                        let c = windows::Win32::Graphics::Direct2D::Common::D2D_POINT_2F { x: (rect.left + rect.right) / 2.0, y: (rect.top + rect.bottom) / 2.0 };
+                        dc.DrawEllipse(&D2D1_ELLIPSE { point: c, radiusX: 13.0 * s, radiusY: 13.0 * s }, &green, 1.8 * s, None);
+                    }
+                }
                 let weekend = c == 0 || c == 6;
                 let alpha = if !inside { 0.25 } else if is_today { 1.0 } else if weekend { 0.6 } else { 0.92 };
                 text(&day.to_string(), &center, rect, alpha * fade);
@@ -278,6 +315,14 @@ impl Calendar {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn christmas_countdown() {
+        assert_eq!(days_to_christmas((2026, 12, 2)), 23);
+        assert_eq!(days_to_christmas((2026, 12, 25)), 0);
+        assert_eq!(days_to_christmas((2026, 12, 26)), 364);
+        assert_eq!(days_to_christmas((2027, 12, 26)), 365);
+    }
 
     #[test]
     fn weekdays() {

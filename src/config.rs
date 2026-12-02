@@ -56,6 +56,11 @@ pub struct BarConfig {
     pub group_apps: bool,
     /// Resting on an app with several windows fans out pictures of them above its icon.
     pub window_fan: bool,
+    /// A tile on the dock with the batteries of wireless mice, keyboards, headsets, pads.
+    pub device_batteries: bool,
+    /// Christmas theme: "" = through December, "on" or "off"; and its snow turned off.
+    pub christmas: String,
+    pub christmas_snow_off: bool,
 }
 
 /// An app kept in the dock.
@@ -92,6 +97,9 @@ impl Default for BarConfig {
             spotlight: true,
             group_apps: true,
             window_fan: true,
+            device_batteries: true,
+            christmas: String::new(),
+            christmas_snow_off: false,
         }
     }
 }
@@ -119,7 +127,8 @@ pub struct Config {
 impl Config {
     /// Every setting back to its default ("Reset to Defaults"), keeping what the user made
     /// rather than chose: kept and recent apps, custom icons, the wallpaper, the desktop
-    /// boxes and widgets as laid out, and MyDock's own bookkeeping.
+    /// boxes and widgets as laid out (with their notes, tasks and weather city), and
+    /// MyDock's own bookkeeping.
     pub fn defaults_keeping_content(&self) -> Self {
         let mut c = Self::default();
         c.wallpaper = self.wallpaper.clone();
@@ -129,7 +138,11 @@ impl Config {
         c.bar.icons = self.bar.icons.clone();
         c.desk.custom_boxes = self.desk.custom_boxes.clone();
         c.desk.removed_boxes = self.desk.removed_boxes.clone();
-        c.desk.widgets = self.desk.widgets.clone();
+        c.desk.items = self.desk.items.clone();
+        c.desk.next_widget = self.desk.next_widget;
+        c.desk.widget_scale = self.desk.widget_scale;
+        c.desk.weather_city = self.desk.weather_city.clone();
+        c.desk.weather_place = self.desk.weather_place.clone();
         c.desk.positions = self.desk.positions.clone();
         c.desk.collapsed = self.desk.collapsed.clone();
         c.start_pins_added = self.start_pins_added.clone();
@@ -341,6 +354,22 @@ impl Default for IslandConfig {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn reset_keeps_widgets_and_apps() {
+        let mut cfg = super::Config::default();
+        cfg.desk.add_widget("notes", "small");
+        cfg.desk.items[0].text = "milk".into();
+        cfg.desk.weather_city = "Taipei".into();
+        cfg.bar.magnify = false;
+        cfg.bar.pinned.push(super::DockPin { id: "a".into(), launch: "b".into(), name: "c".into() });
+        let reset = cfg.defaults_keeping_content();
+        assert_eq!(reset.desk.items.len(), 1);
+        assert_eq!(reset.desk.items[0].text, "milk");
+        assert_eq!(reset.desk.weather_city, "Taipei");
+        assert_eq!(reset.bar.pinned.len(), 1);
+        assert!(reset.bar.magnify);
+    }
+
     #[test]
     fn write_atomic_keeps_previous_copy() {
         let dir = std::env::temp_dir().join(format!("mydock-atomic-{}", std::process::id()));

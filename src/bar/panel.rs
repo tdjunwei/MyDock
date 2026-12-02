@@ -130,7 +130,13 @@ pub struct Panel {
     look: crate::comp::Look,
     /// Dock icons (keyed by window) whose windows are all minimized: no running dot.
     pub minimized: std::collections::HashSet<isize>,
+    /// Christmas: running dots are fairy lights, and snow lies on the capsule.
+    lights: bool,
+    pub snowcap: Option<super::snowcap::SnowCap>,
 }
+
+/// Fairy light colours: red, green, gold.
+const LIGHTS: [(u8, u8, u8); 3] = [(255, 70, 70), (60, 220, 110), (255, 200, 60)];
 
 fn appbar_data(hwnd: HWND) -> APPBARDATA {
     APPBARDATA { cbSize: std::mem::size_of::<APPBARDATA>() as u32, hWnd: hwnd, ..Default::default() }
@@ -312,6 +318,8 @@ impl Panel {
                 floating: false,
                 look: settings.look(),
                 minimized: Default::default(),
+                lights: false,
+                snowcap: None,
             };
             if panel.tucked {
                 let y = panel.hidden_offset();
@@ -359,7 +367,7 @@ impl Panel {
     /// Running dots read the glass right beside them: dark on light glass (a white window
     /// behind the dock), light on dark glass. One thin strip of the screen is read per call.
     pub fn update_dot_colors(&mut self, comp: &Comp) {
-        if self.tucked || !unsafe { IsWindowVisible(self.hwnd).as_bool() } {
+        if self.lights || self.tucked || !unsafe { IsWindowVisible(self.hwnd).as_bool() } {
             return;
         }
         let shown: Vec<(usize, f32, f32, f32, f32)> = self
@@ -523,6 +531,67 @@ impl Panel {
         }
     }
 
+    /// Christmas on or off: fairy-light dots, and (with `snow`) snow along the capsule.
+    pub fn set_christmas(&mut self, comp: &Comp, lights: bool, snow: bool) {
+        if lights != self.lights {
+            self.lights = lights;
+            let light = self.dot_color();
+            for (k, item) in self.items.iter_mut().enumerate() {
+                if lights {
+                    light_up(comp, &item.dot, k, self.s);
+                } else {
+                    if let Ok(brush) = item.dot.Brush().and_then(|b| b.cast::<CompositionColorBrush>()) {
+                        let _ = brush.SetColor(light);
+                    }
+                    let _ = item.dot.SetShadow(None::<&CompositionShadow>);
+                    item.dark_dot = false;
+                }
+            }
+        }
+        let children = self.root.Children();
+        if let Some(old) = self.snowcap.take() {
+            if let Ok(ch) = &children {
+                let _ = ch.Remove(&old.sprite);
+                let _ = ch.Remove(&old.bits);
+            }
+        }
+        if !(lights && snow) {
+            return;
+        }
+        let (cap_top, _) = capsule_band(self.extra, self.bar_h, self.s);
+        let width = self.row_width() + 12.0 * self.s;
+        let left = ((self.w - width) / 2.0).round();
+        let built = (|| -> Result<super::snowcap::SnowCap> {
+            let falling = comp.compositor.CreateContainerVisual()?;
+            let (_, cap_h) = capsule_band(self.extra, self.bar_h, self.s);
+            let cap = super::snowcap::SnowCap::new(comp, width, cap_h * 0.36, self.s, falling.clone())?;
+            let ch = self.root.Children()?;
+            // Just above the glass: the icons stand in front of the snow.
+            ch.InsertAbove(&cap.sprite, &self.dock_glass.root)?;
+            ch.InsertAtTop(&falling)?;
+            Ok(cap)
+        })();
+        if let Ok(cap) = built {
+            cap.place(left, cap_top);
+            self.snowcap = Some(cap);
+        }
+    }
+
+    /// The pointer is at `x` (window pixels; None = gone): plough the snow. True when the snow
+    /// changed (keep calling `snow_step` from a timer until it returns false).
+    pub fn plough(&mut self, comp: &Comp, x: Option<f32>) -> bool {
+        let width = self.row_width() + 12.0 * self.s;
+        let left = ((self.w - width) / 2.0).round();
+        match &mut self.snowcap {
+            Some(cap) => cap.plough(comp, x.map(|x| x - left).filter(|x| *x >= -8.0 * self.s && *x <= width + 8.0 * self.s)),
+            None => false,
+        }
+    }
+
+    pub fn snow_step(&mut self, comp: &Comp) -> bool {
+        self.snowcap.as_mut().is_some_and(|c| c.step(comp))
+    }
+
     /// How far down the dock slides to be out of sight (autohide).
     fn hidden_offset(&self) -> f32 {
         let (cap_top, _) = capsule_band(self.extra, self.bar_h, self.s);
@@ -593,6 +662,9 @@ impl Panel {
             visual.SetCenterPoint(v3(icon / 2.0, icon, 0.0))?; // grow upward from the bottom
             let _ = comp.icon_shadow(&visual, self.s);
             let dot = comp.sprite_with_color(dot_color)?;
+            if self.lights {
+                light_up(comp, &dot, self.items.len(), self.s);
+            }
             let d = (4.0 * self.s).round();
             dot.SetSize(v2(d, d))?;
             comp.round_clip(&dot.cast()?, d / 2.0)?;
@@ -609,9 +681,9 @@ impl Panel {
             }
         }
         // Dividers: before the recent apps, and before the Downloads / Trash.
-        let side = |h: &Hit| matches!(h, Hit::Recent(_) | Hit::Downloads | Hit::Trash(_));
+        let side = |h: &Hit| matches!(h, Hit::Recent(_) | Hit::Batteries | Hit::Downloads | Hit::Trash(_));
         self.breaks = (1..hits.len())
-            .filter(|&k| (side(&hits[k]) && !side(&hits[k - 1])) || (matches!(hits[k], Hit::Downloads | Hit::Trash(_)) && matches!(hits[k - 1], Hit::Recent(_))))
+            .filter(|&k| (side(&hits[k]) && !side(&hits[k - 1])) || (matches!(hits[k], Hit::Batteries | Hit::Downloads | Hit::Trash(_)) && matches!(hits[k - 1], Hit::Recent(_))))
             .collect();
         while self.dividers.len() < self.breaks.len() {
             let line = comp.sprite_with_color(color(90, 255, 255, 255))?;
@@ -723,7 +795,15 @@ impl Panel {
         let (cap_top, cap_h) = capsule_band(self.extra, self.bar_h, self.s);
         let width = self.row_width() + 12.0 * self.s;
         self.dock_glass.set_size(comp, width, cap_h)?;
-        self.dock_glass.root.SetOffset(v3(((self.w - width) / 2.0).round(), cap_top, 0.0))?;
+        let left = ((self.w - width) / 2.0).round();
+        self.dock_glass.root.SetOffset(v3(left, cap_top, 0.0))?;
+        if self.snowcap.as_ref().is_some_and(|c| (c.width() - width).abs() > 0.5) {
+            // A new width: fresh snow.
+            self.set_christmas(comp, self.lights, true);
+        }
+        if let Some(c) = &self.snowcap {
+            c.place(left, cap_top);
+        }
         if self.floating {
             // The window region hugs the capsule.
             let expanded = self.expanded;
@@ -930,6 +1010,14 @@ impl Panel {
     }
 
     /// Where the icon showing `hit` is on screen right now (magnified or not).
+    /// Just above the icon showing `hit` (screen pixels), for a menu that opens upwards.
+    pub fn anchor_above(&self, hit: Hit) -> POINT {
+        match self.icon_screen_rect(hit) {
+            Some(r) => POINT { x: (r.left + r.right) / 2, y: r.top - (6.0 * self.s) as i32 },
+            None => self.anchor(self.w / 2.0),
+        }
+    }
+
     pub fn icon_screen_rect(&self, hit: Hit) -> Option<RECT> {
         let item = self.items.iter().find(|it| it.hit == hit)?;
         let (o, size, sc) = (item.visual.Offset().ok()?, item.visual.Size().ok()?, item.visual.Scale().ok()?);
@@ -1014,6 +1102,20 @@ fn short_date(st: &SYSTEMTIME) -> Vec<u16> {
 }
 
 /// Centered text format in the system UI font.
+/// Make a running dot a fairy light: the k-th colour, glowing.
+fn light_up(comp: &Comp, dot: &SpriteVisual, k: usize, s: f32) {
+    let (r, g, b) = LIGHTS[k % LIGHTS.len()];
+    if let Ok(brush) = dot.Brush().and_then(|x| x.cast::<CompositionColorBrush>()) {
+        let _ = brush.SetColor(color(255, r, g, b));
+    }
+    if let Ok(glow) = comp.compositor.CreateDropShadow() {
+        let _ = glow.SetColor(color(255, r, g, b));
+        let _ = glow.SetBlurRadius(7.0 * s);
+        let _ = glow.SetOpacity(0.95);
+        let _ = dot.SetShadow(&glow);
+    }
+}
+
 pub fn text_format(gfx: &Gfx, size: f32, weight: DWRITE_FONT_WEIGHT) -> Option<IDWriteTextFormat> {
     unsafe {
         let f = gfx

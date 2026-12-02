@@ -210,7 +210,7 @@
   <a data-tab="island"><span class="ico">&#xE8D6;</span>灵动岛</a>
   <a data-tab="wall"><span class="ico">&#xE91B;</span>壁纸</a>
   <a data-tab="desk"><span class="ico">&#xE8A9;</span>桌面</a>
-  <a data-tab="widgets"><span class="ico">&#xECA5;</span>小组件</a>
+  <a data-tab="widgets"><span class="ico">&#xE734;</span>小组件</a>
   <a data-tab="general"><span class="ico">&#xE713;</span>通用</a>
 </nav>
 <main>
@@ -230,6 +230,8 @@
         <label class="sw"><input type="checkbox" data-bind="bar.group_apps" data-id="group_apps"><i></i></label></div>
       <div class="row" data-needs="bar.group_apps"><div class="txt"><div class="t">悬停时扇形展开窗口</div><div class="d">鼠标停在有多个窗口的应用上，它的窗口像一手扑克牌一样在图标上方展开，点一张切换过去</div></div>
         <label class="sw"><input type="checkbox" data-bind="bar.window_fan" data-id="window_fan"><i></i></label></div>
+      <div class="row" data-needs="bar.enabled"><div class="txt"><div class="t">程序坞显示无线设备电量</div><div class="d">无线鼠标、键盘、耳机和手柄的电量显示在下载堆栈前面，点一下查看每个设备（蓝牙、罗技、Xbox 手柄等）</div></div>
+        <label class="sw"><input type="checkbox" data-bind="bar.device_batteries" data-id="device_batteries"><i></i></label></div>
     </div>
     <h2>快捷键</h2>
     <div class="group">
@@ -332,6 +334,10 @@
         <select id="language"></select></div>
       <div class="row"><div class="txt"><div class="t">开机自动启动</div><div class="d">登录 Windows 时自动运行 MyDock</div></div>
         <label class="sw"><input type="checkbox" data-bind="autostart" data-id="autostart"><i></i></label></div>
+      <div class="row"><div class="txt"><div class="t">圣诞主题</div><div class="d">菜单栏飘雪、程序坞上的积雪（鼠标划过会被铲开）、彩灯运行指示点，日历里倒数到圣诞节</div></div>
+        <select id="christmas"><option value="auto">十二月自动开启</option><option value="on">开</option><option value="off">关</option></select></div>
+      <div class="row" id="snowRow"><div class="txt"><div class="t">飘雪和积雪</div><div class="d">圣诞主题开启时，菜单栏飘雪、程序坞顶上积雪（Windows 关闭了动画效果时不显示）</div></div>
+        <label class="sw"><input type="checkbox" data-bind="bar.christmas_snow" data-id="christmas_snow"><i></i></label></div>
       <div class="row"><div class="txt"><div class="t">恢复默认设置</div><div class="d">所有设置回到初始状态，MyDock 随后重新启动。保留在程序坞的应用、自定义图标、壁纸和桌面布局不变</div></div>
         <button class="danger" id="resetBtn">恢复默认</button></div>
     </div>
@@ -392,6 +398,7 @@
   document.getElementById('musicApp').addEventListener('change', e => send({ music_app: e.target.value }));
   document.getElementById('deskMonitor').addEventListener('change', e => send({ id: S.ids.desk_screen_base + Number(e.target.value) }));
   document.getElementById('language').addEventListener('change', e => send({ language: e.target.value }));
+  document.getElementById('christmas').addEventListener('change', e => send({ christmas: e.target.value }));
   document.getElementById('github').addEventListener('click', () => send({ open: 'github' }));
   // Reset to Defaults: the first click asks, a second one within 3 s does it.
   let resetArmed = null;
@@ -458,7 +465,14 @@
       head.appendChild(el('div', 'wname', name(w.kind)));
       head.appendChild(select(W.sizes, w.size, v => send({ wset: { id: w.id, key: 'size', value: v } })));
       head.appendChild(select(W.styles, w.style, v => send({ wset: { id: w.id, key: 'style', value: v } })));
+      head.appendChild(btn('', T('上移'), () => send({ wmove: { id: w.id, dir: -1 } }), i === 0));
+      head.appendChild(btn('', T('下移'), () => send({ wmove: { id: w.id, dir: 1 } }), i === W.items.length - 1));
+      head.appendChild(btn('', T('移除'), () => send({ wdel: w.id })));
+      card.appendChild(head);
+      // Its colour, on a row of its own (tinted glass and vivid only).
       if (w.style !== 'glass') {
+        const row = el('div', 'row');
+        row.appendChild(el('div', 'txt d', T('颜色')));
         const sw = el('div', 'swatches');
         W.colors.forEach((c, k) => {
           const d = el('div', 'swatch' + (k === w.color ? ' on' : ''));
@@ -466,12 +480,9 @@
           d.addEventListener('click', () => send({ wset: { id: w.id, key: 'color', value: k } }));
           sw.appendChild(d);
         });
-        head.appendChild(sw);
+        row.appendChild(sw);
+        card.appendChild(row);
       }
-      head.appendChild(btn('', T('上移'), () => send({ wmove: { id: w.id, dir: -1 } }), i === 0));
-      head.appendChild(btn('', T('下移'), () => send({ wmove: { id: w.id, dir: 1 } }), i === W.items.length - 1));
-      head.appendChild(btn('', T('移除'), () => send({ wdel: w.id })));
-      card.appendChild(head);
       const extra = el('div', 'row');
       if (w.kind === 'countdown') {
         const t = el('input', 'field'); t.placeholder = T('倒计时的名字'); t.value = w.title;
@@ -579,6 +590,8 @@
     dm.innerHTML = S.desk.monitors.map((m, i) => `<option value="${i}">${m}</option>`).join('');
     dm.value = String(S.desk.monitor);
     document.getElementById('monitorRow').classList.toggle('disabled', S.desk.monitors.length < 2);
+    document.getElementById('christmas').value = S.bar.christmas;
+    document.getElementById('snowRow').classList.toggle('disabled', S.bar.christmas === 'off');
     renderWidgets(S.desk.widgets);
     showTab(S.desk.tab);
   }

@@ -3,6 +3,9 @@
 //! GPU-animated macOS-style magnification). Work happens only on events: window list /
 //! focus changes, mouse movement over the bar and a once-a-minute clock tick.
 
+pub mod batteries;
+mod snow;
+mod snowcap;
 mod fan;
 mod ime;
 mod jumplist;
@@ -67,6 +70,11 @@ const TIMER_FAN: usize = 10;
 const TIMER_FAN_WATCH: usize = 11;
 /// The fan has folded away: drop its window.
 const TIMER_FAN_GONE: usize = 12;
+/// Christmas: the dock's snow settling after the pointer ploughed it.
+const TIMER_SNOWCAP: usize = 13;
+/// Resting on the battery tile: show its hover card; and drop a faded one.
+const TIMER_BATTERY_TIP: usize = 14;
+const TIMER_BATTERY_TIP_GONE: usize = 15;
 /// How many recently quit apps the dock shows.
 const RECENTS: usize = 3;
 /// Icon surfaces are rendered once at this size; plenty for 36 DIP × 150% DPI × 1.8 zoom.
@@ -80,6 +88,8 @@ pub enum Hit {
     Pin(u64),
     /// A recently quit app (after the divider; key from its id).
     Recent(u64),
+    /// Wireless devices' batteries.
+    Batteries,
     /// The Downloads stack.
     Downloads,
     /// The Trash (whether it holds anything: its icon differs).
@@ -111,6 +121,8 @@ pub enum BarResult {
     PinsChanged,
     /// Click on the Downloads stack: its menu (outside the app-state borrow).
     DownloadsMenu,
+    /// The wireless battery tile was clicked: its menu above this point.
+    BatteriesMenu(POINT),
     /// Right-click on the Trash.
     TrashMenu,
     /// A menu of the menu bar (logo, app, File…) at this screen point, for the app window in
@@ -154,9 +166,23 @@ pub struct Settings {
     pub group_apps: bool,
     /// Window fan on hover (see `BarConfig::window_fan`).
     pub window_fan: bool,
+    /// The wireless battery tile (see `BarConfig::device_batteries`).
+    pub device_batteries: bool,
+    /// Christmas theme: 0 = in December, 1 = on, 2 = off; and snow (menu bar and dock).
+    pub christmas: u8,
+    pub snow: bool,
 }
 
 impl Settings {
+    /// The Christmas theme shows now (set on, or "December" and it is December).
+    pub fn christmas_now(&self) -> bool {
+        match self.christmas {
+            1 => true,
+            2 => false,
+            _ => unsafe { windows::Win32::System::SystemInformation::GetLocalTime() }.wMonth == 12,
+        }
+    }
+
     pub fn look(&self) -> crate::comp::Look {
         crate::comp::Look { style: self.style, transparency: self.transparency }
     }
@@ -173,6 +199,13 @@ impl From<&BarConfig> for Settings {
             menubar: c.menubar,
             group_apps: c.group_apps,
             window_fan: c.window_fan,
+            device_batteries: c.device_batteries,
+            christmas: match c.christmas.as_str() {
+                "on" => 1,
+                "off" => 2,
+                _ => 0,
+            },
+            snow: !c.christmas_snow_off,
         }
     }
 }
@@ -238,6 +271,15 @@ pub struct Bars {
     fan_windows: Vec<HWND>,
     fan_want: Option<HWND>,
     fan_away: Option<std::time::Instant>,
+    /// Wireless devices' batteries (see `batteries`), and the tile's picture.
+    batteries: Vec<crate::devices::Device>,
+    battery_surface: Option<CompositionDrawingSurface>,
+    /// The battery tile's hover card, and one fading out.
+    battery_tip: Option<batteries::Tip>,
+    battery_tip_gone: Option<batteries::Tip>,
+    /// Christmas as last applied (lights, snow), and the menu bars' snow.
+    christmas: (bool, bool),
+    snows: Vec<snow::Snow>,
     /// Windows' own minimize animation, while ours has it switched off.
     system_anim: Option<bool>,
     /// When the last genie action happened (the system animation comes back after that).
@@ -317,6 +359,12 @@ impl Bars {
                 fan_windows: Vec::new(),
                 fan_want: None,
                 fan_away: None,
+                batteries: Vec::new(),
+                battery_surface: None,
+                battery_tip: None,
+                battery_tip_gone: None,
+                christmas: (false, false),
+                snows: Vec::new(),
                 system_anim: None,
                 genie_last: None,
                 tops: Vec::new(),
@@ -381,6 +429,8 @@ impl Bars {
         self.draw_trays();
         self.refresh(true);
         self.schedule_clock();
+        self.christmas = (false, false);
+        self.apply_christmas();
         log!("bar enabled on {} monitor(s)", self.panels.len());
         Ok(())
     }
@@ -391,6 +441,8 @@ impl Bars {
         self.genies.clear();
         self.pending_restore.clear();
         self.fan = None;
+        self.snows.clear();
+        self.christmas = (false, false);
         if let Some(was) = self.system_anim.take() {
             crate::genie::set_system_animation(was);
         }
@@ -414,7 +466,7 @@ impl Bars {
         // off just re-lays out the icons in place.
         let rebuild = settings.magnify_scale != self.settings.magnify_scale || settings.autohide != self.settings.autohide || settings.menubar != self.settings.menubar;
         let magnify_changed = settings.magnify != self.settings.magnify;
-        let regroup = settings.group_apps != self.settings.group_apps;
+        let regroup = settings.group_apps != self.settings.group_apps || settings.device_batteries != self.settings.device_batteries;
         self.settings = settings;
         if !settings.window_fan {
             self.close_fan(true);
@@ -442,6 +494,7 @@ impl Bars {
         for p in &mut self.panels {
             let _ = p.apply_look(settings.look());
         }
+        self.apply_christmas();
         if regroup {
             self.refresh(true);
         }
@@ -852,8 +905,11 @@ impl Bars {
         let known: Vec<DockPin> = self.pins.iter().chain(self.recents.iter()).cloned().collect();
         for i in 0..self.panels.len() {
             if changed || force {
-                let Bars { comp, gfx, surfaces, start_surface, pin_surfaces, panels, icons, .. } = self;
-                let mut surface_for = |hit: Hit| icon_surface(comp, gfx, surfaces, start_surface, pin_surfaces, &known, icons, hit);
+                let Bars { comp, gfx, surfaces, start_surface, pin_surfaces, panels, icons, battery_surface, .. } = self;
+                let mut surface_for = |hit: Hit| match hit {
+                    Hit::Batteries => battery_surface.clone(),
+                    _ => icon_surface(comp, gfx, surfaces, start_surface, pin_surfaces, &known, icons, hit),
+                };
                 if let Err(e) = panels[i].set_items(comp, &hits, &mut surface_for) {
                     log!("set_items failed: {e}");
                 }
@@ -866,6 +922,65 @@ impl Bars {
             let minimized = self.minimized_apps();
             self.panels[i].minimized = minimized;
             self.layout(i);
+        }
+    }
+
+    /// New battery levels for the wireless devices: redraw the tile (adding or removing it).
+    pub fn set_batteries(&mut self, list: Vec<crate::devices::Device>) {
+        if list == self.batteries {
+            return;
+        }
+        let came_or_went = list.is_empty() != self.batteries.is_empty();
+        self.batteries = list;
+        if self.battery_surface.is_none() {
+            self.battery_surface = batteries::surface(&self.comp, ICON_PX);
+        }
+        if let Some(sf) = &self.battery_surface {
+            batteries::draw(&self.gfx, sf, ICON_PX, &self.batteries);
+        }
+        if came_or_went {
+            self.refresh(true);
+        }
+    }
+
+    /// Fade the battery hover card away.
+    fn hide_battery_tip(&mut self, hwnd: HWND) {
+        if let Some(tip) = self.battery_tip.take() {
+            tip.fade(&self.comp);
+            self.battery_tip_gone = Some(tip);
+            unsafe {
+                SetTimer(hwnd, TIMER_BATTERY_TIP_GONE, 170, None);
+            }
+        }
+    }
+
+    /// The wireless devices last read.
+    pub fn batteries(&self) -> &[crate::devices::Device] {
+        &self.batteries
+    }
+
+    /// Show or take down the Christmas theme as the settings and the date say: fairy-light
+    /// dots and snow on the dock, snow in the menu bars (not with Reduce motion).
+    pub fn apply_christmas(&mut self) {
+        let lights = self.is_enabled() && self.settings.christmas_now();
+        let snow = lights && self.settings.snow && !snow::motion_reduced();
+        let want = (lights, snow);
+        let menubars_changed = self.snows.len() != if snow { self.tops.len() } else { 0 };
+        if want == self.christmas && !menubars_changed {
+            return;
+        }
+        self.christmas = want;
+        let Bars { comp, panels, .. } = self;
+        for p in panels.iter_mut() {
+            p.set_christmas(comp, lights, snow);
+        }
+        self.snows.clear();
+        if snow {
+            for t in &self.tops {
+                if let Some(sn) = snow::Snow::new(&self.comp, t.screen_rect(), t.s) {
+                    self.snows.push(sn);
+                }
+            }
         }
     }
 
@@ -1270,6 +1385,9 @@ impl Bars {
             .take(RECENTS)
             .map(|r| Hit::Recent(pin_key(&r.id)))
             .collect();
+        if self.settings.device_batteries && !self.batteries.is_empty() {
+            out.push(Hit::Batteries);
+        }
         if stacks::downloads_dir().is_some() {
             out.push(Hit::Downloads);
         }
@@ -1623,7 +1741,7 @@ impl Bars {
 
     /// Every bar window: the docks and the menu bars.
     fn bar_windows(&self) -> Vec<HWND> {
-        self.panels.iter().map(|p| p.hwnd).chain(self.tops.iter().map(|t| t.hwnd)).collect()
+        self.panels.iter().map(|p| p.hwnd).chain(self.tops.iter().map(|t| t.hwnd)).chain(self.snows.iter().map(|s| s.hwnd)).collect()
     }
 
     /// Hide the bar on a monitor whose foreground window fills it (fullscreen or borderless
@@ -1701,6 +1819,13 @@ impl Bars {
                         }
                     }
                     let magnify = self.settings.magnify;
+                    {
+                        let (x, _) = pos();
+                        let Bars { comp, panels, .. } = self;
+                        if panels[i].plough(comp, Some(x)) {
+                            SetTimer(hwnd, TIMER_SNOWCAP, 40, None);
+                        }
+                    }
                     let p = &mut self.panels[i];
                     if !p.tracking_mouse {
                         let mut tme = TRACKMOUSEEVENT {
@@ -1725,6 +1850,12 @@ impl Bars {
                                 _ => None,
                             };
                             self.fan_follow(i, task);
+                            if hit == Some(Hit::Batteries) && idx.is_some() {
+                                SetTimer(hwnd, TIMER_BATTERY_TIP, 450, None);
+                            } else {
+                                let _ = KillTimer(hwnd, TIMER_BATTERY_TIP);
+                                self.hide_battery_tip(hwnd);
+                            }
                             let p = &mut self.panels[i];
                             if !magnify {
                                 match hit.filter(|_| idx.is_some()) {
@@ -1763,6 +1894,12 @@ impl Bars {
                     BarResult::Handled
                 }
                 WM_MOUSELEAVE => {
+                    let _ = KillTimer(hwnd, TIMER_BATTERY_TIP);
+                    self.hide_battery_tip(hwnd);
+                    {
+                        let Bars { comp, panels, .. } = self;
+                        panels[i].plough(comp, None);
+                    }
                     self.fan_want = None;
                     let _ = KillTimer(hwnd, TIMER_FAN);
                     if self.panels[i].autohide {
@@ -1786,6 +1923,8 @@ impl Bars {
                     BarResult::Handled
                 }
                 WM_LBUTTONDOWN | WM_RBUTTONDOWN if self.panels[i].hover_icon.is_some() => {
+                    let _ = KillTimer(hwnd, TIMER_BATTERY_TIP);
+                    self.hide_battery_tip(hwnd);
                     self.fan_want = None;
                     let _ = KillTimer(hwnd, TIMER_FAN);
                     self.close_fan(false);
@@ -1847,6 +1986,7 @@ impl Bars {
                             self.bounce(Hit::Recent(k), 5);
                         }
                         Some(Hit::Downloads) => return BarResult::DownloadsMenu,
+                        Some(Hit::Batteries) => return BarResult::BatteriesMenu(p.anchor_above(Hit::Batteries)),
                         Some(Hit::Trash(_)) => stacks::open_bin(),
                         Some(Hit::Clock) => send_keys(&[VK_LWIN, VIRTUAL_KEY(b'N' as u16)]),
                         Some(Hit::TrayIcon(idx)) => tray::click(hwnd, idx, tray::Button::Left, p.anchor(x)),
@@ -1891,6 +2031,7 @@ impl Bars {
                             None => BarResult::Handled,
                         },
                         Some(Hit::Downloads) => BarResult::DownloadsMenu,
+                        Some(Hit::Batteries) => BarResult::BatteriesMenu(p.anchor_above(Hit::Batteries)),
                         Some(Hit::Trash(_)) => BarResult::TrashMenu,
                         // Input method switcher, as on Windows.
                         Some(Hit::Ime) => {
@@ -1934,6 +2075,28 @@ impl Bars {
                     }
                     BarResult::Handled
                 }
+                WM_TIMER if wp.0 == TIMER_BATTERY_TIP => {
+                    let _ = KillTimer(hwnd, TIMER_BATTERY_TIP);
+                    let p = &self.panels[i];
+                    let still = p.hover_icon.and_then(|k| p.items.get(k)).map(|it| it.hit) == Some(Hit::Batteries);
+                    if still && self.battery_tip.is_none() && !in_menu() {
+                        if let Some(icon) = p.icon_screen_rect(Hit::Batteries) {
+                            self.battery_tip = batteries::Tip::show(&self.comp, &self.gfx, self.hinstance, icon, p.s, self.settings.look(), &self.batteries);
+                        }
+                    }
+                    BarResult::Handled
+                }
+                WM_TIMER if wp.0 == TIMER_BATTERY_TIP_GONE => {
+                    let _ = KillTimer(hwnd, TIMER_BATTERY_TIP_GONE);
+                    self.battery_tip_gone = None;
+                    BarResult::Handled
+                }
+                WM_TIMER if wp.0 == TIMER_SNOWCAP => {
+                    if !self.panels[i].snow_step(&self.comp) {
+                        let _ = KillTimer(hwnd, TIMER_SNOWCAP);
+                    }
+                    BarResult::Handled
+                }
                 WM_TIMER if wp.0 == TIMER_FAN_WATCH => {
                     self.fan_watch();
                     BarResult::Handled
@@ -1962,6 +2125,9 @@ impl Bars {
                     self.update_ime();
                     self.check_fullscreen();
                     self.draw_tops(false);
+                    if GetLocalTime().wSecond == 0 {
+                        self.apply_christmas();
+                    }
                     // Every other second: keep the running dots readable on what is behind.
                     if GetLocalTime().wSecond % 2 == 0 {
                         for p in &mut self.panels {

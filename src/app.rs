@@ -75,6 +75,10 @@ const WM_WEATHER: u32 = WM_APP + 66;
 /// Fetch the weather again every half hour.
 const TIMER_WEATHER: usize = 0x5E47;
 const ID_WINDOW_FAN: usize = 191;
+const ID_DEVICE_BATTERIES: usize = 192;
+const ID_CHRISTMAS_SNOW: usize = 193;
+/// New battery levels for the dock's wireless device tile.
+const WM_BATTERIES: u32 = WM_APP + 67;
 const ID_SWITCHER: usize = 94;
 const ID_SPOTLIGHT: usize = 95;
 const ID_MENUBAR: usize = 96;
@@ -591,6 +595,13 @@ pub fn bar_event(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT
             bar::stacks::downloads_menu(hwnd);
             Some(LRESULT(0))
         }
+        BarResult::BatteriesMenu(anchor) => {
+            let list = with_app(|a| a.bars.batteries().to_vec()).unwrap_or_default();
+            if let bar::batteries::Choice::Remove = bar::batteries::menu(hwnd, anchor, &list) {
+                handle_command(hwnd, ID_DEVICE_BATTERIES);
+            }
+            Some(LRESULT(0))
+        }
         BarResult::TopMenu(hit, anchor, target, name) => {
             match hit {
                 bar::menubar::TopHit::Logo => logo_menu(hwnd, anchor),
@@ -758,6 +769,8 @@ pub fn run() -> Result<()> {
         schedule_update_checks(hwnd);
         // The first weather for the widgets, once things have settled (then every half hour).
         SetTimer(hwnd, TIMER_WEATHER, 4000, None);
+        BATTERIES_ON.store(with_app(|a| a.cfg.bar.device_batteries).unwrap_or(true), Ordering::Relaxed);
+        watch_batteries(hwnd);
         {
             let host = hwnd.0 as isize;
             let watcher = crate::aiusage::AiUsage::start(move || {
@@ -1010,14 +1023,23 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             on_weather();
             LRESULT(0)
         }
+        WM_BATTERIES => {
+            if let Some(list) = BATTERIES.lock().ok().and_then(|mut b| b.take()) {
+                with_app(|a| a.bars.set_batteries(list));
+            }
+            LRESULT(0)
+        }
         WM_TIMER if wp.0 == TIMER_WEATHER => {
             refresh_weather();
             LRESULT(0)
         }
         m if m == crate::desk::WM_DESK_EDIT => {
             crate::settings::show_tab(&format!("widgets:{}", wp.0));
+            let was_open = crate::settings::is_open();
             open_settings();
-            push_settings();
+            if was_open {
+                push_settings();
+            }
             LRESULT(0)
         }
         WM_WIFI_SCANNED => {
@@ -1187,6 +1209,8 @@ fn show_menu(hwnd: HWND) {
         let (group_apps, window_fan) = with_app(|a| (a.cfg.bar.group_apps, a.cfg.bar.window_fan)).unwrap_or((true, true));
         let _ = AppendMenuW(menu, checked(group_apps), ID_GROUP_APPS, &crate::i18n::h("同一应用的窗口合并为一个图标"));
         let _ = AppendMenuW(menu, checked(group_apps && window_fan) | if group_apps { MF_STRING } else { MF_GRAYED }, ID_WINDOW_FAN, &crate::i18n::h("悬停时扇形展开窗口"));
+        let batteries_on = with_app(|a| a.cfg.bar.device_batteries).unwrap_or(true);
+        let _ = AppendMenuW(menu, checked(batteries_on), ID_DEVICE_BATTERIES, &crate::i18n::h("程序坞显示无线设备电量"));
         let _ = AppendMenuW(menu, checked(switcher), ID_SWITCHER, &crate::i18n::h("macOS 式 Alt+Tab"));
         let _ = AppendMenuW(menu, checked(spotlight), ID_SPOTLIGHT, &crate::i18n::h("Spotlight 搜索（Alt+空格）"));
         let _ = AppendMenuW(menu, checked(island_on), ID_ISLAND, &crate::i18n::h("灵动岛"));
@@ -1326,7 +1350,7 @@ fn settings_state() -> Option<String> {
         serde_json::json!({
             "version": env!("CARGO_PKG_VERSION"),
             "ids": {
-                "bar_toggle": ID_BAR_TOGGLE, "magnify": ID_MAGNIFY, "autohide": ID_AUTOHIDE, "group_apps": ID_GROUP_APPS, "window_fan": ID_WINDOW_FAN, "menubar": ID_MENUBAR, "switcher": ID_SWITCHER, "spotlight": ID_SPOTLIGHT, "island": ID_ISLAND, "notifications": ID_NOTIFICATIONS,
+                "bar_toggle": ID_BAR_TOGGLE, "magnify": ID_MAGNIFY, "autohide": ID_AUTOHIDE, "group_apps": ID_GROUP_APPS, "window_fan": ID_WINDOW_FAN, "device_batteries": ID_DEVICE_BATTERIES, "christmas_snow": ID_CHRISTMAS_SNOW, "menubar": ID_MENUBAR, "switcher": ID_SWITCHER, "spotlight": ID_SPOTLIGHT, "island": ID_ISLAND, "notifications": ID_NOTIFICATIONS,
                 "dnd": ID_DND_SETTINGS, "music": ID_MUSIC_SHOW_HIDE, "pick": ID_PICK, "default_wall": ID_DEFAULT_WALL, "library": ID_WE_LIBRARY,
                 "secondary": ID_SECONDARY_ANIM, "clear": ID_CLEAR, "boxes": ID_DESK_BOXES, "hide_icons": ID_HIDE_ICONS, "viz": ID_VIZ,
                 "autostart": ID_AUTOSTART, "exit": ID_EXIT, "taskmgr": ID_TASKMGR, "taskbar_settings": ID_TASKBAR_SETTINGS,
@@ -1335,7 +1359,8 @@ fn settings_state() -> Option<String> {
             },
             "bar": {
                 "enabled": a.cfg.bar.enabled, "magnify": a.cfg.bar.magnify, "autohide": a.cfg.bar.autohide, "menubar": a.cfg.bar.menubar,
-                "group_apps": a.cfg.bar.group_apps, "window_fan": a.cfg.bar.window_fan,
+                "group_apps": a.cfg.bar.group_apps, "window_fan": a.cfg.bar.window_fan, "device_batteries": a.cfg.bar.device_batteries,
+                "christmas": if a.cfg.bar.christmas.is_empty() { "auto".to_string() } else { a.cfg.bar.christmas.clone() }, "christmas_snow": !a.cfg.bar.christmas_snow_off,
                 "switcher": a.cfg.bar.app_switcher, "spotlight": a.cfg.bar.spotlight,
                 "styles": styles, "style": style,
                 "levels": TRANSPARENCY_LEVELS.iter().map(|(_, l)| crate::i18n::tr(l)).collect::<Vec<_>>(), "transparency": transparency,
@@ -1393,6 +1418,16 @@ fn settings_messages(host: HWND) {
                 let _ = windows::Win32::UI::Shell::ShellExecuteW(HWND::default(), w!("open"), w!("https://github.com/tdjunwei/MyDock"), PCWSTR::null(), PCWSTR::null(), SW_SHOWNORMAL);
             }
         } else if v.get("ready").is_some() {
+            changed = true;
+        } else if let Some(mode) = v.get("christmas").and_then(|x| x.as_str()) {
+            with_app(|a| {
+                a.cfg.bar.christmas = match mode {
+                    "on" | "off" => mode.to_string(),
+                    _ => String::new(),
+                };
+                a.cfg.save();
+                a.bars.update_settings(bar::Settings::from(&a.cfg.bar));
+            });
             changed = true;
         } else if widget_edit(&v) {
             changed = true;
@@ -1480,6 +1515,21 @@ fn handle_command(hwnd: HWND, cmd: usize) {
                 a.cfg.save();
                 a.bars.update_settings(bar::Settings::from(&a.cfg.bar));
             });
+        }
+        ID_CHRISTMAS_SNOW => {
+            with_app(|a| {
+                a.cfg.bar.christmas_snow_off = !a.cfg.bar.christmas_snow_off;
+                a.cfg.save();
+                a.bars.update_settings(bar::Settings::from(&a.cfg.bar));
+            });
+        }
+        ID_DEVICE_BATTERIES => {
+            with_app(|a| {
+                a.cfg.bar.device_batteries = !a.cfg.bar.device_batteries;
+                a.cfg.save();
+                a.bars.update_settings(bar::Settings::from(&a.cfg.bar));
+            });
+            BATTERIES_ON.store(with_app(|a| a.cfg.bar.device_batteries).unwrap_or(true), Ordering::Relaxed);
         }
         ID_GROUP_APPS => {
             with_app(|a| {
@@ -1587,8 +1637,12 @@ fn handle_command(hwnd: HWND, cmd: usize) {
         }
         ID_EDIT_WIDGETS => {
             crate::settings::show_tab("widgets");
+            let was_open = crate::settings::is_open();
             open_settings();
-            push_settings();
+            // A window just made asks for its state once its page has loaded.
+            if was_open {
+                push_settings();
+            }
         }
         ID_ISLAND => {
             with_app(|a| {
@@ -1978,6 +2032,42 @@ fn add_widget(kind: &str) {
     }
 }
 
+/// The dock's battery tile is on (the watch skips its reads while it is off).
+static BATTERIES_ON: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+/// Battery levels read off the UI thread, waiting for WM_BATTERIES.
+static BATTERIES: std::sync::Mutex<Option<Vec<crate::devices::Device>>> = std::sync::Mutex::new(None);
+
+/// Read the wireless devices' batteries on a thread of their own: soon after start, then once
+/// a minute (every two on battery power). The dock hears only of changes.
+fn watch_batteries(host: HWND) {
+    let host = host.0 as isize;
+    let _ = std::thread::Builder::new().name("batteries".into()).spawn(move || {
+        let mut last: Vec<crate::devices::Device> = Vec::new();
+        std::thread::sleep(std::time::Duration::from_secs(3));
+        loop {
+            if BATTERIES_ON.load(Ordering::Relaxed) {
+                let now = crate::devices::read_all(&last);
+                if now != last {
+                    last = now.clone();
+                    if let Ok(mut b) = BATTERIES.lock() {
+                        *b = Some(now);
+                    }
+                    unsafe {
+                        if PostMessageW(HWND(host as *mut _), WM_BATTERIES, WPARAM(0), LPARAM(0)).is_err() {
+                            return;
+                        }
+                    }
+                }
+            }
+            let on_battery = unsafe {
+                let mut st = windows::Win32::System::Power::SYSTEM_POWER_STATUS::default();
+                windows::Win32::System::Power::GetSystemPowerStatus(&mut st).is_ok() && st.ACLineStatus == 0
+            };
+            std::thread::sleep(std::time::Duration::from_secs(if on_battery { 120 } else { 60 }));
+        }
+    });
+}
+
 /// Weather fetched off the UI thread: (weather, no place to ask for, the place found).
 static WEATHER: std::sync::Mutex<Option<(Option<crate::weather::Weather>, bool, Option<(f64, f64, String)>)>> = std::sync::Mutex::new(None);
 
@@ -2123,7 +2213,8 @@ fn open_calendar(anchor: POINT, scale: f32) {
         let rect = crate::calendar::rect_for(anchor, scale);
         match Popup::new(&a.comp, a.hinstance, rect, scale, a.bars.look(), 14.0) {
             Ok(popup) => {
-                let c = crate::calendar::Calendar::new(popup);
+                let mut c = crate::calendar::Calendar::new(popup);
+                c.christmas = bar::Settings::from(&a.cfg.bar).christmas_now();
                 c.draw(&a.gfx);
                 a.popup = Some(ActivePopup::Calendar(c));
             }

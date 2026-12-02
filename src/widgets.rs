@@ -752,7 +752,7 @@ unsafe fn weather(p: &Painter, feeds: &Feeds, w: f32, h: f32) {
     sky_art(p.dc, wx.sky, wx.is_day, w - pad - 40.0 * s, 52.0 * s, 34.0 * s);
     p.text(words, TEXT, 13.0, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_TRAILING, rect(w * 0.4, band - 52.0 * s, w - pad, band - 33.0 * s), 0.95);
     p.text(&fill(tr("最高 {}° 最低 {}°"), &[&format!("{:.0}", wx.high), &format!("{:.0}", wx.low)]), TEXT, 12.0, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_TRAILING, rect(w * 0.4, band - 33.0 * s, w - pad, band - 14.0 * s), 0.75);
-    let detail = rain.unwrap_or_else(|| fill(tr("体感 {}° · 湿度 {}%"), &[&format!("{:.0}", wx.feels_like), &wx.humidity]));
+    let detail = rain.unwrap_or_else(|| fill(tr("体感 {}° · 湿度 {}% · 风 {} km/h"), &[&format!("{:.0}", wx.feels_like), &wx.humidity, &format!("{:.0}", wx.wind_kmh)]));
     p.text(&detail, TEXT, 12.0, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_LEADING, rect(pad, band - 33.0 * s, w * 0.6, band - 14.0 * s), 0.8);
     if large {
         // The next hours.

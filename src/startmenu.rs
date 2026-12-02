@@ -1,5 +1,7 @@
 //! MyDock's start menu: liquid-glass panel laid out like Windows 11's — search, "Pinned"
-//! (the user's own Windows pins) with an "All apps" toggle, and a power button.
+//! (the user's own Windows pins) with an "All apps" toggle, and a power button. "All apps" is
+//! laid out like macOS 26's Apps: category chips over the grid, and with "All" chosen a row
+//! of the apps started last above every app.
 //!
 //! Smooth scrolling: the app grid is one tall drawing surface inside a clipped viewport; the
 //! wheel only changes the content's Offset, which the compositor animates (ease-out), so the
@@ -16,7 +18,7 @@ use windows::Win32::Graphics::DirectWrite::*;
 use windows::Win32::UI::WindowsAndMessaging::{KillTimer, SetTimer};
 use windows::UI::Composition::*;
 
-use crate::apps::{AppEntry, Catalog};
+use crate::apps::{AppEntry, Catalog, Category};
 use crate::comp::{self, v2, v3, Comp};
 use crate::gfx::Gfx;
 use crate::popup::Popup;
@@ -31,6 +33,9 @@ const COLS: usize = 6;
 const CELL_H: f32 = 100.0;
 const ICON: f32 = 44.0;
 const FOOT: f32 = 68.0;
+/// The category chips' row (All apps view) and a section title in the grid.
+const CHIPS_H: f32 = 40.0;
+const SECTION_H: f32 = 32.0;
 const UI_FONT: &str = "Segoe UI Variable Text";
 const ICON_FONT: &str = "Segoe Fluent Icons";
 /// Timer (on the popup window) that draws pending grid rows.
@@ -50,6 +55,22 @@ enum Target {
     Cell(usize),
     Toggle,
     Power,
+    /// A category chip (index into `chips`).
+    Chip(usize),
+}
+
+/// A row of the grid: a section title, or app cells (`entries[start..start + count]`).
+#[derive(Clone)]
+enum RowKind {
+    Title(String),
+    Cells(usize, usize),
+}
+
+#[derive(Clone)]
+struct Row {
+    top: f32,
+    h: f32,
+    kind: RowKind,
 }
 
 pub enum Action {
@@ -68,6 +89,11 @@ pub struct StartMenu {
     home: View,
     query: String,
     entries: Vec<AppEntry>,
+    /// The grid's rows (titles and cells), top to bottom.
+    grid: Vec<Row>,
+    /// All apps view: the category chips (None = all) and the one chosen.
+    chips: Vec<(Option<Category>, String)>,
+    category: Option<Category>,
     scroll: f32,
     viewport: ContainerVisual,
     content: ContainerVisual,
@@ -122,6 +148,9 @@ impl StartMenu {
             home,
             query: String::new(),
             entries: Vec::new(),
+            grid: Vec::new(),
+            chips: Vec::new(),
+            category: None,
             scroll: 0.0,
             viewport,
             content,
@@ -133,9 +162,6 @@ impl StartMenu {
             caret,
         };
         menu.blink();
-        let (vx, vy, vw, vh) = menu.viewport_rect();
-        menu.viewport.SetOffset(v3(vx, vy, 0.0))?;
-        menu.viewport.SetSize(v2(vw, vh))?;
         menu.load_entries(catalog);
         Ok(menu)
     }
@@ -148,7 +174,8 @@ impl StartMenu {
     fn viewport_rect(&self) -> (f32, f32, f32, f32) {
         let s = self.s();
         let x = PAD * s;
-        let y = (PAD + SEARCH_H + 12.0 + HEADER_H + 8.0) * s;
+        let chips = if self.view == View::All { CHIPS_H } else { 0.0 };
+        let y = (PAD + SEARCH_H + 12.0 + HEADER_H + 8.0 + chips) * s;
         let w = self.popup.w - 2.0 * PAD * s;
         let h = self.popup.h - FOOT * s - y - 6.0 * s;
         (x, y, w.round(), h.round())
@@ -160,21 +187,67 @@ impl StartMenu {
     }
 
     fn rows(&self) -> usize {
-        self.entries.len().div_ceil(COLS)
+        self.grid.len()
     }
 
     fn max_scroll(&self) -> f32 {
         let (_, _, _, vh) = self.viewport_rect();
-        (self.rows() as f32 * self.cell_size().1 - vh).max(0.0)
+        (self.grid.last().map_or(0.0, |r| r.top + r.h) - vh).max(0.0)
     }
 
     /// Fill `entries` for the current view and rebuild the grid surface.
     fn load_entries(&mut self, catalog: &mut Catalog) {
-        self.entries = match self.view {
-            View::Pinned => catalog.pinned.clone(),
-            View::All => catalog.search(""),
-            View::Search => catalog.search(&self.query),
+        let (_, ch) = self.cell_size();
+        let s = self.s();
+        let mut grid = Vec::new();
+        let mut entries: Vec<AppEntry> = Vec::new();
+        let mut top = 0.0;
+        // Append a section: an optional title, then rows of cells.
+        let mut section = |title: Option<String>, apps: Vec<AppEntry>, grid: &mut Vec<Row>, entries: &mut Vec<AppEntry>| {
+            if let Some(t) = title {
+                let h = (SECTION_H * s).round();
+                grid.push(Row { top, h, kind: RowKind::Title(t) });
+                top += h;
+            }
+            for chunk in apps.chunks(COLS) {
+                grid.push(Row { top, h: ch, kind: RowKind::Cells(entries.len(), chunk.len()) });
+                entries.extend_from_slice(chunk);
+                top += ch;
+            }
         };
+        match self.view {
+            View::Pinned => section(None, catalog.pinned.clone(), &mut grid, &mut entries),
+            View::Search => section(None, catalog.search(&self.query), &mut grid, &mut entries),
+            View::All => {
+                let all = catalog.search("");
+                // Chips for the categories that have apps.
+                let mut chips: Vec<(Option<Category>, String)> = vec![(None, crate::i18n::tr("全部").to_string())];
+                for c in Category::ALL {
+                    if all.iter().any(|a| a.category() == c) {
+                        chips.push((Some(c), crate::i18n::tr(c.label()).to_string()));
+                    }
+                }
+                if !chips.iter().any(|(c, _)| *c == self.category) {
+                    self.category = None;
+                }
+                self.chips = chips;
+                match self.category {
+                    None => {
+                        let mut recent = catalog.recent();
+                        recent.truncate(COLS);
+                        if !recent.is_empty() {
+                            section(Some(crate::i18n::tr("最近使用").to_string()), recent, &mut grid, &mut entries);
+                            section(Some(crate::i18n::tr("所有应用").to_string()), all, &mut grid, &mut entries);
+                        } else {
+                            section(None, all, &mut grid, &mut entries);
+                        }
+                    }
+                    Some(c) => section(None, all.into_iter().filter(|a| a.category() == c).collect(), &mut grid, &mut entries),
+                }
+            }
+        }
+        self.entries = entries;
+        self.grid = grid;
         let _ = self.rebuild_grid();
     }
 
@@ -189,6 +262,10 @@ impl StartMenu {
         self.content.SetOffset(v3(0.0, 0.0, 0.0))?;
         self.hover = None;
         self.highlight.SetIsVisible(false)?;
+        // The All view's chips push the grid down.
+        let (vx, vy, vw, vh) = self.viewport_rect();
+        self.viewport.SetOffset(v3(vx, vy, 0.0))?;
+        self.viewport.SetSize(v2(vw, vh))?;
         self.schedule_rows();
         Ok(())
     }
@@ -203,9 +280,9 @@ impl StartMenu {
     pub fn tick(&mut self, gfx: &Gfx, catalog: &mut Catalog) -> bool {
         let (_, _, _, vh) = self.viewport_rect();
         let (_, ch) = self.cell_size();
-        let first = (self.scroll / ch).floor() as usize;
-        let last = ((self.scroll + vh) / ch).ceil() as usize + 3;
-        let pending = (first..last.min(self.rows())).find(|&r| self.row_visuals[r].is_none());
+        // Rows in view first, then a few below.
+        let (from, to) = (self.scroll, self.scroll + vh + 3.0 * ch);
+        let pending = (0..self.rows()).find(|&r| self.row_visuals[r].is_none() && self.grid[r].top + self.grid[r].h > from && self.grid[r].top < to);
         match pending {
             Some(r) => {
                 let result = self.draw_row(gfx, catalog, r);
@@ -230,17 +307,35 @@ impl StartMenu {
     fn draw_row(&self, gfx: &Gfx, catalog: &mut Catalog, row: usize) -> Result<(SpriteVisual, bool)> {
         let s = self.s();
         let (_, _, vw, _) = self.viewport_rect();
-        let (cw, ch) = self.cell_size();
+        let (cw, _) = self.cell_size();
+        let Row { top, h: ch, kind } = self.grid[row].clone();
         let surface = self.comp.surface(vw, ch)?;
+        let (start, count) = match kind {
+            RowKind::Title(title) => {
+                let heading = gfx.text_format(UI_FONT, 12.5 * s, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_LEADING, false);
+                comp::draw(&surface, |dc| unsafe {
+                    if let (Some(f), Ok(b)) = (&heading, dc.CreateSolidColorBrush(&D2D1_COLOR_F { r: 1.0, g: 1.0, b: 1.0, a: 0.6 }, None)) {
+                        let t: Vec<u16> = title.encode_utf16().collect();
+                        dc.DrawText(&t, f, &D2D_RECT_F { left: 10.0 * s, top: 0.0, right: vw, bottom: ch }, &b, D2D1_DRAW_TEXT_OPTIONS_CLIP, DWRITE_MEASURING_MODE_NATURAL);
+                    }
+                })?;
+                let sprite = self.comp.sprite_with_surface(&surface)?;
+                sprite.SetSize(v2(vw, ch))?;
+                sprite.SetOffset(v3(0.0, top, 0.0))?;
+                self.content.Children()?.InsertAtTop(&sprite)?;
+                return Ok((sprite, true));
+            }
+            RowKind::Cells(start, count) => (start, count),
+        };
         let label = gfx.text_format(UI_FONT, 12.0 * s, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_CENTER, true);
-        let entries = &self.entries;
-        let icons: Vec<Option<ID2D1Bitmap>> = (0..COLS).map(|c| entries.get(row * COLS + c).and_then(|a| catalog.icon(a))).collect();
-        let complete = (0..COLS).all(|c| entries.get(row * COLS + c).map(|a| catalog.icon_settled(a)).unwrap_or(true));
+        let entries = &self.entries[start..start + count];
+        let icons: Vec<Option<ID2D1Bitmap>> = entries.iter().map(|a| catalog.icon(a)).collect();
+        let complete = entries.iter().all(|a| catalog.icon_settled(a));
         comp::draw(&surface, |dc| unsafe {
             let white = dc.CreateSolidColorBrush(&D2D1_COLOR_F { r: 1.0, g: 1.0, b: 1.0, a: 0.95 }, None).ok();
             let shade = dc.CreateSolidColorBrush(&D2D1_COLOR_F { r: 0.0, g: 0.0, b: 0.0, a: 0.35 }, None).ok();
             for col in 0..COLS {
-                let Some(app) = entries.get(row * COLS + col) else { break };
+                let Some(app) = entries.get(col) else { break };
                 let left = col as f32 * cw;
                 let size = ICON * s;
                 let ix = left + (cw - size) / 2.0;
@@ -260,7 +355,7 @@ impl StartMenu {
         })?;
         let sprite = self.comp.sprite_with_surface(&surface)?;
         sprite.SetSize(v2(vw, ch))?;
-        sprite.SetOffset(v3(0.0, row as f32 * ch, 0.0))?;
+        sprite.SetOffset(v3(0.0, top, 0.0))?;
         self.content.Children()?.InsertAtTop(&sprite)?;
         Ok((sprite, complete))
     }
@@ -288,6 +383,25 @@ impl StartMenu {
         let top = (PAD + SEARCH_H + 12.0) * s;
         let right = self.popup.w - PAD * s;
         D2D_RECT_F { left: right - 112.0 * s, top, right, bottom: top + 30.0 * s }
+    }
+
+    /// Where each category chip sits (All apps view), widths from their labels.
+    fn chip_rects(&self) -> Vec<D2D_RECT_F> {
+        let s = self.s();
+        let top = (PAD + SEARCH_H + 12.0 + HEADER_H + 4.0) * s;
+        let mut x = PAD * s;
+        let size = 12.5 * s;
+        self.chips
+            .iter()
+            .map(|(_, label)| {
+                // CJK characters take about a font size each, others a little over half.
+                let text: f32 = label.chars().map(|c| if (c as u32) >= 0x2E80 { size } else { size * 0.58 }).sum();
+                let w = (text + 26.0 * s).round();
+                let r = D2D_RECT_F { left: x, top, right: x + w, bottom: top + 28.0 * s };
+                x += w + 8.0 * s;
+                r
+            })
+            .collect()
     }
 
     fn power_rect(&self) -> D2D_RECT_F {
@@ -331,15 +445,23 @@ impl StartMenu {
         if self.view != View::Search && inside(&self.toggle_rect()) {
             return Some(Target::Toggle);
         }
+        if self.view == View::All {
+            if let Some(k) = self.chip_rects().iter().position(inside) {
+                return Some(Target::Chip(k));
+            }
+        }
         let (vx, vy, vw, vh) = self.viewport_rect();
         if x < vx || x >= vx + vw || y < vy || y >= vy + vh {
             return None;
         }
-        let (cw, ch) = self.cell_size();
-        let col = ((x - vx) / cw) as usize;
-        let row = ((y - vy + self.scroll) / ch) as usize;
-        let i = row * COLS + col.min(COLS - 1);
-        (i < self.entries.len()).then_some(Target::Cell(i))
+        let (cw, _) = self.cell_size();
+        let col = (((x - vx) / cw) as usize).min(COLS - 1);
+        let cy = y - vy + self.scroll;
+        let row = self.grid.iter().find(|r| cy >= r.top && cy < r.top + r.h)?;
+        match row.kind {
+            RowKind::Cells(start, count) if col < count => Some(Target::Cell(start + col)),
+            _ => None,
+        }
     }
 
     fn set_hover(&mut self, t: Option<Target>) -> bool {
@@ -348,12 +470,18 @@ impl StartMenu {
         }
         self.hover = t;
         // Grid highlight: a rounded tile that glides to the hovered cell.
-        if let Some(Target::Cell(i)) = t {
+        let cell = match t {
+            Some(Target::Cell(i)) => self.grid.iter().find_map(|r| match r.kind {
+                RowKind::Cells(start, count) if i >= start && i < start + count => Some((r.top, r.h, i - start)),
+                _ => None,
+            }),
+            _ => None,
+        };
+        if let Some((top, ch, col)) = cell {
             let s = self.s();
-            let (cw, ch) = self.cell_size();
-            let (row, col) = (i / COLS, i % COLS);
+            let (cw, _) = self.cell_size();
             let _ = self.highlight.SetSize(v2(cw - 8.0 * s, ch - 4.0 * s));
-            let _ = self.highlight.SetOffset(v3(col as f32 * cw + 4.0 * s, row as f32 * ch + 2.0 * s, 0.0));
+            let _ = self.highlight.SetOffset(v3(col as f32 * cw + 4.0 * s, top + 2.0 * s, 0.0));
             let _ = self.highlight.SetIsVisible(true);
         } else {
             let _ = self.highlight.SetIsVisible(false);
@@ -363,7 +491,7 @@ impl StartMenu {
 
     pub fn on_mouse_move(&mut self, x: f32, y: f32) -> Action {
         let t = self.target_at(x, y);
-        let chrome = matches!(t, Some(Target::Toggle | Target::Power | Target::Search)) || matches!(self.hover, Some(Target::Toggle | Target::Power | Target::Search));
+        let chrome = matches!(t, Some(Target::Toggle | Target::Power | Target::Search | Target::Chip(_))) || matches!(self.hover, Some(Target::Toggle | Target::Power | Target::Search | Target::Chip(_)));
         if self.set_hover(t) && chrome {
             Action::Redraw
         } else {
@@ -385,6 +513,14 @@ impl StartMenu {
                     self.view = View::All;
                 }
                 self.load_entries(catalog);
+                Action::Redraw
+            }
+            Some(Target::Chip(k)) => {
+                let pick = self.chips.get(k).and_then(|c| c.0);
+                if pick != self.category {
+                    self.category = pick;
+                    self.load_entries(catalog);
+                }
                 Action::Redraw
             }
             Some(Target::Power) => Action::PowerMenu,
@@ -455,6 +591,11 @@ impl StartMenu {
         };
         let query = self.query.clone();
         let user = self.user.clone();
+        let chips: Vec<(D2D_RECT_F, String, bool)> = if self.view == View::All {
+            self.chip_rects().into_iter().zip(&self.chips).map(|(r, (c, label))| (r, label.clone(), *c == self.category)).collect()
+        } else {
+            Vec::new()
+        };
         let caret = self.caret.clone();
 
         let _ = self.popup.redraw(|dc| unsafe {
@@ -509,6 +650,18 @@ impl StartMenu {
                 rounded(toggle, 8.0 * s, wash(if hover == Some(Target::Toggle) { 0.30 } else { 0.16 }));
                 let small = gfx.text_format(UI_FONT, 12.0 * s, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_CENTER, false);
                 text(label, &small, toggle, ink(0.95));
+            }
+
+            // Category chips: the chosen one filled, the hovered one lit.
+            let chip_font = gfx.text_format(UI_FONT, 12.5 * s, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_CENTER, false);
+            for (k, (r, label, on)) in chips.iter().enumerate() {
+                let lit = hover == Some(Target::Chip(k));
+                rounded(*r, 14.0 * s, wash(if *on { 0.92 } else if lit { 0.26 } else { 0.14 }));
+                let c = if *on { D2D1_COLOR_F { r: 0.08, g: 0.08, b: 0.1, a: 1.0 } } else { ink(0.92) };
+                if let (Some(f), Some(b)) = (&chip_font, brush(c)) {
+                    let t: Vec<u16> = label.encode_utf16().collect();
+                    dc.DrawText(&t, f, r, &b, D2D1_DRAW_TEXT_OPTIONS_CLIP, DWRITE_MEASURING_MODE_NATURAL);
+                }
             }
 
             // Footer: divider, user, power.

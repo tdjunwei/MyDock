@@ -57,6 +57,65 @@ pub struct Catalog {
     own_removed: Vec<String>,
 }
 
+/// What kind of app, for the chips of the Apps view (in their order there).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Category {
+    Productivity,
+    Creative,
+    Developer,
+    Entertainment,
+    Social,
+    Games,
+    Utilities,
+    Other,
+}
+
+impl Category {
+    pub const ALL: [Category; 8] = [Category::Productivity, Category::Creative, Category::Developer, Category::Entertainment, Category::Social, Category::Games, Category::Utilities, Category::Other];
+
+    /// The chip's label (short: they sit in one row).
+    pub fn label(self) -> &'static str {
+        match self {
+            Category::Productivity => "效率",
+            Category::Creative => "创意",
+            Category::Developer => "开发",
+            Category::Entertainment => "娱乐",
+            Category::Social => "社交",
+            Category::Games => "游戏",
+            Category::Utilities => "工具",
+            Category::Other => "其他",
+        }
+    }
+}
+
+/// Apps started from MyDock (Start, Spotlight), most recent first (parsing names), kept in
+/// `%APPDATA%\MyDock\recent_apps.json` so the Apps view can show them after a restart.
+static RECENT: Mutex<Option<Vec<String>>> = Mutex::new(None);
+const RECENT_MAX: usize = 12;
+
+fn recent_path() -> Option<std::path::PathBuf> {
+    std::env::var_os("APPDATA").map(|p| std::path::PathBuf::from(p).join("MyDock").join("recent_apps.json"))
+}
+
+fn with_recent<R>(f: impl FnOnce(&mut Vec<String>) -> R) -> R {
+    let mut guard = RECENT.lock().unwrap_or_else(|e| e.into_inner());
+    let list = guard.get_or_insert_with(|| recent_path().and_then(|p| std::fs::read(p).ok()).and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default());
+    f(list)
+}
+
+/// Note that an app was started (for "Recently used").
+fn note_launch(parsing_name: &str) {
+    let list = with_recent(|list| {
+        list.retain(|p| !p.eq_ignore_ascii_case(parsing_name));
+        list.insert(0, parsing_name.to_string());
+        list.truncate(RECENT_MAX);
+        list.clone()
+    });
+    if let (Some(path), Ok(bytes)) = (recent_path(), serde_json::to_vec(&list)) {
+        let _ = crate::config::write_atomic(&path, &bytes);
+    }
+}
+
 /// Entries that are noise in a launcher.
 const SKIP: &[&str] = &["uninstall", "卸载", "uninst", "readme", "release notes", "website", "documentation", "帮助", "help"];
 
@@ -233,6 +292,15 @@ impl Catalog {
     }
 
     /// Apps whose name contains `query` (case-insensitive).
+    /// The apps started last from MyDock, most recent first (those still installed).
+    pub fn recent(&mut self) -> Vec<AppEntry> {
+        if self.apps.is_empty() {
+            self.refresh();
+        }
+        let names = with_recent(|list| list.clone());
+        names.iter().filter_map(|n| self.apps.iter().find(|a| a.parsing_name().eq_ignore_ascii_case(n)).cloned()).collect()
+    }
+
     pub fn search(&self, query: &str) -> Vec<AppEntry> {
         let q = query.trim().to_lowercase();
         self.apps.iter().filter(|a| q.is_empty() || a.lower.contains(&q)).cloned().collect()
@@ -385,8 +453,33 @@ impl AppEntry {
         unsafe { SHCreateItemFromParsingName(&path, None) }
     }
 
+    /// What kind of app it is (from its name and what it starts), for the Apps view.
+    pub fn category(&self) -> Category {
+        let hay = format!("{} {}", self.lower, self.parsing_name().to_lowercase());
+        let has = |words: &[&str]| words.iter().any(|w| hay.contains(w));
+        // Not a bare "steam": it hides inside "MSTeams".
+        if self.lower == "steam" || has(&["steam://", "steam.exe", "steamapps", "epic games", "battle.net", "riot", "ubisoft", "ea app", "gog galaxy", "xbox", "minecraft", "roblox", "genshin", "valorant", "league of legends", "playnite", "game", "游戏", "遊戲"]) {
+            Category::Games
+        } else if has(&["discord", "whatsapp", "telegram", "wechat", "微信", "qq", "line messenger", "skype", "teams", "zoom", "slack", "messenger", "signal", "dingtalk", "钉钉", "釘釘", "lark", "飞书", "飛書", "kakaotalk", "viber"]) {
+            Category::Social
+        } else if has(&["visual studio", "vs code", "code.exe", "vscode", "cursor", "github", "git bash", "gitkraken", "sourcetree", "terminal", "powershell", "command prompt", "命令提示", "python", "node.js", "docker", "android studio", "intellij", "pycharm", "webstorm", "rider", "clion", "goland", "jetbrains", "postman", "sublime", "notepad++", "unity", "unreal", "wsl", "ubuntu", "sql", "dbeaver", "claude", "windsurf", "fiddler", "wireshark", "putty", "winscp"]) {
+            Category::Developer
+        } else if has(&["photoshop", "illustrator", "premiere", "after effects", "lightroom", "blender", "gimp", "krita", "figma", "paint", "画图", "小畫家", "clipchamp", "obs studio", "davinci", "capcut", "剪映", "canva", "photos", "照片", "相片", "camera", "相机", "相機", "snipping", "截图", "剪取", "inkscape", "audacity", "affinity", "sketchbook"]) {
+            Category::Creative
+        } else if has(&["spotify", "netflix", "music", "音乐", "音樂", "video", "视频", "影片", "media player", "vlc", "potplayer", "youtube", "twitch", "网易云", "bilibili", "哔哩", " tv", "movies", "prime video", "disney", "kodi", "plex", "iqiyi", "爱奇艺", "腾讯视频", "优酷"]) {
+            Category::Entertainment
+        } else if has(&["word", "excel", "powerpoint", "outlook", "onenote", "office", "notion", "obsidian", "evernote", "acrobat", "pdf", "calendar", "日历", "行事曆", "mail", "邮件", "郵件", "to do", "todo", "wps", "365", "onedrive", "dropbox", "google drive", "edge", "chrome", "firefox", "brave", "opera", "vivaldi", "browser", "浏览器", "瀏覽器", "finance", "bank", "money", "quicken", "translate", "翻译", "翻譯", "deepl"]) {
+            Category::Productivity
+        } else if has(&["settings", "设置", "設定", "control panel", "控制面板", "控制台", "calculator", "计算器", "小算盤", "notepad", "记事本", "記事本", "explorer", "资源管理器", "檔案總管", "task manager", "任务管理器", "工作管理員", "7-zip", "winrar", "bandizip", "cleaner", "driver", "驱动", "驅動", "nvidia", "amd", "radeon", "logitech", "g hub", "razer", "msi", "asus", "armoury", "cpu-z", "hwinfo", "crystal", "everything", "powertoys", "defender", "security", "安全", "backup", "store", "商店", "clock", "时钟", "時鐘", "weather", "天气", "天氣", "magnifier", "放大镜", "remote", "远程", "遠端", "mydock"]) {
+            Category::Utilities
+        } else {
+            Category::Other
+        }
+    }
+
     /// Execute the shell item exactly as Explorer would.
     pub fn launch(&self) {
+        note_launch(&self.parsing_name());
         if crate::launch::unelevated(&self.parsing_name(), "", "") {
             return;
         }

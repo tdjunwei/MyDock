@@ -1964,9 +1964,29 @@ impl Desk {
 
     /// A widget changed size: its card glides to it (and the width follows at once).
     fn resize_widget(&mut self, i: usize) {
-        let (w, _) = size_of(&self.cards[i], self.s, &self.cfg);
-        if w != self.cards[i].w {
-            self.cards[i].w = w;
+        let (w, h) = size_of(&self.cards[i], self.s, &self.cfg);
+        let (x, y, old_w, old_h) = (self.cards[i].x, self.cards[i].y, self.cards[i].w, self.cards[i].h);
+        // Grown onto another card: take the new size and slide to the nearest free spot.
+        self.cards[i].w = w;
+        self.cards[i].h = h;
+        if (w > old_w || h > old_h) && self.overlaps(i, x, y) {
+            if let Some((nx, ny)) = self.free_spot_near(i, x, y) {
+                self.cards[i].x = nx;
+                self.cards[i].y = ny;
+                let id = self.cards[i].kind.id();
+                self.cfg.positions.insert(id, [nx, ny]);
+                self.dirty = true;
+                self.ensure_view(i);
+                self.draw(i);
+                self.slide_card(i, x, y);
+                self.update_hit();
+                self.commit();
+                return;
+            }
+        }
+        // Otherwise it grows or shrinks in place (and cards below make room).
+        self.cards[i].h = old_h;
+        if w != old_w {
             self.draw(i);
         }
         self.resize_card(i);
