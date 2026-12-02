@@ -115,6 +115,8 @@ const WM_START_PIN: u32 = WM_APP + 35;
 const WM_SWITCH: u32 = WM_APP + 37;
 /// From the keyboard hook: Alt+Space.
 const WM_SPOTLIGHT: u32 = WM_APP + 38;
+/// Alt+` (wParam 1 with Shift): the front app's next window, like Cmd+` on a Mac.
+const WM_APP_WINDOW: u32 = WM_APP + 72;
 /// An update check finished (wParam 1 = asked for in the menu: always answer).
 const WM_UPDATE: u32 = WM_APP + 43;
 /// The update was downloaded and swapped in (wParam 1) or failed (0).
@@ -1078,6 +1080,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             open_spotlight();
             LRESULT(0)
         }
+        WM_APP_WINDOW => {
+            next_app_window(wp.0 == 1);
+            LRESULT(0)
+        }
         WM_OPEN_START if wp.0 == 1 => {
             open_spotlight();
             LRESULT(0)
@@ -1903,6 +1909,28 @@ fn open_start_menu(bar: RECT, scale: f32, apps: bool) {
             Err(e) => log!("start menu failed: {e}"),
         }
     });
+}
+
+/// Alt+`: bring up the front app's window that has been behind the longest (so pressing it
+/// again and again goes round all of them); with Shift, the one just behind the front window
+/// (going back). Minimized windows count and are restored.
+fn next_app_window(back: bool) {
+    let front = unsafe { GetForegroundWindow() };
+    let Some(key) = bar::app_key(front) else { return };
+    // Windows are listed front to back.
+    let windows: Vec<HWND> = bar::task_windows().into_iter().filter(|&h| bar::app_key(h).as_deref() == Some(key.as_str())).collect();
+    if windows.len() < 2 {
+        return;
+    }
+    let target = if back { windows.iter().find(|&&h| h != front) } else { windows.last() };
+    if let Some(&h) = target {
+        unsafe {
+            if IsIconic(h).as_bool() {
+                let _ = ShowWindow(h, SW_RESTORE);
+            }
+        }
+        bar::bring_to_front(h);
+    }
 }
 
 /// Spotlight (Alt+Space): open it on the primary monitor, or close it if it is open.
@@ -2909,6 +2937,14 @@ unsafe fn alt_keys(host: HWND, vk: u32, down: bool) -> bool {
     if vk == VK_TAB.0 as u32 && down && SWITCHER_ON.load(Ordering::Relaxed) && !fullscreen() {
         SWITCHING.with(|s| s.set(true));
         post(WM_SWITCH, if held(VK_SHIFT) { 2 } else { 1 });
+        return true;
+    }
+    // Alt+` (the key above Tab): the front app's other windows, like Cmd+` on a Mac.
+    if vk == VK_OEM_3.0 as u32 && SWITCHER_ON.load(Ordering::Relaxed) && !fullscreen() {
+        if down {
+            USED.with(|u| u.set(true));
+            post(WM_APP_WINDOW, held(VK_SHIFT) as usize);
+        }
         return true;
     }
     if vk == VK_SPACE.0 as u32 && SPOTLIGHT_ON.load(Ordering::Relaxed) && !fullscreen() {
