@@ -58,6 +58,8 @@ fn main() -> Result<()> {
         // Manifest already sets this; harmless if it fails.
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok()?;
+        // Drag and drop of files onto the dock.
+        let _ = windows::Win32::System::Ole::OleInitialize(None);
     }
     autostart::spawn_watchdog();
     app::run()

@@ -6,6 +6,7 @@
 mod ime;
 mod jumplist;
 mod panel;
+pub mod stacks;
 mod system;
 mod tasks;
 mod tray;
@@ -53,6 +54,10 @@ const HSHELL_WINDOWACTIVATED: usize = 4;
 const HSHELL_RUDEAPPACTIVATED: usize = 0x8004;
 /// Posted by the tray host when icons changed.
 const WM_TRAY_CHANGED: u32 = WM_APP + 11;
+/// Re-check the Trash shortly after files were dropped on it.
+const TIMER_BIN: usize = 8;
+/// How many recently quit apps the dock shows.
+const RECENTS: usize = 3;
 /// Icon surfaces are rendered once at this size; plenty for 36 DIP × 150% DPI × 1.8 zoom.
 const ICON_PX: f32 = 160.0;
 
@@ -62,6 +67,12 @@ pub enum Hit {
     Task(HWND),
     /// A kept app that is not running (key from its id, stable across reordering).
     Pin(u64),
+    /// A recently quit app (after the divider; key from its id).
+    Recent(u64),
+    /// The Downloads stack.
+    Downloads,
+    /// The Trash (whether it holds anything: its icon differs).
+    Trash(bool),
     Clock,
     /// Index into the tray icon list.
     TrayIcon(usize),
@@ -87,6 +98,10 @@ pub enum BarResult {
     ItemMenu(Option<HWND>, DockPin, bool),
     /// The kept apps changed (reordered, dragged off): save them.
     PinsChanged,
+    /// Click on the Downloads stack: its menu (outside the app-state borrow).
+    DownloadsMenu,
+    /// Right-click on the Trash.
+    TrashMenu,
 }
 
 /// What the user chose in a dock item's menu that the app has to apply.
@@ -158,6 +173,16 @@ pub struct Bars {
     flashed: HashMap<isize, std::time::Instant>,
     /// Windows by when they were last activated, most recent first (for the app switcher).
     recent: Vec<isize>,
+    /// Recently quit apps, most recent first (the dock shows those not kept or running).
+    recents: Vec<DockPin>,
+    recents_dirty: bool,
+    /// Each window's app as a pin, noted while it is open (gone once it closes).
+    window_pins: HashMap<isize, Option<DockPin>>,
+    /// The Trash's state and when it was last checked.
+    bin_full: bool,
+    bin_checked: Option<std::time::Instant>,
+    /// The items after the apps, as last shown.
+    last_extras: Vec<Hit>,
 }
 
 impl Bars {
@@ -198,6 +223,12 @@ impl Bars {
                 hit_pins: Vec::new(),
                 flashed: HashMap::new(),
                 recent: Vec::new(),
+                recents: Vec::new(),
+                recents_dirty: false,
+                window_pins: HashMap::new(),
+                bin_full: false,
+                bin_checked: None,
+                last_extras: Vec::new(),
             })
         }
     }
@@ -219,6 +250,7 @@ impl Bars {
                 dx as f32 / 96.0
             };
             let panel = Panel::new(&self.comp, &self.gfx, self.hinstance, CLASS, mon, scale, &self.settings)?;
+            stacks::register(panel.hwnd);
             self.panels.push(panel);
         }
         unsafe {
@@ -254,6 +286,7 @@ impl Bars {
             unsafe {
                 let _ = DeregisterShellHookWindow(p.hwnd);
             }
+            stacks::revoke(p.hwnd);
             p.destroy();
         }
         self.surfaces.clear();
@@ -447,26 +480,32 @@ impl Bars {
         // Shell notifications fire constantly (title changes, flashing); only update when
         // something we actually show has changed.
         let iconic: Vec<bool> = list.iter().map(|&h| unsafe { IsIconic(h).as_bool() }).collect();
-        if !force && list == self.tasks && foreground == self.last_foreground && iconic == self.last_iconic {
+        if !force && list == self.tasks && foreground == self.last_foreground && iconic == self.last_iconic && !self.bin_due() {
             return;
         }
         self.last_iconic = iconic;
         if list != self.tasks {
+            self.note_quits(&list);
             self.surfaces.retain(|k, _| list.iter().any(|h| h.0 as isize == *k));
             self.flashed.retain(|k, _| list.iter().any(|h| h.0 as isize == *k));
             self.tasks = list;
         }
+        let bin_changed = self.check_bin();
         self.last_foreground = foreground;
 
         let dock = self.dock_hits();
-        let changed = dock != self.hits;
+        let extras = self.extra_hits();
+        let changed = dock != self.hits || bin_changed || extras != self.last_extras;
+        self.last_extras = extras.clone();
         self.hits = dock;
         let mut hits = vec![Hit::Start];
         hits.extend(self.hits.iter().copied());
+        hits.extend(extras);
+        let known: Vec<DockPin> = self.pins.iter().chain(self.recents.iter()).cloned().collect();
         for i in 0..self.panels.len() {
             if changed || force {
-                let Bars { comp, gfx, surfaces, start_surface, pin_surfaces, pins, panels, .. } = self;
-                let mut surface_for = |hit: Hit| icon_surface(comp, gfx, surfaces, start_surface, pin_surfaces, pins, hit);
+                let Bars { comp, gfx, surfaces, start_surface, pin_surfaces, panels, .. } = self;
+                let mut surface_for = |hit: Hit| icon_surface(comp, gfx, surfaces, start_surface, pin_surfaces, &known, hit);
                 if let Err(e) = panels[i].set_items(comp, &hits, &mut surface_for) {
                     log!("set_items failed: {e}");
                 }
@@ -484,6 +523,155 @@ impl Bars {
         self.pin_surfaces.retain(|k, _| pins.iter().any(|p| pin_key(&p.id) == *k));
         self.pins = pins;
         self.refresh(true);
+    }
+
+    /// Recently quit apps (from the config at start).
+    pub fn set_recents(&mut self, recents: Vec<DockPin>) {
+        self.recents = recents;
+        self.refresh(true);
+    }
+
+    /// The recently quit apps, once they changed since the last call (to save them).
+    pub fn take_recents(&mut self) -> Option<Vec<DockPin>> {
+        std::mem::take(&mut self.recents_dirty).then(|| self.recents.clone())
+    }
+
+    /// Windows went away: an app whose last window closed (and that isn't kept) becomes a
+    /// recent app. New windows have their app noted now, while it can still be looked up.
+    fn note_quits(&mut self, now: &[HWND]) {
+        for &h in now {
+            self.window_pins.entry(h.0 as isize).or_insert_with(|| pin_for_window(h));
+        }
+        let gone: Vec<HWND> = self.tasks.iter().copied().filter(|h| !now.contains(h)).collect();
+        for h in gone {
+            let Some(Some(pin)) = self.window_pins.remove(&(h.0 as isize)) else { continue };
+            let still_open = now.iter().any(|w| self.window_pins.get(&(w.0 as isize)).is_some_and(|p| p.as_ref().is_some_and(|p| p.id.eq_ignore_ascii_case(&pin.id))));
+            if still_open || self.pins.iter().any(|p| p.id.eq_ignore_ascii_case(&pin.id)) {
+                continue;
+            }
+            self.recents.retain(|p| !p.id.eq_ignore_ascii_case(&pin.id));
+            self.recents.insert(0, pin);
+            self.recents.truncate(RECENTS);
+            self.recents_dirty = true;
+        }
+    }
+
+    /// Time to look at the Trash again (it can change without any window event).
+    fn bin_due(&self) -> bool {
+        self.bin_checked.map_or(true, |t| t.elapsed().as_secs() >= 3)
+    }
+
+    /// Re-read the Trash state now and then; true if it changed.
+    fn check_bin(&mut self) -> bool {
+        if !self.bin_due() {
+            return false;
+        }
+        self.bin_checked = Some(std::time::Instant::now());
+        let full = stacks::bin_full();
+        std::mem::replace(&mut self.bin_full, full) != full
+    }
+
+    /// After the apps: up to three recently quit apps (not kept, not running), then the
+    /// Downloads stack and the Trash.
+    fn extra_hits(&self) -> Vec<Hit> {
+        let running: Vec<String> = self.tasks.iter().filter_map(|h| self.window_pins.get(&(h.0 as isize)).cloned().flatten().map(|p| p.id.to_lowercase())).collect();
+        let mut out: Vec<Hit> = self
+            .recents
+            .iter()
+            .filter(|r| !self.pins.iter().any(|p| p.id.eq_ignore_ascii_case(&r.id)) && !running.contains(&r.id.to_lowercase()))
+            .take(RECENTS)
+            .map(|r| Hit::Recent(pin_key(&r.id)))
+            .collect();
+        if stacks::downloads_dir().is_some() {
+            out.push(Hit::Downloads);
+        }
+        out.push(Hit::Trash(self.bin_full));
+        out
+    }
+
+    fn recent_of(&self, k: u64) -> Option<&DockPin> {
+        self.recents.iter().find(|p| pin_key(&p.id) == k)
+    }
+
+    /// A file drag over a bar: which item takes the files (highlighted), and on drop what to
+    /// do with them (run by the caller, outside this borrow).
+    pub fn drop_files(&mut self, hwnd: HWND, phase: stacks::DropPhase, pt: POINT, files: &[String]) -> (windows::Win32::System::Ole::DROPEFFECT, Option<stacks::DropAction>) {
+        use stacks::{DropAction, DropPhase};
+        use windows::Win32::System::Ole::{DROPEFFECT_COPY, DROPEFFECT_MOVE, DROPEFFECT_NONE};
+        let Some(i) = self.panels.iter().position(|p| p.hwnd == hwnd) else { return (DROPEFFECT_NONE, None) };
+        let reset = |b: &mut Self| {
+            let p = &mut b.panels[i];
+            p.mouse_x = None;
+            p.hover_icon = None;
+            p.set_hover(None, false);
+            b.layout(i);
+            unsafe {
+                SetTimer(hwnd, TIMER_COLLAPSE, 220, None);
+                if b.panels[i].autohide {
+                    SetTimer(hwnd, TIMER_AUTOHIDE, 700, None);
+                }
+            }
+        };
+        if phase == DropPhase::Leave || files.is_empty() {
+            reset(self);
+            return (DROPEFFECT_NONE, None);
+        }
+        let mut local = pt;
+        unsafe {
+            let _ = windows::Win32::Graphics::Gdi::ScreenToClient(hwnd, &mut local);
+        }
+        let (x, y) = (local.x as f32, local.y as f32);
+        if self.panels[i].tucked {
+            let _ = unsafe { KillTimer(hwnd, TIMER_TUCKED) };
+            self.panels[i].tuck(&self.comp, false);
+        }
+        let hit = self.panels[i].hit(x, y);
+        let program = |b: &Self, hit: Hit| -> Option<String> {
+            match hit {
+                Hit::Task(t) => stacks::program_for(tasks::exe_path(t)),
+                Hit::Pin(k) => stacks::program_for(b.pins.iter().find(|p| pin_key(&p.id) == k).map(|p| p.launch.clone())),
+                Hit::Recent(k) => stacks::program_for(b.recent_of(k).map(|p| p.launch.clone())),
+                _ => None,
+            }
+        };
+        let target = hit.and_then(|h| match h {
+            Hit::Trash(_) => Some((DROPEFFECT_MOVE, h, None)),
+            _ => program(self, h).map(|prog| (DROPEFFECT_COPY, h, Some(prog))),
+        });
+        if phase == DropPhase::Drop {
+            reset(self);
+            return match target {
+                Some((effect, Hit::Trash(_), _)) => {
+                    self.bin_checked = None;
+                    unsafe {
+                        SetTimer(hwnd, TIMER_BIN, 600, None);
+                    }
+                    (effect, Some(DropAction::Recycle(files.to_vec())))
+                }
+                Some((effect, h, Some(program))) => {
+                    self.bounce(h, 3);
+                    (effect, Some(DropAction::Open { program, files: files.to_vec() }))
+                }
+                _ => (DROPEFFECT_NONE, None),
+            };
+        }
+        // Over: magnify / highlight like the mouse would, and mark the item that takes it.
+        let magnify = self.settings.magnify;
+        let p = &mut self.panels[i];
+        let _ = unsafe { KillTimer(hwnd, TIMER_COLLAPSE) };
+        if !p.expanded {
+            p.set_expanded(true);
+        }
+        let (dl, dr) = p.dock_range();
+        p.mouse_x = (magnify && x >= dl && x <= dr).then_some(x);
+        let over = target.as_ref().map(|t| (t.0, t.1));
+        p.hover_icon = over.and_then(|(_, h)| p.items.iter().position(|it| it.hit == h));
+        match over {
+            Some((_, h)) if !magnify => p.set_hover(p.slot_rect(h), false),
+            _ => p.set_hover(None, false),
+        }
+        self.layout(i);
+        (over.map_or(DROPEFFECT_NONE, |t| t.0), None)
     }
 
     /// Dock order: each kept app in place (its windows, or its own icon while it isn't
@@ -896,6 +1084,14 @@ impl Bars {
                             }
                             self.bounce(Hit::Pin(k), 5);
                         }
+                        Some(Hit::Recent(k)) => {
+                            if let Some(pin) = self.recent_of(k) {
+                                launch_target(&pin.launch);
+                            }
+                            self.bounce(Hit::Recent(k), 5);
+                        }
+                        Some(Hit::Downloads) => return BarResult::DownloadsMenu,
+                        Some(Hit::Trash(_)) => stacks::open_bin(),
                         Some(Hit::Clock) => send_keys(&[VK_LWIN, VIRTUAL_KEY(b'N' as u16)]),
                         Some(Hit::TrayIcon(idx)) => tray::click(hwnd, idx, tray::Button::Left, p.anchor(x)),
                         Some(Hit::TrayMore) => return BarResult::TrayOverflow(p.anchor(x), p.s),
@@ -933,6 +1129,12 @@ impl Bars {
                             Some(pin) => BarResult::ItemMenu(None, pin.clone(), true),
                             None => BarResult::Handled,
                         },
+                        Some(Hit::Recent(k)) => match self.recent_of(k) {
+                            Some(pin) => BarResult::ItemMenu(None, pin.clone(), false),
+                            None => BarResult::Handled,
+                        },
+                        Some(Hit::Downloads) => BarResult::DownloadsMenu,
+                        Some(Hit::Trash(_)) => BarResult::TrashMenu,
                         // Input method switcher, as on Windows.
                         Some(Hit::Ime) => {
                             send_keys(&[VK_LWIN, VK_SPACE]);
@@ -980,6 +1182,9 @@ impl Bars {
                     // Cheap fallback for input-method changes we don't get events for.
                     self.update_ime();
                     self.check_fullscreen();
+                    if self.bin_due() {
+                        self.refresh(false);
+                    }
                     BarResult::Handled
                 }
                 WM_TIMER if wp.0 == TIMER_AUTOHIDE => {
@@ -1005,6 +1210,12 @@ impl Bars {
                     p.set_hover(None, false);
                     p.set_expanded(false);
                     self.layout(i);
+                    BarResult::Handled
+                }
+                WM_TIMER if wp.0 == TIMER_BIN => {
+                    let _ = KillTimer(hwnd, TIMER_BIN);
+                    self.bin_checked = None;
+                    self.refresh(false);
                     BarResult::Handled
                 }
                 WM_TIMER if wp.0 == TIMER_IME => {
@@ -1063,7 +1274,30 @@ fn icon_surface(
     hit: Hit,
 ) -> Option<CompositionDrawingSurface> {
     match hit {
-        Hit::Pin(k) => pin_surfaces
+        Hit::Downloads | Hit::Trash(_) => {
+            // Shell icons, cached among the pins' under fixed keys (the Trash full / empty).
+            let (key, path) = match hit {
+                Hit::Trash(full) => (if full { 2 } else { 1 }, stacks::BIN.to_string()),
+                _ => (3, stacks::downloads_dir()?.to_string_lossy().into_owned()),
+            };
+            pin_surfaces
+                .entry(key)
+                .or_insert_with(|| {
+                    let surface = comp.surface(ICON_PX, ICON_PX).ok()?;
+                    let bmp = unsafe { crate::iconloader::pixels(&gfx.wic, &crate::iconloader::Source::Shell(path), ICON_PX as u32).ok().and_then(|px| gfx.bitmap_from_pixels(&px, ICON_PX as u32, ICON_PX as u32)) };
+                    comp::draw(&surface, |dc| unsafe {
+                        if let Some(bmp) = &bmp {
+                            let m = ICON_PX * 0.07;
+                            let r = D2D_RECT_F { left: m, top: m, right: ICON_PX - m, bottom: ICON_PX - m };
+                            dc.DrawBitmap(bmp, Some(&r), 1.0, D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC, None, None);
+                        }
+                    })
+                    .ok()?;
+                    Some(surface)
+                })
+                .clone()
+        }
+        Hit::Pin(k) | Hit::Recent(k) => pin_surfaces
             .entry(k)
             .or_insert_with(|| {
                 let pin = pins.iter().find(|p| pin_key(&p.id) == k)?;
@@ -1209,7 +1443,7 @@ fn foreground_task(tasks: &[HWND]) -> HWND {
 
 /// Right-click menu of a dock item, laid out like Windows': the app's jump list (custom
 /// categories, Recent / Frequent, Tasks), then the app itself (opens a new window), "Keep in
-/// Dock" / "Remove from Dock" and "关闭窗口". Shift+right-click on a window gives the window
+/// Dock" / "Remove from Dock", "Show in Explorer", "关闭窗口" and closing all of the app's windows. Shift+right-click on a window gives the window
 /// menu (restore / minimize / maximize), as on Windows. WM_SYSCOMMAND is used because it also
 /// reaches windows of elevated apps. `task` is None for a kept app that is not running.
 pub fn task_menu(owner: HWND, task: Option<HWND>, pin: &DockPin, pinned: bool) -> MenuChoice {
@@ -1222,10 +1456,25 @@ pub fn task_menu(owner: HWND, task: Option<HWND>, pin: &DockPin, pinned: bool) -
     const NEW: usize = 1;
     const CLOSE: usize = 2;
     const KEEP: usize = 3;
+    const SHOW: usize = 4;
+    const CLOSE_ALL: usize = 5;
     const ENTRY_BASE: usize = 100;
     let app_id = task.and_then(jumplist::app_id).or_else(|| (!pin.id.is_empty()).then(|| pin.id.clone()));
     let sections = app_id.as_deref().map(jumplist::load).unwrap_or_default();
     let exe = task.and_then(tasks::exe_path);
+    // The program file, for "Show in Explorer" (not for packaged apps, whose folder is locked).
+    let file = exe
+        .clone()
+        .or_else(|| (!pin.launch.is_empty() && !pin.launch.starts_with("shell:")).then(|| pin.launch.clone()))
+        .filter(|p| {
+            let l = p.to_lowercase();
+            !l.contains(r"\windowsapps\") && !l.ends_with(r"\applicationframehost.exe") && std::path::Path::new(p).exists()
+        });
+    // All open windows of this app (for "Close all N windows").
+    let siblings: Vec<HWND> = match (&app_id, task) {
+        (Some(id), Some(_)) => task_windows().into_iter().filter(|&h| jumplist::app_id(h).is_some_and(|k| k.eq_ignore_ascii_case(id))).collect(),
+        _ => Vec::new(),
+    };
     let name = Some(pin.name.clone())
         .filter(|n| !n.is_empty())
         .or_else(|| app_id.as_deref().and_then(jumplist::app_name))
@@ -1282,8 +1531,16 @@ pub fn task_menu(owner: HWND, task: Option<HWND>, pin: &DockPin, pinned: bool) -
         if !pin.id.is_empty() {
             let _ = AppendMenuW(menu, MF_STRING, KEEP, &crate::i18n::h(if pinned { "从程序坞移除" } else { "保留在程序坞" }));
         }
+        if file.is_some() {
+            let _ = AppendMenuW(menu, MF_STRING, SHOW, &crate::i18n::h("在资源管理器中显示"));
+        }
         if task.is_some() {
+            let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
             let _ = AppendMenuW(menu, MF_STRING, CLOSE, &crate::i18n::h("关闭窗口"));
+            if siblings.len() > 1 {
+                let label = crate::util::wide(crate::i18n::fill(crate::i18n::tr("关闭全部 {} 个窗口"), &[&siblings.len().to_string()]));
+                let _ = AppendMenuW(menu, MF_STRING, CLOSE_ALL, PCWSTR(label.as_ptr()));
+            }
         }
 
         let mut pt = POINT::default();
@@ -1305,6 +1562,17 @@ pub fn task_menu(owner: HWND, task: Option<HWND>, pin: &DockPin, pinned: bool) -
             CLOSE => {
                 if let Some(t) = task {
                     let _ = PostMessageW(t, WM_SYSCOMMAND, WPARAM(SC_CLOSE as usize), LPARAM(0));
+                }
+            }
+            SHOW => {
+                if let Some(f) = &file {
+                    use std::os::windows::process::CommandExt;
+                    let _ = std::process::Command::new("explorer.exe").raw_arg(format!("/select,\"{f}\"")).spawn();
+                }
+            }
+            CLOSE_ALL => {
+                for &h in &siblings {
+                    let _ = PostMessageW(h, WM_SYSCOMMAND, WPARAM(SC_CLOSE as usize), LPARAM(0));
                 }
             }
             KEEP => choice = if pinned { MenuChoice::Remove } else { MenuChoice::Keep },

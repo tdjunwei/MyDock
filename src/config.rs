@@ -40,6 +40,8 @@ pub struct BarConfig {
     pub pinned: Vec<DockPin>,
     /// The default pins were added once (so removing them all sticks).
     pub pins_seeded: bool,
+    /// Recently quit apps (the dock shows up to three after a divider).
+    pub recent: Vec<DockPin>,
     /// Slide the dock away until the mouse touches the bottom edge.
     pub autohide: bool,
     /// macOS-style Alt+Tab (one icon per app); off = the Windows switcher.
@@ -74,6 +76,7 @@ impl Default for BarConfig {
             transparency: 0.7,
             pinned: Vec::new(),
             pins_seeded: false,
+            recent: Vec::new(),
             autohide: false,
             app_switcher: true,
             spotlight: true,

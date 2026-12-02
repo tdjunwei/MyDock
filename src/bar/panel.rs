@@ -43,6 +43,8 @@ pub const TRAY_CELL: f32 = 30.0;
 const ANIM_MS: u64 = 160;
 /// How high a bouncing icon hops.
 const BOUNCE: f32 = 16.0;
+/// Room for a divider in the dock (DIPs).
+const GAP: f32 = 14.0;
 
 /// An icon being dragged along the dock (reorder) or off it (remove).
 #[derive(Clone, Copy, Debug)]
@@ -114,6 +116,11 @@ pub struct Panel {
     pub autohide: bool,
     /// Hidden below the edge; only a thin strip on the bottom edge takes the mouse.
     pub tucked: bool,
+    /// Icons shrink by this much when the dock would run into the screen edge or the tray.
+    fit: f32,
+    /// Item indices with a divider before them (recent apps, then Downloads / Trash).
+    breaks: Vec<usize>,
+    dividers: Vec<SpriteVisual>,
 }
 
 fn appbar_data(hwnd: HWND) -> APPBARDATA {
@@ -290,6 +297,9 @@ impl Panel {
                 drag: None,
                 autohide: settings.autohide,
                 tucked: settings.autohide,
+                fit: 1.0,
+                breaks: Vec::new(),
+                dividers: Vec::new(),
             };
             if panel.tucked {
                 panel.root.SetOffset(v3(0.0, total_h as f32, 0.0))?;
@@ -439,9 +449,8 @@ impl Panel {
 
     /// Where a dragged icon would land (item index, within its section).
     pub fn drag_target(&self, d: &Drag) -> usize {
-        let slot = (ICON * self.s).round() + SPACING * self.s;
-        let n = self.items.len();
-        let base_left = ((self.w - n as f32 * slot) / 2.0).round();
+        let slot = self.slot();
+        let base_left = self.base_left();
         let t = ((d.x - base_left) / slot).floor().max(0.0) as usize;
         t.clamp(d.lo, d.hi.max(d.lo))
     }
@@ -482,9 +491,68 @@ impl Panel {
             let _ = children.Remove(&gone.visual);
             let _ = children.Remove(&gone.dot);
         }
-        // The dock capsule hugs the resting icons.
+        // Dividers: before the recent apps, and before the Downloads / Trash.
+        let side = |h: &Hit| matches!(h, Hit::Recent(_) | Hit::Downloads | Hit::Trash(_));
+        self.breaks = (1..hits.len())
+            .filter(|&k| (side(&hits[k]) && !side(&hits[k - 1])) || (matches!(hits[k], Hit::Downloads | Hit::Trash(_)) && matches!(hits[k - 1], Hit::Recent(_))))
+            .collect();
+        while self.dividers.len() < self.breaks.len() {
+            let line = comp.sprite_with_color(color(90, 255, 255, 255))?;
+            line.SetImplicitAnimations(&comp.implicit_ease(&["Offset"], ANIM_MS)?)?;
+            children.InsertAtTop(&line)?;
+            self.dividers.push(line);
+        }
+        for gone in self.dividers.drain(self.breaks.len()..) {
+            let _ = children.Remove(&gone);
+        }
+        self.fit = self.fit_now();
+        self.place_capsule(comp)
+    }
+
+    /// Room between the left edge and the tray / clock, for a centered dock: icons shrink
+    /// (down to half) once a full-size row would not fit.
+    fn fit_now(&self) -> f32 {
+        let s = self.s;
+        let full = self.items.len() as f32 * ((ICON * s).round() + SPACING * s) + self.breaks.len() as f32 * GAP * s + 12.0 * s;
+        let tray_w = self.tray.Size().map(|z| z.X).unwrap_or(0.0);
+        let right = self.tray_right() - tray_w - 16.0 * s;
+        let half = (self.w / 2.0 - 8.0 * s).min(right - self.w / 2.0);
+        if full <= 0.0 || 2.0 * half >= full {
+            1.0
+        } else {
+            (2.0 * half / full).clamp(0.5, 1.0)
+        }
+    }
+
+    /// Width of one dock slot (icon plus spacing) at the current fit.
+    fn slot(&self) -> f32 {
+        ((ICON * self.s).round() + SPACING * self.s) * self.fit
+    }
+
+    /// Space taken by one divider.
+    fn gap(&self) -> f32 {
+        GAP * self.s * self.fit
+    }
+
+    /// Width of the resting row (icons and dividers).
+    fn row_width(&self) -> f32 {
+        self.items.len() as f32 * self.slot() + self.breaks.len() as f32 * self.gap()
+    }
+
+    fn base_left(&self) -> f32 {
+        ((self.w - self.row_width()) / 2.0).round()
+    }
+
+    /// Left edge of item `i` in the resting row.
+    fn rest_left(&self, i: usize) -> f32 {
+        let before = self.breaks.iter().filter(|&&b| b <= i).count() as f32;
+        self.base_left() + self.slot() * i as f32 + self.gap() * before
+    }
+
+    /// The dock capsule hugs the resting icons.
+    fn place_capsule(&mut self, comp: &Comp) -> Result<()> {
         let (cap_top, cap_h) = capsule_band(self.extra, self.bar_h, self.s);
-        let width = self.items.len() as f32 * (icon + SPACING * self.s) + 12.0 * self.s;
+        let width = self.row_width() + 12.0 * self.s;
         self.dock_glass.set_size(comp, width, cap_h)?;
         self.dock_glass.root.SetOffset(v3(((self.w - width) / 2.0).round(), cap_top, 0.0))?;
         Ok(())
@@ -494,12 +562,17 @@ impl Panel {
     /// bar, minimized ones no indicator and a slightly faded icon.
     pub fn layout(&mut self, comp: &Comp, settings: &Settings, active: HWND) -> Result<()> {
         let s = self.s;
+        // The tray may have grown or shrunk since: fit the row again.
+        let fit = self.fit_now();
+        if (fit - self.fit).abs() > 0.001 {
+            self.fit = fit;
+            self.place_capsule(comp)?;
+        }
         let icon = (ICON * s).round();
-        let spacing = SPACING * s;
-        let slot = icon + spacing;
+        let slot = self.slot();
         let n = self.items.len();
-        let base_total = n as f32 * slot;
-        let base_left = ((self.w - base_total) / 2.0).round();
+        let gap = self.gap();
+        let rest: Vec<f32> = (0..n).map(|i| self.rest_left(i)).collect();
         let max_scale = if settings.magnify { settings.magnify_scale.max(1.0) } else { 1.0 };
         let radius = slot * 3.0;
 
@@ -507,24 +580,26 @@ impl Panel {
         let scales: Vec<f32> = (0..n)
             .map(|i| match self.mouse_x {
                 Some(mx) if max_scale > 1.0 => {
-                    let center = base_left + slot * (i as f32 + 0.5);
+                    let center = rest[i] + slot / 2.0;
                     let t = ((mx - center).abs() / radius).min(1.0);
                     1.0 + (max_scale - 1.0) * (1.0 + (PI * t).cos()) / 2.0
                 }
                 _ => 1.0,
             })
             .collect();
-        let total: f32 = scales.iter().map(|sc| slot * sc).sum();
+        let total: f32 = scales.iter().map(|sc| slot * sc).sum::<f32>() + gap * self.breaks.len() as f32;
+        let gaps_before = |i: usize, breaks: &[usize]| breaks.iter().filter(|&&b| b <= i).count() as f32;
         // Anchor the row at the cursor (as macOS / Plank do): the point under the mouse in
         // the resting layout stays under the mouse, and neighbours are pushed outward. Plain
         // re-centering would slide the hovered icon away from the cursor and make the row
         // jitter sideways as the mouse moves.
         let mut x = match self.mouse_x {
             Some(mx) if max_scale > 1.0 && n > 0 => {
-                let u = ((mx - base_left) / slot).clamp(0.0, n as f32);
-                let whole = (u.floor() as usize).min(n - 1);
-                let before: f32 = scales[..whole].iter().map(|sc| slot * sc).sum();
-                let within = (u - whole as f32) * slot * scales[whole];
+                // The resting item under the mouse, and how far into it.
+                let whole = (0..n).rev().find(|&i| rest[i] <= mx).unwrap_or(0);
+                let u = ((mx - rest[whole]) / slot).clamp(0.0, 1.0);
+                let before: f32 = scales[..whole].iter().map(|sc| slot * sc).sum::<f32>() + gap * gaps_before(whole, &self.breaks);
+                let within = u * slot * scales[whole];
                 mx - (before + within)
             }
             _ => ((self.w - total) / 2.0).round(),
@@ -540,7 +615,17 @@ impl Panel {
         let target = drag.map(|d| self.drag_target(&d));
         let removing = drag.is_some_and(|d| self.drag_removing(&d));
         let extra = self.extra;
+        let breaks = self.breaks.clone();
+        let mut divider_x = Vec::with_capacity(breaks.len());
         for (idx, (item, sc)) in self.items.iter_mut().zip(&scales).enumerate() {
+            if breaks.contains(&idx) {
+                if drag.is_some() {
+                    divider_x.push(rest[idx] - gap / 2.0);
+                } else {
+                    divider_x.push(x + gap / 2.0);
+                    x += gap;
+                }
+            }
             if let (Some(d), Some(t)) = (drag, target) {
                 let pos = if idx == d.from {
                     t
@@ -548,13 +633,13 @@ impl Panel {
                     let j = if idx > d.from { idx - 1 } else { idx };
                     if j >= t { j + 1 } else { j }
                 };
-                let rest = base_left + slot * (pos as f32 + 0.5);
+                let rest = rest[pos.min(n - 1)] + slot / 2.0;
                 let (cx, lift, scale) = if idx == d.from {
                     // Up to the window's top edge (beyond it the icon would be cut off).
                     let rise = ((icon_bottom - icon / 2.0) - d.y).clamp(0.0, extra.max(0.0) + 2.0 * s);
-                    (d.x, rise, 1.12)
+                    (d.x, rise, 1.12 * fit)
                 } else {
-                    (rest, 0.0, 1.0)
+                    (rest, 0.0, fit)
                 };
                 item.visual.SetOffset(v3(cx - icon / 2.0, icon_bottom - icon - lift, 0.0))?;
                 item.visual.SetScale(v3(scale, scale, 1.0))?;
@@ -562,7 +647,7 @@ impl Panel {
                 item.dot.SetIsVisible(idx != d.from && item.dot.IsVisible().unwrap_or(false))?;
                 let dw = item.dot.Size().map(|z| z.X).unwrap_or(0.0);
                 item.dot.SetOffset(v3(rest - dw / 2.0, cap_top + cap_h - (4.0 * s).round() - 1.0 * s, 0.0))?;
-                slots.push((D2D_RECT_F { left: rest - slot / 2.0, top: icon_bottom - icon, right: rest + slot / 2.0, bottom: self.extra + self.bar_h }, item.hit));
+                slots.push((D2D_RECT_F { left: rest - slot / 2.0, top: icon_bottom - icon * fit, right: rest + slot / 2.0, bottom: self.extra + self.bar_h }, item.hit));
                 continue;
             }
             // Without magnification the hovered icon still answers: it lifts and grows a
@@ -582,8 +667,8 @@ impl Panel {
                 item.placed = true;
             }
             item.visual.SetOffset(v3(center - icon / 2.0, icon_bottom - icon - lift, 0.0))?;
-            item.visual.SetScale(v3(sc * react, sc * react, 1.0))?;
-            item.scale = sc * react;
+            item.visual.SetScale(v3(sc * react * fit, sc * react * fit, 1.0))?;
+            item.scale = sc * react * fit;
 
             let d = (4.0 * s).round();
             let (open, is_active) = match item.hit {
@@ -602,9 +687,15 @@ impl Panel {
             let minimized = matches!(item.hit, Hit::Task(_)) && !open;
             item.visual.SetOpacity(if minimized { 0.6 } else { 1.0 })?;
 
-            let top = icon_bottom - icon * sc;
+            let top = icon_bottom - icon * sc * fit;
             slots.push((D2D_RECT_F { left: x, top, right: x + width, bottom: self.extra + self.bar_h }, item.hit));
             x += width;
+        }
+        // Dividers: a thin line in each gap, as tall as most of an icon.
+        let (lw, lh) = ((1.0 * s).max(1.0).round(), (icon * fit * 0.62).round());
+        for (line, dx) in self.dividers.iter().zip(&divider_x) {
+            line.SetSize(v2(lw, lh))?;
+            line.SetOffset(v3((dx - lw / 2.0).round(), (icon_bottom - icon * fit / 2.0 - lh / 2.0).round(), 0.0))?;
         }
         let (cx, clock_w) = self.clock_rect();
         slots.push((D2D_RECT_F { left: cx, top: self.extra, right: cx + clock_w, bottom: self.extra + self.bar_h }, Hit::Clock));
@@ -667,9 +758,9 @@ impl Panel {
     /// side). Magnification only applies while the mouse is inside it — otherwise moving to
     /// the tray would drag the anchored icon row across the bar.
     pub fn dock_range(&self) -> (f32, f32) {
-        let slot = (ICON * self.s).round() + SPACING * self.s;
-        let total = self.items.len() as f32 * slot;
-        let left = ((self.w - total) / 2.0).round();
+        let slot = self.slot();
+        let total = self.row_width();
+        let left = self.base_left();
         (left - slot * 0.5, left + total + slot * 0.5)
     }
 

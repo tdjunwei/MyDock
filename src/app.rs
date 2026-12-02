@@ -184,6 +184,7 @@ impl App {
             self.cfg.save();
         }
         self.bars.set_pins(self.cfg.bar.pinned.clone());
+        self.bars.set_recents(self.cfg.bar.recent.clone());
         if let Err(e) = self.bars.enable(bar::Settings::from(&self.cfg.bar)) {
             log!("bar failed: {e}");
             self.disable_bar();
@@ -448,7 +449,16 @@ fn with_app<R>(f: impl FnOnce(&mut App) -> R) -> Option<R> {
 
 /// Messages for our bar windows are routed here so they can reach the shared app state.
 pub fn bar_event(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
-    match with_app(|a| a.bars.handle(hwnd, msg, wp, lp))? {
+    let result = with_app(|a| {
+        let r = a.bars.handle(hwnd, msg, wp, lp);
+        // A window closing may have made its app a recent one: keep that list.
+        if let Some(recent) = a.bars.take_recents() {
+            a.cfg.bar.recent = recent;
+            a.cfg.save();
+        }
+        r
+    })?;
+    match result {
         BarResult::Unhandled => None,
         BarResult::Handled => Some(LRESULT(0)),
         BarResult::ShowMenu => {
@@ -471,6 +481,14 @@ pub fn bar_event(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT
             };
             Some(LRESULT(0))
         }
+        BarResult::DownloadsMenu => {
+            bar::stacks::downloads_menu(hwnd);
+            Some(LRESULT(0))
+        }
+        BarResult::TrashMenu => {
+            bar::stacks::trash_menu(hwnd);
+            Some(LRESULT(0))
+        }
         BarResult::PinsChanged => {
             with_app(|a| {
                 a.cfg.bar.pinned = a.bars.pins().to_vec();
@@ -479,6 +497,11 @@ pub fn bar_event(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT
             Some(LRESULT(0))
         }
     }
+}
+
+/// Files dragged over / dropped on a bar (from its drop target).
+pub fn bar_drop(hwnd: HWND, phase: bar::stacks::DropPhase, pt: POINT, files: &[String]) -> Option<(windows::Win32::System::Ole::DROPEFFECT, Option<bar::stacks::DropAction>)> {
+    with_app(|a| a.bars.drop_files(hwnd, phase, pt, files))
 }
 
 pub fn run() -> Result<()> {
