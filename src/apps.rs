@@ -393,11 +393,14 @@ impl AppEntry {
         unsafe {
             let Ok(item) = self.item() else { return };
             let Ok(pidl) = SHGetIDListFromObject(&item) else { return };
+            // A plain exe starts in its own folder (shortcuts carry their own).
+            let dir = crate::util::wide(crate::launch::work_dir(&self.parsing_name()));
             let mut info = SHELLEXECUTEINFOW {
                 cbSize: std::mem::size_of::<SHELLEXECUTEINFOW>() as u32,
                 fMask: SEE_MASK_INVOKEIDLIST,
                 hwnd: HWND::default(),
                 lpIDList: pidl as *mut _,
+                lpDirectory: windows::core::PCWSTR(dir.as_ptr()),
                 nShow: SW_SHOWNORMAL.0,
                 ..Default::default()
             };

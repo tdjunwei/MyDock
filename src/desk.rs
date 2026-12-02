@@ -1796,7 +1796,8 @@ impl Desk {
         let path = HSTRING::from(self.items[self.cards[i].items[n]].path.as_os_str());
         unsafe {
             if !crate::launch::unelevated(&path.to_string(), "", "") {
-                let _ = ShellExecuteW(self.host, w!("open"), &path, PCWSTR::null(), PCWSTR::null(), SW_SHOWNORMAL);
+                let dir = HSTRING::from(crate::launch::work_dir(&path.to_string()));
+                let _ = ShellExecuteW(self.host, w!("open"), &path, PCWSTR::null(), &dir, SW_SHOWNORMAL);
             }
         }
     }

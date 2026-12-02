@@ -32,6 +32,18 @@ pub fn is_elevated() -> bool {
     })
 }
 
+/// The folder a program or file should start in: its own folder when `target` is a file on
+/// disk (as Explorer does on a double-click), else "" (URLs, `shell:` names). Without it the
+/// app inherits MyDock's working folder, and some (Steam, for one) write their files there.
+pub fn work_dir(target: &str) -> String {
+    let p = std::path::Path::new(target.trim().trim_matches('"'));
+    if p.is_absolute() && p.is_file() {
+        p.parent().map(|d| d.to_string_lossy().into_owned()).unwrap_or_default()
+    } else {
+        String::new()
+    }
+}
+
 /// While elevated: start `file` (path, URL, `shell:AppsFolder\…`) through Explorer so it runs
 /// with normal rights. Returns false when not elevated or Explorer could not do it — the
 /// caller then launches it itself.
@@ -39,6 +51,8 @@ pub fn unelevated(file: &str, args: &str, dir: &str) -> bool {
     if !is_elevated() {
         return false;
     }
+    let own = work_dir(file);
+    let dir = if dir.is_empty() { own.as_str() } else { dir };
     match unsafe { via_explorer(file, args, dir) } {
         Ok(()) => true,
         Err(e) => {

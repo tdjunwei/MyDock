@@ -2566,9 +2566,10 @@ pub fn launch_target(target: &str) {
     if target.is_empty() || crate::launch::unelevated(target, "", "") {
         return;
     }
+    let dir = crate::util::wide(crate::launch::work_dir(target));
     let target = crate::util::wide(target);
     unsafe {
-        let _ = ShellExecuteW(HWND::default(), w!("open"), PCWSTR(target.as_ptr()), PCWSTR::null(), PCWSTR::null(), SW_SHOWNORMAL);
+        let _ = ShellExecuteW(HWND::default(), w!("open"), PCWSTR(target.as_ptr()), PCWSTR::null(), PCWSTR(dir.as_ptr()), SW_SHOWNORMAL);
     }
 }
 

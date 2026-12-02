@@ -199,9 +199,9 @@ impl DropAction {
                 if crate::launch::unelevated(&program, &args, "") {
                     return;
                 }
-                let (p, a) = (crate::util::wide(&program), crate::util::wide(&args));
+                let (p, a, d) = (crate::util::wide(&program), crate::util::wide(&args), crate::util::wide(crate::launch::work_dir(&program)));
                 unsafe {
-                    let _ = ShellExecuteW(HWND::default(), w!("open"), PCWSTR(p.as_ptr()), PCWSTR(a.as_ptr()), PCWSTR::null(), SW_SHOWNORMAL);
+                    let _ = ShellExecuteW(HWND::default(), w!("open"), PCWSTR(p.as_ptr()), PCWSTR(a.as_ptr()), PCWSTR(d.as_ptr()), SW_SHOWNORMAL);
                 }
             }
             DropAction::Recycle(files) => recycle(owner, &files),
