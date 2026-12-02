@@ -1033,6 +1033,30 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             refresh_weather();
             LRESULT(0)
         }
+        m if m == crate::desk::WM_DESK_MEDIA_CMD => {
+            // Through the island's player watch (the session shown); without the island,
+            // the media keys every player understands.
+            let sent = with_app(|a| {
+                let Some(island) = &a.island else { return false };
+                island.media_cmd(match wp.0 {
+                    0 => crate::media::Cmd::Prev,
+                    1 => crate::media::Cmd::PlayPause,
+                    _ => crate::media::Cmd::Next,
+                });
+                true
+            })
+            .unwrap_or(false);
+            if !sent {
+                use windows::Win32::UI::Input::KeyboardAndMouse::{VK_MEDIA_NEXT_TRACK, VK_MEDIA_PLAY_PAUSE, VK_MEDIA_PREV_TRACK};
+                let key = match wp.0 {
+                    0 => VK_MEDIA_PREV_TRACK,
+                    1 => VK_MEDIA_PLAY_PAUSE,
+                    _ => VK_MEDIA_NEXT_TRACK,
+                };
+                bar::send_keys(&[key]);
+            }
+            LRESULT(0)
+        }
         m if m == crate::desk::WM_DESK_EDIT => {
             crate::settings::show_tab(&format!("widgets:{}", wp.0));
             let was_open = crate::settings::is_open();
@@ -2068,6 +2092,9 @@ fn watch_batteries(host: HWND) {
     });
 }
 
+/// The town name last found for Windows' location (latitude, longitude, name).
+static PLACE_NAME: std::sync::Mutex<Option<(f64, f64, String)>> = std::sync::Mutex::new(None);
+
 /// Weather fetched off the UI thread: (weather, no place to ask for, the place found).
 static WEATHER: std::sync::Mutex<Option<(Option<crate::weather::Weather>, bool, Option<(f64, f64, String)>)>> = std::sync::Mutex::new(None);
 
@@ -2086,7 +2113,24 @@ fn refresh_weather() {
     let lang = crate::i18n::tag().to_string();
     std::thread::spawn(move || {
         let found = if city.trim().is_empty() {
-            crate::weather::locate().map(|(la, lo)| (la, lo, String::new()))
+            // Where Windows says this PC is, named by a reverse lookup (kept while it stays
+            // within a few kilometres, so it is asked rarely).
+            crate::weather::locate().map(|(la, lo)| {
+                let cached = PLACE_NAME.lock().ok().and_then(|c| c.clone()).filter(|(a, b, _)| (a - la).abs() < 0.05 && (b - lo).abs() < 0.05);
+                let name = match cached {
+                    Some((_, _, n)) => n,
+                    None => {
+                        let n = crate::weather::place_name(la, lo, &lang).unwrap_or_default();
+                        if !n.is_empty() {
+                            if let Ok(mut c) = PLACE_NAME.lock() {
+                                *c = Some((la, lo, n.clone()));
+                            }
+                        }
+                        n
+                    }
+                };
+                (la, lo, name)
+            })
         } else {
             place.clone().or_else(|| crate::weather::geocode(city.trim(), &lang))
         };

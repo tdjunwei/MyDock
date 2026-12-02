@@ -109,6 +109,20 @@ fn parse_geocode(body: &str) -> Option<(f64, f64, String)> {
     Some((lat, lon, name))
 }
 
+/// The town at a place found by Windows' location (Open-Meteo has no reverse lookup):
+/// BigDataCloud's free client endpoint; only the coordinates are sent. Blocking.
+pub fn place_name(lat: f64, lon: f64, lang: &str) -> Option<String> {
+    let lang = if lang.to_ascii_lowercase().starts_with("zh") { "zh" } else { "en" };
+    let url = format!("https://api.bigdatacloud.net/data/reverse-geocode-client?latitude={lat:.3}&longitude={lon:.3}&localityLanguage={lang}");
+    let v: serde_json::Value = serde_json::from_str(&get_string(&url).ok()?).ok()?;
+    ["city", "locality", "principalSubdivision"]
+        .iter()
+        .filter_map(|k| v.get(*k).and_then(|x| x.as_str()))
+        .map(str::trim)
+        .find(|n| !n.is_empty())
+        .map(str::to_string)
+}
+
 /// Current weather and forecast for a place. Blocking; call off the UI thread.
 pub fn fetch(lat: f64, lon: f64, place: &str) -> Option<Weather> {
     if !lat.is_finite() || !lon.is_finite() {

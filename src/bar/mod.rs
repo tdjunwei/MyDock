@@ -2365,7 +2365,7 @@ unsafe fn draw_start_glyph(dc: &windows::Win32::Graphics::Direct2D::ID2D1DeviceC
 }
 
 /// Press and release `keys` (as a chord).
-fn send_keys(keys: &[VIRTUAL_KEY]) {
+pub fn send_keys(keys: &[VIRTUAL_KEY]) {
     let key = |vk: VIRTUAL_KEY, up: bool| INPUT {
         r#type: INPUT_KEYBOARD,
         Anonymous: INPUT_0 {

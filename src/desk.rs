@@ -71,6 +71,8 @@ const ANIM_MS: f32 = 240.0;
 /// Hover highlight glide length.
 const GLIDE_MS: f32 = 120.0;
 
+/// A music widget button (wParam: 0 previous, 1 play / pause, 2 next).
+pub const WM_DESK_MEDIA_CMD: u32 = WM_APP + 68;
 /// A widget asks to be edited in Settings (wParam = its id).
 pub const WM_DESK_EDIT: u32 = WM_APP + 64;
 pub use widgets::{today, COLORS, KINDS, SIZES, STYLES};
@@ -1169,6 +1171,12 @@ impl Desk {
             let _ = KillTimer(self.host, TIMER_DESK_ANIM);
         }
         for i in 0..self.cards.len() {
+            if let Some(v) = &self.cards[i].view {
+                unsafe {
+                    let _ = v.root.SetTransform2(&Matrix3x2::identity());
+                    let _ = v.shadow.SetTransform2(&Matrix3x2::identity());
+                }
+            }
             self.position(i);
             self.draw(i);
         }
@@ -1964,32 +1972,97 @@ impl Desk {
 
     /// A widget changed size: its card glides to it (and the width follows at once).
     fn resize_widget(&mut self, i: usize) {
+        let before = self.geometry(i);
         let (w, h) = size_of(&self.cards[i], self.s, &self.cfg);
-        let (x, y, old_w, old_h) = (self.cards[i].x, self.cards[i].y, self.cards[i].w, self.cards[i].h);
-        // Grown onto another card: take the new size and slide to the nearest free spot.
         self.cards[i].w = w;
         self.cards[i].h = h;
-        if (w > old_w || h > old_h) && self.overlaps(i, x, y) {
-            if let Some((nx, ny)) = self.free_spot_near(i, x, y) {
-                self.cards[i].x = nx;
-                self.cards[i].y = ny;
-                let id = self.cards[i].kind.id();
-                self.cfg.positions.insert(id, [nx, ny]);
-                self.dirty = true;
-                self.ensure_view(i);
-                self.draw(i);
-                self.slide_card(i, x, y);
-                self.update_hit();
-                self.commit();
-                return;
+        self.fit_on_screen(i, before);
+        self.settle(&[(i, before)]);
+    }
+
+    /// Card `i`'s place and size: (x, y, w, h).
+    fn geometry(&self, i: usize) -> (i32, i32, i32, i32) {
+        let c = &self.cards[i];
+        (c.x, c.y, c.w, c.h)
+    }
+
+    /// Card `i` changed size from `before`: keep it to the edge of the screen it sat near
+    /// (right half: its right edge stays, lower half: its bottom), inside the screen, and off
+    /// other cards (sliding to the nearest free spot).
+    fn fit_on_screen(&mut self, i: usize, before: (i32, i32, i32, i32)) {
+        let (bx, by, bw, bh) = before;
+        let (w, h) = (self.cards[i].w, self.cards[i].h);
+        let center = (bx + bw / 2, by + bh / 2);
+        let Some(m) = self
+            .screens
+            .iter()
+            .map(|s| s.monitor)
+            .find(|m| center.0 >= m.left && center.0 < m.right && center.1 >= m.top && center.1 < m.bottom)
+            .or_else(|| self.screens.first().map(|s| s.monitor))
+        else {
+            return;
+        };
+        let margin = (MARGIN * self.s) as i32;
+        let right_half = center.0 > (m.left + m.right) / 2;
+        let lower_half = center.1 > (m.top + m.bottom) / 2;
+        let mut x = if right_half { bx + bw - w } else { bx };
+        let mut y = if lower_half { by + bh - h } else { by };
+        let (top, bottom) = (self.top_of(&m) + self.top_margin(), m.bottom - margin);
+        x = x.clamp(m.left + margin, (m.right - margin - w).max(m.left + margin));
+        y = y.clamp(top, (bottom - h).max(top));
+        if self.overlaps(i, x, y) {
+            if let Some((fx, fy)) = self.free_spot_near(i, x, y) {
+                x = fx;
+                y = fy;
             }
         }
-        // Otherwise it grows or shrinks in place (and cards below make room).
-        self.cards[i].h = old_h;
-        if w != old_w {
+        self.cards[i].x = x;
+        self.cards[i].y = y;
+        let id = self.cards[i].kind.id();
+        self.cfg.positions.insert(id, [x, y]);
+        self.dirty = true;
+    }
+
+    /// Cards changed place and size (from the given geometry): draw them at the new size and
+    /// let each grow or shrink from the old one while it glides over (≈260 ms).
+    fn settle(&mut self, moved: &[(usize, (i32, i32, i32, i32))]) {
+        const MS: f32 = 260.0;
+        for &(i, (bx, by, bw, bh)) in moved {
+            self.ensure_view(i);
+            self.position(i);
             self.draw(i);
+            let card = &self.cards[i];
+            let (w, h) = (card.w.max(1) as f32, card.h.max(1) as f32);
+            let Some(v) = &card.view else { continue };
+            unsafe {
+                // Grow from the old size about the card's top-left (the slide moves it).
+                if let Ok(scale) = self.gfx.dcomp.CreateScaleTransform() {
+                    if let (Some(sx), Some(sy)) = (self.ease(bw as f32 / w, 1.0, MS), self.ease(bh as f32 / h, 1.0, MS)) {
+                        let _ = scale.SetScaleX(&sx);
+                        let _ = scale.SetScaleY(&sy);
+                        let _ = v.root.SetTransform(&scale);
+                    }
+                }
+                let m = SHADOW * self.s;
+                if let Ok(scale) = self.gfx.dcomp.CreateScaleTransform() {
+                    if let (Some(sx), Some(sy)) = (self.ease(bw as f32 / w, 1.0, MS), self.ease(bh as f32 / h, 1.0, MS)) {
+                        let _ = scale.SetCenterX2(m);
+                        let _ = scale.SetCenterY2(m);
+                        let _ = scale.SetScaleX(&sx);
+                        let _ = scale.SetScaleY(&sy);
+                        let _ = v.shadow.SetTransform(&scale);
+                    }
+                }
+            }
+            if (bx, by) != (self.cards[i].x, self.cards[i].y) {
+                self.slide_card(i, bx, by);
+            }
         }
-        self.resize_card(i);
+        self.update_hit();
+        self.commit();
+        unsafe {
+            SetTimer(self.host, TIMER_DESK_ANIM, MS as u32 + 40, None);
+        }
     }
 
     fn widget_click(&mut self, i: usize, id: u32, pt: POINT) {
@@ -2007,6 +2080,19 @@ impl Desk {
             widgets::Click::Edit => unsafe {
                 let _ = PostMessageW(self.host, WM_DESK_EDIT, WPARAM(id as usize), LPARAM(0));
             },
+            widgets::Click::Media(k) => {
+                unsafe {
+                    let _ = PostMessageW(self.host, WM_DESK_MEDIA_CMD, WPARAM(k), LPARAM(0));
+                }
+                // Show the new state at once; the player confirms it a moment later.
+                if k == 1 {
+                    if let Some(m) = &mut self.feeds.media {
+                        m.playing = !m.playing;
+                    }
+                    self.draw(i);
+                    self.commit();
+                }
+            }
             widgets::Click::Task(k) => {
                 let today = widgets::today();
                 if let Some(t) = self.cfg.items.iter_mut().find(|w| w.id == id).and_then(|w| w.tasks.get_mut(k)) {
@@ -2084,6 +2170,54 @@ impl Desk {
     /// widgets came or went (or the size setting changed).
     pub fn set_widgets(&mut self, items: Vec<crate::config::Widget>, scale: f32) {
         let same_set = items.len() == self.cfg.items.len() && items.iter().zip(&self.cfg.items).all(|(a, b)| a.id == b.id && a.kind == b.kind);
+        if same_set && (scale - self.cfg.widget_scale).abs() > 0.001 {
+            // All widgets to a new size: each keeps to its screen edge and grows or shrinks
+            // there, smoothly.
+            let k = widget_scale(&DeskConfig { widget_scale: scale, ..Default::default() }) / widget_scale(&self.cfg);
+            self.cfg.items = items;
+            self.cfg.widget_scale = scale;
+            let margin = (MARGIN * self.s) as i32;
+            let mut moved = Vec::new();
+            for i in 0..self.cards.len() {
+                if !matches!(self.cards[i].kind, Kind::Widget(_)) || self.cards[i].x == i32::MIN {
+                    continue;
+                }
+                let before = self.geometry(i);
+                let (bx, by, bw, bh) = before;
+                let (w, h) = size_of(&self.cards[i], self.s, &self.cfg);
+                // Scale the layout about the screen corner the card is nearest, so a grid of
+                // widgets stays a grid (gaps scale too) and keeps to its corner.
+                let center = (bx + bw / 2, by + bh / 2);
+                if let Some(m) = self.screens.iter().map(|s| s.monitor).find(|m| center.0 >= m.left && center.0 < m.right && center.1 >= m.top && center.1 < m.bottom) {
+                    let top = self.top_of(&m) + self.top_margin();
+                    let scale_from = |edge: i32, d: i32| edge + ((d - edge) as f32 * k).round() as i32;
+                    let x = if center.0 > (m.left + m.right) / 2 {
+                        let right = m.right - margin;
+                        right - scale_from(0, right - (bx + bw)) - w
+                    } else {
+                        scale_from(m.left + margin, bx)
+                    };
+                    let y = if center.1 > (m.top + m.bottom) / 2 {
+                        let bottom = m.bottom - margin;
+                        bottom - scale_from(0, bottom - (by + bh)) - h
+                    } else {
+                        scale_from(top, by)
+                    };
+                    self.cards[i].x = x;
+                    self.cards[i].y = y;
+                }
+                self.cards[i].w = w;
+                self.cards[i].h = h;
+                moved.push((i, before));
+            }
+            // Then keep each on its screen and off the others.
+            for &(i, _) in &moved {
+                let now = self.geometry(i);
+                self.fit_on_screen(i, now);
+            }
+            self.settle(&moved);
+            return;
+        }
         if !same_set || (scale - self.cfg.widget_scale).abs() > 0.001 {
             let mut cfg = self.cfg.clone();
             cfg.items = items;

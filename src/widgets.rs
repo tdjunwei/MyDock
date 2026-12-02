@@ -645,6 +645,61 @@ unsafe fn tasks(p: &Painter, wg: &Widget, w: f32, h: f32) {
 
 // ------------------------------------------------------------------ music
 
+/// Where the music widget's parts go (card pixels): the artwork, the title and artist lines
+/// (None: no room), and the previous / play-pause / next buttons. Drawing and clicks share it.
+struct MusicLayout {
+    art: D2D_RECT_F,
+    title: D2D_RECT_F,
+    artist: Option<D2D_RECT_F>,
+    centred: bool,
+    buttons: [D2D_RECT_F; 3],
+}
+
+fn music_layout(w: f32, h: f32, s: f32) -> MusicLayout {
+    let pad = 14.0 * s;
+    let b = 30.0 * s;
+    let row = |cx: f32, cy: f32| {
+        let gap = 40.0 * s;
+        [-1.0f32, 0.0, 1.0].map(|k| rect(cx + k * gap - b / 2.0, cy - b / 2.0, cx + k * gap + b / 2.0, cy + b / 2.0))
+    };
+    if h > UNIT * s * 1.5 {
+        // Large: artwork on top, then title, artist and the buttons.
+        let size = (w - 2.0 * pad).min(h - 2.0 * pad - 96.0 * s);
+        let art = rect((w - size) / 2.0, pad, (w + size) / 2.0, pad + size);
+        let top = art.bottom + 8.0 * s;
+        MusicLayout {
+            art,
+            title: rect(pad, top, w - pad, top + 20.0 * s),
+            artist: Some(rect(pad, top + 20.0 * s, w - pad, top + 38.0 * s)),
+            centred: true,
+            buttons: row(w / 2.0, (top + 38.0 * s + h - pad) / 2.0),
+        }
+    } else if wide(w, h) {
+        // Wide: artwork on the left; title, artist and buttons beside it.
+        let size = h - 2.0 * pad;
+        let art = rect(pad, pad, pad + size, pad + size);
+        let left = art.right + 16.0 * s;
+        MusicLayout {
+            art,
+            title: rect(left, h * 0.14, w - pad, h * 0.34),
+            artist: Some(rect(left, h * 0.34, w - pad, h * 0.50)),
+            centred: false,
+            buttons: row(left + 40.0 * s + b / 2.0, h * 0.72),
+        }
+    } else {
+        // Small: artwork, the title under it, buttons at the bottom.
+        let size = (w * 0.46).round();
+        let art = rect((w - size) / 2.0, 12.0 * s, (w + size) / 2.0, 12.0 * s + size);
+        MusicLayout {
+            art,
+            title: rect(10.0 * s, art.bottom + 4.0 * s, w - 10.0 * s, art.bottom + 22.0 * s),
+            artist: None,
+            centred: true,
+            buttons: row(w / 2.0, h - 10.0 * s - b / 2.0),
+        }
+    }
+}
+
 unsafe fn music(p: &Painter, feeds: &Feeds, w: f32, h: f32) {
     let s = p.s;
     let Some(m) = feeds.media.as_ref().filter(|m| !m.title.is_empty()) else {
@@ -652,12 +707,8 @@ unsafe fn music(p: &Painter, feeds: &Feeds, w: f32, h: f32) {
         p.text(tr("没有在播放"), TEXT, 13.0, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_CENTER, rect(10.0 * s, h * 0.54, w - 10.0 * s, h * 0.70), 0.6);
         return;
     };
-    let large = h > UNIT * s * 1.5;
-    let pad = 14.0 * s;
-    let art_size = if large { w - 2.0 * pad } else if wide(w, h) { h - 2.0 * pad } else { w * 0.56 };
-    let art_size = if large { art_size.min(h - 2.0 * pad - 60.0 * s) } else { art_size };
-    let (ax, ay) = if large { ((w - art_size) / 2.0, pad) } else if wide(w, h) { (pad, pad) } else { ((w - art_size) / 2.0, pad) };
-    let art_rect = rect(ax, ay, ax + art_size, ay + art_size);
+    let l = music_layout(w, h, s);
+    let art_rect = l.art;
     match &feeds.art {
         Some((_, bmp)) => {
             // Rounded artwork: draw through a rounded clip layer.
@@ -684,18 +735,26 @@ unsafe fn music(p: &Painter, feeds: &Feeds, w: f32, h: f32) {
             p.text("\u{E8D6}", ICONS, 26.0, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_CENTER, art_rect, 0.7);
         }
     }
-    let state = if m.playing { "\u{E769}" } else { "\u{E768}" };
-    if wide(w, h) && !large {
-        let left = ax + art_size + 14.0 * s;
-        p.text(&m.title, TEXT, 15.0, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_LEADING, rect(left, h * 0.22, w - pad, h * 0.42), 0.97);
-        p.text(&m.artist, TEXT, 12.5, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_LEADING, rect(left, h * 0.42, w - pad, h * 0.58), 0.7);
-        p.text(state, ICONS, 16.0, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_LEADING, rect(left, h * 0.62, w - pad, h * 0.80), 0.9);
-    } else {
-        let top = ay + art_size + 6.0 * s;
-        p.text(&m.title, TEXT, 13.0, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_CENTER, rect(pad, top, w - pad, top + 20.0 * s), 0.97);
-        if large {
-            p.text(&m.artist, TEXT, 12.0, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_CENTER, rect(pad, top + 20.0 * s, w - pad, top + 38.0 * s), 0.7);
-        }
+    let align = if l.centred { DWRITE_TEXT_ALIGNMENT_CENTER } else { DWRITE_TEXT_ALIGNMENT_LEADING };
+    p.text(&m.title, TEXT, if l.centred { 13.0 } else { 15.0 }, DWRITE_FONT_WEIGHT_SEMI_BOLD, align, l.title, 0.97);
+    if let Some(r) = l.artist {
+        p.text(&m.artist, TEXT, 12.5, DWRITE_FONT_WEIGHT_NORMAL, align, r, 0.7);
+    }
+    // Previous, play / pause (a white disc), next.
+    let [prev, play, next] = l.buttons;
+    p.text("\u{E892}", ICONS, 15.0, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_CENTER, prev, 0.92);
+    p.text("\u{E893}", ICONS, 15.0, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_CENTER, next, 0.92);
+    let c = D2D_POINT_2F { x: (play.left + play.right) / 2.0, y: (play.top + play.bottom) / 2.0 };
+    if let Ok(b) = p.dc.CreateSolidColorBrush(&rgba(WHITE, 0.95), None) {
+        let r = (play.right - play.left) / 2.0;
+        p.dc.FillEllipse(&D2D1_ELLIPSE { point: c, radiusX: r, radiusY: r }, &b);
+    }
+    let glyph = if m.playing { "\u{E769}" } else { "\u{E768}" };
+    if let Some(f) = p.format(ICONS, 13.0, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_CENTER, false) {
+        let _ = f.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+        // The play triangle looks centred a touch to the right.
+        let nudge = if m.playing { 0.0 } else { 1.0 * s };
+        p.draw(glyph, &f, rect(play.left + nudge, play.top, play.right + nudge, play.bottom), D2D1_COLOR_F { r: 0.08, g: 0.08, b: 0.1, a: 1.0 }, false);
     }
 }
 
@@ -746,27 +805,44 @@ unsafe fn weather(p: &Painter, feeds: &Feeds, w: f32, h: f32) {
         p.text(&fill(tr("最高 {}° 最低 {}°"), &[&format!("{:.0}", wx.high), &format!("{:.0}", wx.low)]), TEXT, 11.5, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_LEADING, rect(pad, h - 32.0 * s, w - pad, h - 14.0 * s), 0.7);
         return;
     }
-    let band = if large { UNIT * s } else { h };
-    p.text(&place, TEXT, 14.0, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_LEADING, rect(pad, 14.0 * s, w * 0.6, 34.0 * s), 0.95);
-    p.text(&format!("{:.0}°", wx.temp), DISPLAY, 50.0, DWRITE_FONT_WEIGHT_SEMI_LIGHT, DWRITE_TEXT_ALIGNMENT_LEADING, rect(pad, 32.0 * s, w * 0.6, 96.0 * s), 0.97);
-    sky_art(p.dc, wx.sky, wx.is_day, w - pad - 40.0 * s, 52.0 * s, 34.0 * s);
-    p.text(words, TEXT, 13.0, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_TRAILING, rect(w * 0.4, band - 52.0 * s, w - pad, band - 33.0 * s), 0.95);
-    p.text(&fill(tr("最高 {}° 最低 {}°"), &[&format!("{:.0}", wx.high), &format!("{:.0}", wx.low)]), TEXT, 12.0, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_TRAILING, rect(w * 0.4, band - 33.0 * s, w - pad, band - 14.0 * s), 0.75);
-    let detail = rain.unwrap_or_else(|| fill(tr("体感 {}° · 湿度 {}% · 风 {} km/h"), &[&format!("{:.0}", wx.feels_like), &wx.humidity, &format!("{:.0}", wx.wind_kmh)]));
-    p.text(&detail, TEXT, 12.0, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_LEADING, rect(pad, band - 33.0 * s, w * 0.6, band - 14.0 * s), 0.8);
-    if large {
-        // The next hours.
-        p.fill(rect(pad, band, w - pad, band + 1.0 * s), 0.16);
+    let high_low = fill(tr("最高 {}° 最低 {}°"), &[&format!("{:.0}", wx.high), &format!("{:.0}", wx.low)]);
+    // The next hours in a row: time, sky, temperature.
+    let hours_row = |top: f32, bottom: f32, art_r: f32, big: bool| {
         let n = wx.hours.len().max(1) as f32;
         let cw = (w - 2.0 * pad) / n;
-        let top = band + 12.0 * s;
+        let (hs, ts) = if big { (12.0, 14.0) } else { (11.0, 12.5) };
+        let line = (bottom - top) / 3.0;
         for (k, (hour, t, sky)) in wx.hours.iter().enumerate() {
             let x = pad + k as f32 * cw;
-            p.text(hour, TEXT, 12.0, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_CENTER, rect(x, top, x + cw, top + 20.0 * s), 0.7);
-            sky_art(p.dc, *sky, wx.is_day, x + cw / 2.0, top + 48.0 * s, 15.0 * s);
-            p.text(&format!("{:.0}°", t), TEXT, 14.0, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_CENTER, rect(x, top + 72.0 * s, x + cw, top + 94.0 * s), 0.95);
+            p.text(hour, TEXT, hs, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_CENTER, rect(x, top, x + cw, top + line), 0.7);
+            sky_art(p.dc, *sky, wx.is_day, x + cw / 2.0, top + line * 1.45, art_r);
+            p.text(&format!("{:.0}°", t), TEXT, ts, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_CENTER, rect(x, top + line * 2.0, x + cw, bottom), 0.95);
         }
+    };
+    if !large {
+        // Wide, like iOS's medium weather: place and temperature on the left, the sky, what
+        // it is doing and today's high / low on the right; the next hours below.
+        p.text(&place, TEXT, 13.0, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_LEADING, rect(pad, 11.0 * s, w * 0.58, 29.0 * s), 0.95);
+        p.text(&format!("{:.0}°", wx.temp), DISPLAY, 38.0, DWRITE_FONT_WEIGHT_SEMI_LIGHT, DWRITE_TEXT_ALIGNMENT_LEADING, rect(pad, 25.0 * s, w * 0.58, 76.0 * s), 0.97);
+        sky_art(p.dc, wx.sky, wx.is_day, w - pad - 16.0 * s, 28.0 * s, 15.0 * s);
+        let line = rain.clone().unwrap_or_else(|| words.to_string());
+        p.text(&line, TEXT, 12.0, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_TRAILING, rect(w * 0.4, 50.0 * s, w - pad, 66.0 * s), 0.95);
+        p.text(&high_low, TEXT, 11.5, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_TRAILING, rect(w * 0.4, 66.0 * s, w - pad, 82.0 * s), 0.75);
+        p.fill(rect(pad, 88.0 * s, w - pad, 88.0 * s + (1.0 * s).max(1.0)), 0.16);
+        hours_row(92.0 * s, h - 8.0 * s, 9.0 * s, false);
+        return;
     }
+    // Large: the same on top with more room, a line of details, then the next hours.
+    let band = UNIT * s;
+    p.text(&place, TEXT, 14.0, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_LEADING, rect(pad, 14.0 * s, w * 0.6, 34.0 * s), 0.95);
+    p.text(&format!("{:.0}°", wx.temp), DISPLAY, 50.0, DWRITE_FONT_WEIGHT_SEMI_LIGHT, DWRITE_TEXT_ALIGNMENT_LEADING, rect(pad, 32.0 * s, w * 0.6, 96.0 * s), 0.97);
+    sky_art(p.dc, wx.sky, wx.is_day, w - pad - 34.0 * s, 46.0 * s, 28.0 * s);
+    p.text(words, TEXT, 13.0, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_TRAILING, rect(w * 0.4, 84.0 * s, w - pad, 102.0 * s), 0.95);
+    p.text(&high_low, TEXT, 12.0, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_TRAILING, rect(w * 0.4, 102.0 * s, w - pad, 120.0 * s), 0.75);
+    let detail = rain.unwrap_or_else(|| fill(tr("体感 {}° · 湿度 {}% · 风 {} km/h"), &[&format!("{:.0}", wx.feels_like), &wx.humidity, &format!("{:.0}", wx.wind_kmh)]));
+    p.text(&detail, TEXT, 12.0, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_LEADING, rect(pad, band - 30.0 * s, w - pad, band - 12.0 * s), 0.8);
+    p.fill(rect(pad, band, w - pad, band + 1.0 * s), 0.16);
+    hours_row(band + 14.0 * s, h - 16.0 * s, 15.0 * s, true);
 }
 
 /// The sky drawn with some volume, centred at (cx, cy), about `r` in radius.
@@ -925,6 +1001,8 @@ pub enum Click {
     Edit,
     /// Tick / untick the task at this index.
     Task(usize),
+    /// A music button: 0 previous, 1 play / pause, 2 next.
+    Media(usize),
 }
 
 /// What a click at (x, y) (card pixels) on a widget does.
@@ -934,7 +1012,15 @@ pub fn click(wg: &Widget, x: f32, y: f32, w: f32, h: f32, s: f32) -> Click {
         "battery" => Click::Open("ms-settings:batterysaver"),
         "system" => Click::Open("taskmgr.exe"),
         "weather" => Click::Open("msnweather:"),
-        "music" => Click::Player,
+        "music" => {
+            let l = music_layout(w, h, s);
+            let hit = |r: &D2D_RECT_F| x >= r.left - 6.0 * s && x < r.right + 6.0 * s && y >= r.top - 6.0 * s && y < r.bottom + 6.0 * s;
+            match l.buttons.iter().position(hit) {
+                Some(k) => Click::Media(k),
+                None if hit(&l.art) => Click::Player,
+                None => Click::Nothing,
+            }
+        }
         "notes" | "countdown" => Click::Edit,
         "tasks" => match task_rows(wg, w, h, s).iter().position(|r| x >= r.left && x < r.right && y >= r.top && y < r.bottom) {
             Some(k) => Click::Task(k),
