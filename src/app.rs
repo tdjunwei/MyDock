@@ -65,6 +65,8 @@ const TIMER_WEB_AUDIO: usize = 13;
 const ID_EXIT: usize = 99;
 // 70..=90 are the music apps.
 const ID_AUTOHIDE: usize = 93;
+const ID_GROUP_APPS: usize = 190;
+const ID_WINDOW_FAN: usize = 191;
 const ID_SWITCHER: usize = 94;
 const ID_SPOTLIGHT: usize = 95;
 const ID_MENUBAR: usize = 96;
@@ -1136,6 +1138,9 @@ fn show_menu(hwnd: HWND) {
         let (autohide, switcher, spotlight, menubar) = with_app(|a| (a.cfg.bar.autohide, a.cfg.bar.app_switcher, a.cfg.bar.spotlight, a.cfg.bar.menubar)).unwrap_or((false, true, true, true));
         let _ = AppendMenuW(menu, checked(menubar), ID_MENUBAR, &crate::i18n::h("顶部菜单栏"));
         let _ = AppendMenuW(menu, checked(autohide), ID_AUTOHIDE, &crate::i18n::h("自动隐藏程序坞"));
+        let (group_apps, window_fan) = with_app(|a| (a.cfg.bar.group_apps, a.cfg.bar.window_fan)).unwrap_or((true, true));
+        let _ = AppendMenuW(menu, checked(group_apps), ID_GROUP_APPS, &crate::i18n::h("同一应用的窗口合并为一个图标"));
+        let _ = AppendMenuW(menu, checked(group_apps && window_fan) | if group_apps { MF_STRING } else { MF_GRAYED }, ID_WINDOW_FAN, &crate::i18n::h("悬停时扇形展开窗口"));
         let _ = AppendMenuW(menu, checked(switcher), ID_SWITCHER, &crate::i18n::h("macOS 式 Alt+Tab"));
         let _ = AppendMenuW(menu, checked(spotlight), ID_SPOTLIGHT, &crate::i18n::h("Spotlight 搜索（Alt+空格）"));
         let _ = AppendMenuW(menu, checked(island_on), ID_ISLAND, &crate::i18n::h("灵动岛"));
@@ -1264,7 +1269,7 @@ fn settings_state() -> Option<String> {
         serde_json::json!({
             "version": env!("CARGO_PKG_VERSION"),
             "ids": {
-                "bar_toggle": ID_BAR_TOGGLE, "magnify": ID_MAGNIFY, "autohide": ID_AUTOHIDE, "menubar": ID_MENUBAR, "switcher": ID_SWITCHER, "spotlight": ID_SPOTLIGHT, "island": ID_ISLAND, "notifications": ID_NOTIFICATIONS,
+                "bar_toggle": ID_BAR_TOGGLE, "magnify": ID_MAGNIFY, "autohide": ID_AUTOHIDE, "group_apps": ID_GROUP_APPS, "window_fan": ID_WINDOW_FAN, "menubar": ID_MENUBAR, "switcher": ID_SWITCHER, "spotlight": ID_SPOTLIGHT, "island": ID_ISLAND, "notifications": ID_NOTIFICATIONS,
                 "dnd": ID_DND_SETTINGS, "music": ID_MUSIC_SHOW_HIDE, "pick": ID_PICK, "default_wall": ID_DEFAULT_WALL, "library": ID_WE_LIBRARY,
                 "secondary": ID_SECONDARY_ANIM, "clear": ID_CLEAR, "boxes": ID_DESK_BOXES, "hide_icons": ID_HIDE_ICONS, "viz": ID_VIZ,
                 "autostart": ID_AUTOSTART, "exit": ID_EXIT, "taskmgr": ID_TASKMGR, "taskbar_settings": ID_TASKBAR_SETTINGS,
@@ -1273,6 +1278,7 @@ fn settings_state() -> Option<String> {
             },
             "bar": {
                 "enabled": a.cfg.bar.enabled, "magnify": a.cfg.bar.magnify, "autohide": a.cfg.bar.autohide, "menubar": a.cfg.bar.menubar,
+                "group_apps": a.cfg.bar.group_apps, "window_fan": a.cfg.bar.window_fan,
                 "switcher": a.cfg.bar.app_switcher, "spotlight": a.cfg.bar.spotlight,
                 "styles": styles, "style": style,
                 "levels": TRANSPARENCY_LEVELS.iter().map(|(_, l)| crate::i18n::tr(l)).collect::<Vec<_>>(), "transparency": transparency,
@@ -1399,6 +1405,20 @@ fn handle_command(hwnd: HWND, cmd: usize) {
         ID_AUTOHIDE => {
             with_app(|a| {
                 a.cfg.bar.autohide = !a.cfg.bar.autohide;
+                a.cfg.save();
+                a.bars.update_settings(bar::Settings::from(&a.cfg.bar));
+            });
+        }
+        ID_GROUP_APPS => {
+            with_app(|a| {
+                a.cfg.bar.group_apps = !a.cfg.bar.group_apps;
+                a.cfg.save();
+                a.bars.update_settings(bar::Settings::from(&a.cfg.bar));
+            });
+        }
+        ID_WINDOW_FAN => {
+            with_app(|a| {
+                a.cfg.bar.window_fan = !a.cfg.bar.window_fan;
                 a.cfg.save();
                 a.bars.update_settings(bar::Settings::from(&a.cfg.bar));
             });

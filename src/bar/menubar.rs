@@ -68,6 +68,8 @@ pub struct Status {
     pub battery: Option<(u8, bool)>,
     /// Wi-Fi: None = no wireless adapter, Some(None) = not connected, Some(Some(bars 0..=4)).
     pub wifi: Option<super::net::Net>,
+    /// Connected, but Windows finds no way to the internet ("!" next to the network icon).
+    pub no_internet: bool,
     /// A newer MyDock is out (a blue dot on the logo).
     pub update: bool,
     /// AI usage: tokens per second (last 5 min) and the tightest limit (0..1), when an agent's
@@ -350,13 +352,18 @@ impl MenuBar {
                         TopHit::Clock => text(&st.clock, &regular, *r, &ink),
                         TopHit::Control => draw_control(dc, *r, h, s),
                         TopHit::Spotlight => text("\u{E721}", &glyphs, *r, &ink),
-                        TopHit::Wifi => match st.wifi {
-                            // Windows' own wired-network glyph (Segoe Fluent Icons "Ethernet").
-                            Some(super::net::Net::Wired) => text("\u{E839}", &glyphs, *r, &ink),
-                            Some(super::net::Net::Wifi(b)) => draw_wifi(dc, *r, h, s, Some(b), false),
-                            Some(super::net::Net::WifiOff) => draw_wifi(dc, *r, h, s, None, true),
-                            _ => draw_wifi(dc, *r, h, s, None, false),
-                        },
+                        TopHit::Wifi => {
+                            match st.wifi {
+                                // Windows' own wired-network glyph (Segoe Fluent Icons "Ethernet").
+                                Some(super::net::Net::Wired) => text("\u{E839}", &glyphs, *r, &ink),
+                                Some(super::net::Net::Wifi(b)) => draw_wifi(dc, *r, h, s, Some(b), false),
+                                Some(super::net::Net::WifiOff) => draw_wifi(dc, *r, h, s, None, true),
+                                _ => draw_wifi(dc, *r, h, s, None, false),
+                            }
+                            if st.no_internet && matches!(st.wifi, Some(super::net::Net::Wired | super::net::Net::Wifi(_))) {
+                                draw_alert(dc, *r, h, s);
+                            }
+                        }
                         TopHit::Ai => {
                             if let Some((rate, tight)) = st.ai {
                                 draw_ai_ring(dc, *r, h, s, rate, tight);
@@ -459,6 +466,19 @@ unsafe fn draw_wifi(dc: &ID2D1DeviceContext, r: D2D_RECT_F, h: f32, s: f32, bars
         let (a, b) = (D2D_POINT_2F { x: cx - 7.5 * s, y: base - 13.0 * s }, D2D_POINT_2F { x: cx + 7.5 * s, y: base + 1.0 * s });
         dc.DrawLine(a, b, &on, 1.7 * s, &round);
     }
+}
+
+/// "!" at the lower right of the network icon: connected, but no internet.
+unsafe fn draw_alert(dc: &ID2D1DeviceContext, r: D2D_RECT_F, h: f32, s: f32) {
+    let Ok(factory) = dc.GetFactory() else { return };
+    let Ok(ink) = dc.CreateSolidColorBrush(&D2D1_COLOR_F { r: 1.0, g: 1.0, b: 1.0, a: 0.95 }, None) else { return };
+    let props = D2D1_STROKE_STYLE_PROPERTIES { startCap: D2D1_CAP_STYLE_ROUND, endCap: D2D1_CAP_STYLE_ROUND, ..Default::default() };
+    let Ok(round) = factory.CreateStrokeStyle(&props, None) else { return };
+    let x = ((r.left + r.right) / 2.0 + 10.0 * s).round() + 0.5;
+    let base = (h / 2.0 + 6.0 * s).round();
+    dc.DrawLine(D2D_POINT_2F { x, y: base - 9.0 * s }, D2D_POINT_2F { x, y: base - 3.6 * s }, &ink, 1.7 * s, &round);
+    let dot = D2D1_ELLIPSE { point: D2D_POINT_2F { x, y: base - 0.6 * s }, radiusX: 1.1 * s, radiusY: 1.1 * s };
+    dc.FillEllipse(&dot, &ink);
 }
 
 /// AI usage: a ring filled to the tightest limit (green, orange, red), or a blue ring while

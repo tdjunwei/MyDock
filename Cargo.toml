@@ -75,6 +75,7 @@ features = [
     "Win32_NetworkManagement_Ndis",
     "Win32_NetworkManagement_IpHelper",
     "Win32_Networking_WinSock",
+    "Win32_Networking_NetworkListManager",
     "Win32_Storage_Xps",
     "Win32_System_SystemServices",
     "Win32_System_Environment",

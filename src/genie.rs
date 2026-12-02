@@ -61,8 +61,36 @@ fn frame_of(hwnd: HWND) -> RECT {
     r
 }
 
+impl Snapshot {
+    /// The picture and its size in pixels.
+    pub fn surface(&self) -> (&CompositionDrawingSurface, f32, f32) {
+        (&self.surface, self.w, self.h)
+    }
+}
+
 /// Snapshot a (visible) window, with its frame in screen pixels.
 pub fn capture(comp: &Comp, gfx: &Gfx, hwnd: HWND) -> Option<(Snapshot, RECT)> {
+    let (mut px, cw, ch, frame) = capture_pixels(hwnd)?;
+    unsafe {
+        if !IsZoomed(hwnd).as_bool() {
+            let dpi = windows::Win32::UI::HiDpi::GetDpiForWindow(hwnd).max(96) as f32 / 96.0;
+            round_corners(&mut px, cw as usize, ch as usize, 8.0 * dpi);
+        }
+    }
+    let bmp = gfx.bitmap_from_pixels(&px, cw as u32, ch as u32)?;
+    let (fw, fh) = (cw as f32, ch as f32);
+    let surface = comp.surface(fw, fh).ok()?;
+    comp::draw(&surface, |dc| unsafe {
+        dc.Clear(None);
+        dc.DrawBitmap(&bmp, Some(&D2D_RECT_F { left: 0.0, top: 0.0, right: fw, bottom: fh }), 1.0, D2D1_INTERPOLATION_MODE_LINEAR, None, None);
+    })
+    .ok()?;
+    Some((Snapshot { surface, w: fw, h: fh }, frame))
+}
+
+/// A (visible) window's picture: opaque BGRA pixels of its visible frame, their size, and the
+/// frame in screen pixels. None when the window draws nothing.
+pub fn capture_pixels(hwnd: HWND) -> Option<(Vec<u8>, i32, i32, RECT)> {
     unsafe {
         let mut wr = RECT::default();
         GetWindowRect(hwnd, &mut wr).ok()?;
@@ -122,19 +150,7 @@ pub fn capture(comp: &Comp, gfx: &Gfx, hwnd: HWND) -> Option<(Snapshot, RECT)> {
         if !lit {
             return None;
         }
-        if !IsZoomed(hwnd).as_bool() {
-            let dpi = windows::Win32::UI::HiDpi::GetDpiForWindow(hwnd).max(96) as f32 / 96.0;
-            round_corners(&mut px, cw as usize, ch as usize, 8.0 * dpi);
-        }
-        let bmp = gfx.bitmap_from_pixels(&px, cw as u32, ch as u32)?;
-        let (fw, fh) = (cw as f32, ch as f32);
-        let surface = comp.surface(fw, fh).ok()?;
-        comp::draw(&surface, |dc| {
-            dc.Clear(None);
-            dc.DrawBitmap(&bmp, Some(&D2D_RECT_F { left: 0.0, top: 0.0, right: fw, bottom: fh }), 1.0, D2D1_INTERPOLATION_MODE_LINEAR, None, None);
-        })
-        .ok()?;
-        Some((Snapshot { surface, w: fw, h: fh }, frame))
+        Some((px, cw, ch, frame))
     }
 }
 
@@ -207,7 +223,8 @@ fn register_class() {
 
 /// Play the effect from the window's frame `win` into `icon` (screen pixels), or back out of
 /// the icon when `restore`. The returned value keeps it on screen; drop it after `ms`.
-pub fn play(comp: &Comp, snap: &Snapshot, win: RECT, icon: RECT, restore: bool, ms: u64) -> Option<Genie> {
+/// `delay_ms` holds the first frame that long before it plays (several windows cascade).
+pub fn play(comp: &Comp, snap: &Snapshot, win: RECT, icon: RECT, restore: bool, ms: u64, delay_ms: u64) -> Option<Genie> {
     register_class();
     let pad = 8;
     let area = RECT {
@@ -240,6 +257,7 @@ pub fn play(comp: &Comp, snap: &Snapshot, win: RECT, icon: RECT, restore: bool, 
             target.SetRoot(&root)?;
             let linear = c.CreateLinearEasingFunction()?;
             let duration = windows::Foundation::TimeSpan::from(std::time::Duration::from_millis(ms));
+            let delay = windows::Foundation::TimeSpan::from(std::time::Duration::from_millis(delay_ms));
             let (ox, oy) = (area.left as f32, area.top as f32);
             let strips = STRIPS.min((snap.h / 2.0) as usize).max(8);
             let children = root.Children()?;
@@ -274,6 +292,8 @@ pub fn play(comp: &Comp, snap: &Snapshot, win: RECT, icon: RECT, restore: bool, 
                 }
                 offset.SetDuration(duration)?;
                 scale.SetDuration(duration)?;
+                offset.SetDelayTime(delay)?;
+                scale.SetDelayTime(delay)?;
                 children.InsertAtTop(&strip)?;
                 strip.StartAnimation(windows::core::h!("Offset"), &offset)?;
                 strip.StartAnimation(windows::core::h!("Scale"), &scale)?;
@@ -285,6 +305,7 @@ pub fn play(comp: &Comp, snap: &Snapshot, win: RECT, icon: RECT, restore: bool, 
                 fade.InsertKeyFrameWithEasingFunction(t, v, &linear)?;
             }
             fade.SetDuration(duration)?;
+            fade.SetDelayTime(delay)?;
             root.SetOpacity(keys[0].1)?;
             root.StartAnimation(windows::core::h!("Opacity"), &fade)?;
             Ok(Genie { hwnd, _target: target, _root: root })

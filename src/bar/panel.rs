@@ -74,6 +74,8 @@ pub struct Item {
     scale: f32,
     /// Red unread badge: the count it shows and its sprite.
     badge: Option<(u32, SpriteVisual)>,
+    /// The running dot is dark (it sits on light glass).
+    dark_dot: bool,
 }
 
 pub struct Panel {
@@ -126,6 +128,8 @@ pub struct Panel {
     /// The menu bar holds the tray and clock: only the dock capsule is left down here.
     pub floating: bool,
     look: crate::comp::Look,
+    /// Dock icons (keyed by window) whose windows are all minimized: no running dot.
+    pub minimized: std::collections::HashSet<isize>,
 }
 
 fn appbar_data(hwnd: HWND) -> APPBARDATA {
@@ -307,6 +311,7 @@ impl Panel {
                 dividers: Vec::new(),
                 floating: false,
                 look: settings.look(),
+                minimized: Default::default(),
             };
             if panel.tucked {
                 panel.root.SetOffset(v3(0.0, total_h as f32, 0.0))?;
@@ -348,6 +353,72 @@ impl Panel {
 
     fn dot_color(&self) -> windows::UI::Color {
         color(235, 255, 255, 255)
+    }
+
+    /// Running dots read the glass right beside them: dark on light glass (a white window
+    /// behind the dock), light on dark glass. One thin strip of the screen is read per call.
+    pub fn update_dot_colors(&mut self, comp: &Comp) {
+        if self.tucked || !unsafe { IsWindowVisible(self.hwnd).as_bool() } {
+            return;
+        }
+        let shown: Vec<(usize, f32, f32, f32, f32)> = self
+            .items
+            .iter()
+            .enumerate()
+            .filter(|(_, it)| it.dot.IsVisible().unwrap_or(false))
+            .filter_map(|(k, it)| {
+                let (o, z) = (it.dot.Offset().ok()?, it.dot.Size().ok()?);
+                Some((k, o.X, o.Y, z.X, z.Y))
+            })
+            .collect();
+        if shown.is_empty() {
+            return;
+        }
+        let s = self.s;
+        let half = (self.slot() * 0.42).max(8.0 * s);
+        let left = shown.iter().map(|d| d.1 + d.3 / 2.0 - half).fold(f32::MAX, f32::min).max(0.0);
+        let right = shown.iter().map(|d| d.1 + d.3 / 2.0 + half).fold(f32::MIN, f32::max).min(self.w);
+        // The rows just above the dots: plain glass (the bottom rim and the icons stay out).
+        let y = shown[0].2;
+        let (top, bottom) = ((y - 3.0 * s).floor(), (y + shown[0].4 / 2.0).ceil());
+        let r = RECT {
+            left: self.origin.x + left as i32,
+            top: self.origin.y + top as i32,
+            right: self.origin.x + right as i32,
+            bottom: self.origin.y + bottom as i32,
+        };
+        let Some(px) = comp::screen_pixels(r) else { return };
+        let light = self.dot_color();
+        let (w, h) = ((r.right - r.left) as usize, (r.bottom - r.top) as usize);
+        for (k, x, _, dw, _) in shown {
+            let c = x + dw / 2.0 - left;
+            let gap = dw / 2.0 + 2.0 * s;
+            let mut v = Vec::new();
+            for row in 0..h {
+                for col in 0..w {
+                    let d = (col as f32 + 0.5 - c).abs();
+                    if d > gap && d < half {
+                        let p = &px[(row * w + col) * 4..][..4];
+                        v.push((0.0722 * p[0] as f32 + 0.7152 * p[1] as f32 + 0.2126 * p[2] as f32) / 255.0);
+                    }
+                }
+            }
+            if v.is_empty() {
+                continue;
+            }
+            v.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+            let lum = v[v.len() / 2];
+            let item = &mut self.items[k];
+            // Hysteresis, so glass near the middle doesn't flip the dot back and forth.
+            let dark = if item.dark_dot { lum > 0.52 } else { lum > 0.62 };
+            if dark != item.dark_dot {
+                item.dark_dot = dark;
+                let to = if dark { color(225, 28, 28, 30) } else { light };
+                if let Ok(brush) = item.dot.Brush().and_then(|b| b.cast::<CompositionColorBrush>()) {
+                    let _ = comp::fade_brush(comp, &brush, to);
+                }
+            }
+        }
     }
 
     pub fn text_color(&self, alpha: f32) -> D2D1_COLOR_F {
@@ -518,7 +589,7 @@ impl Panel {
             dot.SetIsVisible(false)?;
             children.InsertAtTop(&visual)?;
             children.InsertAtTop(&dot)?;
-            self.items.push(Item { hit: *hit, visual, dot, placed: false, scale: 1.0, badge: None });
+            self.items.push(Item { hit: *hit, visual, dot, placed: false, scale: 1.0, badge: None, dark_dot: false });
         }
         for gone in old {
             let _ = children.Remove(&gone.visual);
@@ -778,7 +849,7 @@ impl Panel {
             let (open, is_active) = match item.hit {
                 // A minimized window can still be the foreground window; it is not "active".
                 Hit::Task(h) => {
-                    let open = unsafe { !windows::Win32::UI::WindowsAndMessaging::IsIconic(h).as_bool() };
+                    let open = !self.minimized.contains(&(h.0 as isize));
                     (open, open && h == active)
                 }
                 _ => (false, false),

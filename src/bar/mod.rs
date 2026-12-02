@@ -3,6 +3,7 @@
 //! GPU-animated macOS-style magnification). Work happens only on events: window list /
 //! focus changes, mouse movement over the bar and a once-a-minute clock tick.
 
+mod fan;
 mod ime;
 mod jumplist;
 pub mod menubar;
@@ -60,6 +61,12 @@ const WM_TRAY_CHANGED: u32 = WM_APP + 11;
 const TIMER_BIN: usize = 8;
 /// Drives the genie effects: drops finished ones, restores the window at the end of one.
 const TIMER_GENIE: usize = 9;
+/// Resting on an app with several windows: open its window fan.
+const TIMER_FAN: usize = 10;
+/// While the fan is open: is the pointer still on it (or its icon)?
+const TIMER_FAN_WATCH: usize = 11;
+/// The fan has folded away: drop its window.
+const TIMER_FAN_GONE: usize = 12;
 /// How many recently quit apps the dock shows.
 const RECENTS: usize = 3;
 /// Icon surfaces are rendered once at this size; plenty for 36 DIP × 150% DPI × 1.8 zoom.
@@ -143,6 +150,10 @@ pub struct Settings {
     pub autohide: bool,
     /// The macOS-style menu bar on top (it takes the tray and clock; the dock floats).
     pub menubar: bool,
+    /// One dock icon per app (see `BarConfig::group_apps`).
+    pub group_apps: bool,
+    /// Window fan on hover (see `BarConfig::window_fan`).
+    pub window_fan: bool,
 }
 
 impl Settings {
@@ -160,6 +171,8 @@ impl From<&BarConfig> for Settings {
             transparency: c.transparency.clamp(0.0, 1.0),
             autohide: c.autohide,
             menubar: c.menubar,
+            group_apps: c.group_apps,
+            window_fan: c.window_fan,
         }
     }
 }
@@ -211,8 +224,18 @@ pub struct Bars {
     snaps: HashMap<isize, crate::genie::Snapshot>,
     /// Running genie effects and when each ends.
     genies: Vec<(crate::genie::Genie, std::time::Instant)>,
-    /// A window to restore once its genie has poured it back out.
-    pending_restore: Option<(HWND, std::time::Instant)>,
+    /// Windows to restore once their genie has poured them back out (several cascade).
+    pending_restore: Vec<(HWND, std::time::Instant)>,
+    /// Each app's windows, keyed by the window its dock icon stands for (the first one seen),
+    /// most recently used first; and each window's group key.
+    groups: HashMap<isize, Vec<HWND>>,
+    leader: HashMap<isize, HWND>,
+    /// The window fan above a dock icon, while it is open (or closing), the windows it shows,
+    /// the icon it waits to open on, and since when the pointer has been away from it.
+    fan: Option<fan::Fan>,
+    fan_windows: Vec<HWND>,
+    fan_want: Option<HWND>,
+    fan_away: Option<std::time::Instant>,
     /// Windows' own minimize animation, while ours has it switched off.
     system_anim: Option<bool>,
     /// When the last genie action happened (the system animation comes back after that).
@@ -233,6 +256,8 @@ pub struct Bars {
     badges: Vec<(Hit, u32)>,
     /// Network state for the menu bar (see `net::net_status`), and when it was read.
     wifi: Option<net::Net>,
+    /// Connected, but no way to the internet (see `net::has_internet`).
+    no_internet: bool,
     wifi_checked: Option<std::time::Instant>,
 }
 
@@ -282,13 +307,20 @@ impl Bars {
                 last_extras: Vec::new(),
                 snaps: HashMap::new(),
                 genies: Vec::new(),
-                pending_restore: None,
+                pending_restore: Vec::new(),
+                groups: HashMap::new(),
+                leader: HashMap::new(),
+                fan: None,
+                fan_windows: Vec::new(),
+                fan_want: None,
+                fan_away: None,
                 system_anim: None,
                 genie_last: None,
                 tops: Vec::new(),
                 top_hover: None,
                 top_app: (HWND::default(), String::new()),
                 wifi: None,
+                no_internet: false,
                 wifi_checked: None,
                 icons: HashMap::new(),
                 badges: Vec::new(),
@@ -354,7 +386,8 @@ impl Bars {
     pub fn disable(&mut self) {
         self.tray = None;
         self.genies.clear();
-        self.pending_restore = None;
+        self.pending_restore.clear();
+        self.fan = None;
         if let Some(was) = self.system_anim.take() {
             crate::genie::set_system_animation(was);
         }
@@ -378,7 +411,11 @@ impl Bars {
         // off just re-lays out the icons in place.
         let rebuild = settings.magnify_scale != self.settings.magnify_scale || settings.autohide != self.settings.autohide || settings.menubar != self.settings.menubar;
         let magnify_changed = settings.magnify != self.settings.magnify;
+        let regroup = settings.group_apps != self.settings.group_apps;
         self.settings = settings;
+        if !settings.window_fan {
+            self.close_fan(true);
+        }
         if !self.is_enabled() {
             return;
         }
@@ -401,6 +438,9 @@ impl Bars {
         }
         for p in &mut self.panels {
             let _ = p.apply_look(settings.look());
+        }
+        if regroup {
+            self.refresh(true);
         }
     }
 
@@ -569,6 +609,7 @@ impl Bars {
             more: !overflow.is_empty(),
             battery: battery_status(),
             wifi: self.wifi,
+            no_internet: self.no_internet,
             update: self.update,
             ai: self.ai,
         }
@@ -584,6 +625,7 @@ impl Bars {
         if self.wifi_checked.map_or(true, |t| t.elapsed().as_secs() >= 5) {
             self.wifi_checked = Some(std::time::Instant::now());
             self.wifi = Some(net::net_status());
+            self.no_internet = net::has_internet() == Some(false);
         }
         let status = self.top_status();
         let Bars { gfx, tops, .. } = self;
@@ -786,6 +828,16 @@ impl Bars {
         self.update_top_app();
 
         let dock = self.dock_hits();
+        if let Some(lead) = self.fan.as_ref().filter(|f| !f.closing).map(|f| f.lead) {
+            let mut now = self.group_of(lead);
+            now.truncate(fan::MAX_CARDS);
+            let mut was = self.fan_windows.clone();
+            now.sort_by_key(|h| h.0 as isize);
+            was.sort_by_key(|h| h.0 as isize);
+            if now != was {
+                self.close_fan(false);
+            }
+        }
         let extras = self.extra_hits();
         let changed = dock != self.hits || bin_changed || extras != self.last_extras;
         self.last_extras = extras.clone();
@@ -803,9 +855,12 @@ impl Bars {
                 }
             }
             if changed || force || badges_changed {
-                let Bars { comp, gfx, panels, badges, .. } = self;
-                panels[i].set_badges(comp, gfx, badges);
+                let shown = self.app_badges();
+                let Bars { comp, gfx, panels, .. } = self;
+                panels[i].set_badges(comp, gfx, &shown);
             }
+            let minimized = self.minimized_apps();
+            self.panels[i].minimized = minimized;
             self.layout(i);
         }
     }
@@ -821,58 +876,261 @@ impl Bars {
         self.refresh(true);
     }
 
-    /// Click on a window's icon: minimize it (pouring it into the icon) when it is in front,
-    /// restore it (pouring it back out) when minimized, else bring it to the front.
+    /// Click on an app's icon. Its windows in front: they all pour into the icon (the front
+    /// one first). All minimized: they pour back out, the front one last so it lands on top.
+    /// Otherwise its open windows come to the front together.
     fn click_task(&mut self, i: usize, t: HWND) {
-        const OUT_MS: u64 = 520;
-        const BACK_MS: u64 = 420;
+        let group = self.group_of(t);
         let fg = foreground_task(&self.tasks);
-        let iconic = unsafe { IsIconic(t).as_bool() };
-        let now = std::time::Instant::now();
-        if fg == t && !iconic {
-            if let Some((snap, frame)) = crate::genie::capture(&self.comp, &self.gfx, t) {
-                // Into the icon on the dock that was clicked.
-                let Some(icon) = self.panels[i].icon_screen_rect(Hit::Task(t)) else {
-                    activate(t, fg);
-                    return;
-                };
-                self.system_animation_off();
-                activate(t, fg);
-                if let Some(g) = crate::genie::play(&self.comp, &snap, frame, icon, false, OUT_MS) {
-                    self.genies.push((g, now + std::time::Duration::from_millis(OUT_MS + 40)));
+        let shown: Vec<HWND> = group.iter().copied().filter(|&h| unsafe { !IsIconic(h).as_bool() }).collect();
+        if group.contains(&fg) && !shown.is_empty() {
+            self.minimize_all(i, t, &shown);
+        } else if shown.is_empty() {
+            self.restore_all(i, t, &group);
+        } else {
+            unsafe {
+                // Back to front: the others rise without taking the focus, the front one last.
+                for &h in shown.iter().skip(1).rev() {
+                    let _ = SetWindowPos(h, HWND_TOP, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
                 }
-                if self.snaps.len() >= 8 {
-                    let drop_key = self.snaps.keys().copied().find(|&k| k != t.0 as isize);
-                    if let Some(k) = drop_key {
-                        self.snaps.remove(&k);
-                    }
-                }
-                self.snaps.insert(t.0 as isize, snap);
-                self.genie_started(i);
-                return;
             }
-        } else if iconic {
-            let frame = crate::genie::restored_frame(t);
-            let icon = self.panels[i].icon_screen_rect(Hit::Task(t));
-            if let (Some(icon), Some(frame), Some(snap)) = (icon, frame, self.snaps.get(&(t.0 as isize))) {
-                if let Some(g) = crate::genie::play(&self.comp, snap, frame, icon, true, BACK_MS) {
-                    // The restore happens later, when this click no longer counts: hand the
-                    // right to come to the front to the app now.
-                    unsafe {
-                        let mut pid = 0u32;
-                        GetWindowThreadProcessId(t, Some(&mut pid));
-                        let _ = windows::Win32::UI::WindowsAndMessaging::AllowSetForegroundWindow(pid);
-                    }
-                    // The real window appears just as the effect lands; the effect then
-                    // stays a moment longer on top so the swap isn't seen.
-                    self.genies.push((g, now + std::time::Duration::from_millis(BACK_MS + 160)));
-                    self.pending_restore = Some((t, now + std::time::Duration::from_millis(BACK_MS.saturating_sub(30))));
-                    self.genie_started(i);
-                    return;
+            activate(shown[0], fg);
+        }
+    }
+
+    /// Pour `windows` (front first) into the icon of `lead`, each with its own genie.
+    fn minimize_all(&mut self, i: usize, lead: HWND, windows: &[HWND]) {
+        const OUT_MS: u64 = 520;
+        const CASCADE_MS: u64 = 70;
+        let now = std::time::Instant::now();
+        let icon = self.panels[i].icon_screen_rect(Hit::Task(lead));
+        // Pictures first, while every window is still on screen.
+        let shots: Vec<(HWND, Option<(crate::genie::Snapshot, RECT)>)> =
+            windows.iter().map(|&h| (h, icon.and_then(|_| crate::genie::capture(&self.comp, &self.gfx, h)))).collect();
+        if shots.iter().any(|(_, s)| s.is_some()) {
+            self.system_animation_off();
+        }
+        // Back ones first: a later effect window lies on top, so the front one is created last.
+        for (k, (h, shot)) in shots.into_iter().enumerate().rev() {
+            minimize(h);
+            let (Some(icon), Some((snap, frame))) = (icon, shot) else { continue };
+            let delay = k as u64 * CASCADE_MS;
+            if let Some(g) = crate::genie::play(&self.comp, &snap, frame, icon, false, OUT_MS, delay) {
+                self.genies.push((g, now + std::time::Duration::from_millis(delay + OUT_MS + 40)));
+            }
+            if self.snaps.len() >= 16 {
+                let drop_key = self.snaps.keys().copied().find(|&k| !windows.iter().any(|w| w.0 as isize == k));
+                if let Some(k) = drop_key {
+                    self.snaps.remove(&k);
+                }
+            }
+            self.snaps.insert(h.0 as isize, snap);
+        }
+        self.genie_started(i);
+    }
+
+    /// Pour minimized `windows` (front first) back out of the icon of `lead`; the back one
+    /// starts first and the front one lands last, on top.
+    fn restore_all(&mut self, i: usize, lead: HWND, windows: &[HWND]) {
+        const BACK_MS: u64 = 420;
+        const CASCADE_MS: u64 = 70;
+        let now = std::time::Instant::now();
+        let icon = self.panels[i].icon_screen_rect(Hit::Task(lead));
+        let mut played = false;
+        for (k, &h) in windows.iter().rev().enumerate() {
+            let delay = k as u64 * CASCADE_MS;
+            let frame = crate::genie::restored_frame(h);
+            let effect = match (icon, frame, self.snaps.get(&(h.0 as isize))) {
+                (Some(icon), Some(frame), Some(snap)) => crate::genie::play(&self.comp, snap, frame, icon, true, BACK_MS, delay),
+                _ => None,
+            };
+            unsafe {
+                // The restore happens later, when this click no longer counts: hand the right
+                // to come to the front to the app now.
+                let mut pid = 0u32;
+                GetWindowThreadProcessId(h, Some(&mut pid));
+                let _ = windows::Win32::UI::WindowsAndMessaging::AllowSetForegroundWindow(pid);
+            }
+            match effect {
+                Some(g) => {
+                    // The real window appears just as the effect lands; the effect then stays
+                    // a moment longer on top so the swap isn't seen.
+                    self.genies.push((g, now + std::time::Duration::from_millis(delay + BACK_MS + 160)));
+                    self.pending_restore.push((h, now + std::time::Duration::from_millis((delay + BACK_MS).saturating_sub(30))));
+                    played = true;
+                }
+                // No picture of it: it comes back at once, in the same order.
+                None => self.pending_restore.push((h, now + std::time::Duration::from_millis(delay))),
+            }
+        }
+        if played {
+            self.system_animation_off();
+        }
+        self.genie_started(i);
+    }
+
+    /// The pointer moved onto dock item `task` (None = something else): wait a moment, then
+    /// fan out its windows (at once when another app's fan is already open).
+    fn fan_follow(&mut self, i: usize, task: Option<HWND>) {
+        let hwnd = self.panels[i].hwnd;
+        let open_on = self.fan.as_ref().filter(|f| !f.closing).map(|f| f.lead);
+        let wanted = task.filter(|&t| self.settings.window_fan && self.group_of(t).len() >= 2 && open_on != Some(t) && self.panels[i].drag.is_none());
+        self.fan_want = wanted;
+        unsafe {
+            match wanted {
+                Some(_) => {
+                    SetTimer(hwnd, TIMER_FAN, if open_on.is_some() { 90 } else { 450 }, None);
+                }
+                None => {
+                    let _ = KillTimer(hwnd, TIMER_FAN);
                 }
             }
         }
-        activate(t, fg);
+    }
+
+    /// Fan out the windows of the app at `lead`'s icon on bar `i`.
+    fn open_fan(&mut self, i: usize, lead: HWND) {
+        let group = self.group_of(lead);
+        if group.len() < 2 {
+            return;
+        }
+        let Some(icon) = self.panels[i].icon_screen_rect(Hit::Task(lead)) else { return };
+        self.close_fan(true);
+        let s = self.panels[i].s;
+        let monitor = unsafe {
+            let mon = MonitorFromRect(&icon, MONITOR_DEFAULTTONEAREST);
+            let mut mi = windows::Win32::Graphics::Gdi::MONITORINFO { cbSize: std::mem::size_of::<windows::Win32::Graphics::Gdi::MONITORINFO>() as u32, ..Default::default() };
+            let _ = windows::Win32::Graphics::Gdi::GetMonitorInfoW(mon, &mut mi);
+            mi.rcMonitor
+        };
+        let windows: Vec<HWND> = group.into_iter().take(fan::MAX_CARDS).collect();
+        let mut shots = Vec::with_capacity(windows.len());
+        for &h in &windows {
+            let picture = if unsafe { IsIconic(h).as_bool() } {
+                // Minimized: the picture saved when it went into the dock.
+                self.snaps.get(&(h.0 as isize)).map(|snap| {
+                    let (surface, w, hh) = snap.surface();
+                    (surface.clone(), w, hh)
+                })
+            } else {
+                crate::genie::capture_pixels(h).and_then(|(px, pw, ph, _)| {
+                    let (cw, ch) = fan::card_size(pw as f32, ph as f32, s);
+                    fan::picture(&self.comp, &self.gfx, &px, pw, ph, cw, ch).map(|surface| (surface, cw, ch))
+                })
+            };
+            shots.push(fan::Shot { window: h, title: window_title(h), picture });
+        }
+        let app_icon = self.icon_for(lead);
+        self.fan = fan::Fan::open(&self.comp, &self.gfx, self.hinstance, i, lead, icon, monitor, s, shots, app_icon);
+        if self.fan.is_some() {
+            self.fan_windows = windows;
+            self.fan_away = None;
+            unsafe {
+                SetTimer(self.panels[i].hwnd, TIMER_FAN_WATCH, 60, None);
+            }
+        }
+    }
+
+    /// Fold the fan away (or drop it at once when `now`).
+    fn close_fan(&mut self, now: bool) {
+        let Some(f) = self.fan.as_mut() else { return };
+        let hwnd = self.panels.get(f.panel).map(|p| p.hwnd);
+        if now {
+            self.fan = None;
+        } else if !f.closing {
+            f.close(&self.comp);
+        }
+        if let Some(hwnd) = hwnd {
+            unsafe {
+                let _ = KillTimer(hwnd, TIMER_FAN_WATCH);
+                if !now {
+                    SetTimer(hwnd, TIMER_FAN_GONE, fan::CLOSE_MS as u32 + 40, None);
+                }
+            }
+        }
+    }
+
+    /// Input on the fan's own window: lift the card under the pointer, bring its window up on
+    /// a click.
+    fn fan_message(&mut self, msg: u32, lp: LPARAM) -> BarResult {
+        let Some(f) = self.fan.as_mut() else { return BarResult::Unhandled };
+        if f.closing {
+            return BarResult::Handled;
+        }
+        let mut pt = POINT { x: (lp.0 & 0xFFFF) as i16 as i32, y: ((lp.0 >> 16) & 0xFFFF) as i16 as i32 };
+        unsafe {
+            let _ = windows::Win32::Graphics::Gdi::ClientToScreen(f.hwnd, &mut pt);
+        }
+        match msg {
+            WM_MOUSEMOVE => {
+                let k = f.card_at(pt);
+                f.set_hover(&self.comp, k);
+                BarResult::Handled
+            }
+            WM_LBUTTONUP => {
+                let (i, lead) = (f.panel, f.lead);
+                let Some(h) = f.card_at(pt).and_then(|k| f.window(k)) else { return BarResult::Handled };
+                self.close_fan(false);
+                if i < self.panels.len() && unsafe { IsIconic(h).as_bool() } {
+                    self.restore_all(i, lead, &[h]);
+                } else {
+                    bring_to_front(h);
+                }
+                BarResult::Handled
+            }
+            WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_RBUTTONUP | WM_MOUSEACTIVATE => BarResult::Handled,
+            _ => BarResult::Unhandled,
+        }
+    }
+
+    /// While the fan is open: follow the pointer; fold it away once the pointer has been off
+    /// the fan and its icon for a moment.
+    fn fan_watch(&mut self) {
+        let Some(f) = self.fan.as_mut().filter(|f| !f.closing) else { return };
+        let mut pt = POINT::default();
+        unsafe {
+            let _ = GetCursorPos(&mut pt);
+        }
+        let k = f.card_at(pt);
+        f.set_hover(&self.comp, k);
+        if f.holds(pt) || in_menu() {
+            self.fan_away = None;
+            return;
+        }
+        let since = *self.fan_away.get_or_insert_with(std::time::Instant::now);
+        if since.elapsed().as_millis() >= 350 {
+            self.fan_away = None;
+            self.close_fan(false);
+        }
+    }
+
+    /// The windows sharing `lead`'s dock icon, most recently used first.
+    fn group_of(&self, lead: HWND) -> Vec<HWND> {
+        self.groups.get(&(lead.0 as isize)).cloned().unwrap_or_else(|| vec![lead])
+    }
+
+    /// The window whose dock icon shows `h` (itself when it is alone).
+    fn leader_of(&self, h: HWND) -> HWND {
+        self.leader.get(&(h.0 as isize)).copied().unwrap_or(h)
+    }
+
+    /// Unread counts per dock icon (an app's windows added up).
+    fn app_badges(&self) -> Vec<(Hit, u32)> {
+        let mut out: Vec<(Hit, u32)> = Vec::new();
+        for (hit, n) in &self.badges {
+            let Hit::Task(h) = hit else { continue };
+            let lead = Hit::Task(self.leader_of(*h));
+            match out.iter_mut().find(|(k, _)| *k == lead) {
+                Some((_, total)) => *total += n,
+                None => out.push((lead, *n)),
+            }
+        }
+        out
+    }
+
+    /// Dock icons whose windows are all minimized.
+    fn minimized_apps(&self) -> std::collections::HashSet<isize> {
+        self.groups.iter().filter(|(_, ws)| ws.iter().all(|&h| unsafe { IsIconic(h).as_bool() })).map(|(k, _)| *k).collect()
     }
 
     fn system_animation_off(&mut self) {
@@ -892,21 +1150,24 @@ impl Bars {
     /// give Windows its animation back once all is quiet.
     fn genie_tick(&mut self, hwnd: HWND) {
         let now = std::time::Instant::now();
-        if let Some((t, at)) = self.pending_restore {
-            if now >= at {
-                self.pending_restore = None;
-                self.system_animation_off();
-                self.genie_last = Some(now);
+        let due: Vec<HWND> = self.pending_restore.iter().filter(|(_, at)| now >= *at).map(|(t, _)| *t).collect();
+        if !due.is_empty() {
+            self.pending_restore.retain(|(_, at)| now < *at);
+            self.genie_last = Some(now);
+            for t in due {
                 unsafe {
-                    // The app restores (and activates) itself; also works for elevated windows.
-                    let _ = PostMessageW(t, WM_SYSCOMMAND, WPARAM(SC_RESTORE as usize), LPARAM(0));
+                    // Restore it ourselves; for elevated windows (where that is refused) the
+                    // app restores and activates itself on the system command.
+                    if !ShowWindowAsync(t, SW_RESTORE).as_bool() {
+                        let _ = PostMessageW(t, WM_SYSCOMMAND, WPARAM(SC_RESTORE as usize), LPARAM(0));
+                    }
                     let _ = SetForegroundWindow(t);
                 }
             }
         }
         self.genies.retain(|(_, end)| now < *end);
         let quiet = self.genie_last.map_or(true, |t| now.duration_since(t).as_millis() > 700);
-        if self.genies.is_empty() && self.pending_restore.is_none() && quiet {
+        if self.genies.is_empty() && self.pending_restore.is_empty() && quiet {
             if let Some(was) = self.system_anim.take() {
                 crate::genie::set_system_animation(was);
             }
@@ -1080,7 +1341,25 @@ impl Bars {
     /// running), then the other windows.
     fn dock_hits(&mut self) -> Vec<Hit> {
         let ids: Vec<Option<String>> = self.tasks.iter().map(|&h| jumplist::app_id(h)).collect();
-        let mut used = vec![false; self.tasks.len()];
+        // Windows of one app share the icon of the first one seen (stable while it stays open).
+        self.groups.clear();
+        self.leader.clear();
+        let mut leaders: Vec<HWND> = Vec::with_capacity(self.tasks.len());
+        for (k, &t) in self.tasks.iter().enumerate() {
+            let lead = match &ids[k] {
+                Some(id) if self.settings.group_apps => (0..k).find(|&j| ids[j].as_deref().is_some_and(|o| o.eq_ignore_ascii_case(id))).map_or(t, |j| leaders[j]),
+                _ => t,
+            };
+            leaders.push(lead);
+            self.leader.insert(t.0 as isize, lead);
+            self.groups.entry(lead.0 as isize).or_default().push(t);
+        }
+        let recent = &self.recent;
+        let rank = |h: &HWND| recent.iter().position(|&r| r == h.0 as isize).unwrap_or(usize::MAX);
+        for windows in self.groups.values_mut() {
+            windows.sort_by_key(rank);
+        }
+        let mut used: Vec<bool> = self.tasks.iter().zip(&leaders).map(|(t, l)| t != l).collect();
         let mut hits = Vec::new();
         let mut owners = Vec::new();
         for (j, pin) in self.pins.iter().enumerate() {
@@ -1239,8 +1518,9 @@ impl Bars {
     }
 
     fn layout(&mut self, i: usize) {
-        let Bars { comp, panels, settings, last_foreground, .. } = self;
-        if let Err(e) = panels[i].layout(comp, settings, *last_foreground) {
+        let active = self.leader_of(self.last_foreground);
+        let Bars { comp, panels, settings, .. } = self;
+        if let Err(e) = panels[i].layout(comp, settings, active) {
             log!("layout failed: {e}");
         }
     }
@@ -1361,6 +1641,9 @@ impl Bars {
         if let Some(k) = self.tops.iter().position(|t| t.hwnd == hwnd) {
             return self.handle_top(k, hwnd, msg, wp, lp);
         }
+        if self.fan.as_ref().is_some_and(|f| f.hwnd == hwnd) {
+            return self.fan_message(msg, lp);
+        }
         let Some(i) = self.panels.iter().position(|p| p.hwnd == hwnd) else {
             return BarResult::Unhandled;
         };
@@ -1412,6 +1695,12 @@ impl Bars {
                         if idx != p.hover_icon {
                             p.hover_icon = idx;
                             p.pressed_icon = false;
+                            let task = match hit {
+                                Some(Hit::Task(t)) if idx.is_some() => Some(t),
+                                _ => None,
+                            };
+                            self.fan_follow(i, task);
+                            let p = &mut self.panels[i];
                             if !magnify {
                                 match hit.filter(|_| idx.is_some()) {
                                     Some(h) => p.set_hover(p.slot_rect(h), false),
@@ -1449,6 +1738,8 @@ impl Bars {
                     BarResult::Handled
                 }
                 WM_MOUSELEAVE => {
+                    self.fan_want = None;
+                    let _ = KillTimer(hwnd, TIMER_FAN);
                     if self.panels[i].autohide {
                         SetTimer(hwnd, TIMER_AUTOHIDE, 700, None);
                     }
@@ -1470,6 +1761,9 @@ impl Bars {
                     BarResult::Handled
                 }
                 WM_LBUTTONDOWN | WM_RBUTTONDOWN if self.panels[i].hover_icon.is_some() => {
+                    self.fan_want = None;
+                    let _ = KillTimer(hwnd, TIMER_FAN);
+                    self.close_fan(false);
                     // Press feedback on a dock icon.
                     let p = &mut self.panels[i];
                     p.pressed_icon = true;
@@ -1557,8 +1851,9 @@ impl Bars {
                             tray::click(hwnd, idx, tray::Button::Right, p.anchor(x));
                             BarResult::Handled
                         }
-                        Some(Hit::Task(t)) => {
-                            let kept = self.pin_of(Hit::Task(t));
+                        Some(Hit::Task(lead)) => {
+                            let kept = self.pin_of(Hit::Task(lead));
+                            let t = self.group_of(lead)[0];
                             let pin = kept.map(|j| self.pins[j].clone()).or_else(|| pin_for_window(t)).unwrap_or_default();
                             BarResult::ItemMenu(Some(t), pin, kept.is_some())
                         }
@@ -1603,6 +1898,28 @@ impl Bars {
                     }
                     BarResult::Handled
                 }
+                WM_TIMER if wp.0 == TIMER_FAN => {
+                    let _ = KillTimer(hwnd, TIMER_FAN);
+                    let p = &self.panels[i];
+                    let still = p.hover_icon.and_then(|k| p.items.get(k)).map(|it| it.hit);
+                    if let (Some(lead), Some(Hit::Task(t))) = (self.fan_want.take(), still) {
+                        if lead == t && p.drag.is_none() && !p.pressed_icon && !in_menu() {
+                            self.open_fan(i, lead);
+                        }
+                    }
+                    BarResult::Handled
+                }
+                WM_TIMER if wp.0 == TIMER_FAN_WATCH => {
+                    self.fan_watch();
+                    BarResult::Handled
+                }
+                WM_TIMER if wp.0 == TIMER_FAN_GONE => {
+                    let _ = KillTimer(hwnd, TIMER_FAN_GONE);
+                    if self.fan.as_ref().is_some_and(|f| f.closing) {
+                        self.fan = None;
+                    }
+                    BarResult::Handled
+                }
                 WM_TIMER if wp.0 == TIMER_COLLAPSE => {
                     let _ = KillTimer(hwnd, TIMER_COLLAPSE);
                     let p = &mut self.panels[i];
@@ -1620,6 +1937,12 @@ impl Bars {
                     self.update_ime();
                     self.check_fullscreen();
                     self.draw_tops(false);
+                    // Every other second: keep the running dots readable on what is behind.
+                    if GetLocalTime().wSecond % 2 == 0 {
+                        for p in &mut self.panels {
+                            p.update_dot_colors(&self.comp);
+                        }
+                    }
                     if self.bin_due() {
                         self.refresh(false);
                     }
@@ -1681,7 +2004,7 @@ impl Bars {
                         let recent = self.flashed.get(&(h.0 as isize)).is_some_and(|t| t.elapsed().as_secs() < 5);
                         if !recent && foreground_task(&self.tasks) != h {
                             self.flashed.insert(h.0 as isize, std::time::Instant::now());
-                            self.bounce(Hit::Task(h), 3);
+                            self.bounce(Hit::Task(self.leader_of(h)), 3);
                         }
                     }
                     self.refresh(false);
@@ -2362,6 +2685,23 @@ pub fn activate_app(app_id: &str) -> bool {
         }
     }
     true
+}
+
+/// A window's title.
+fn window_title(hwnd: HWND) -> String {
+    let mut buf = [0u16; 256];
+    let n = unsafe { GetWindowTextW(hwnd, &mut buf) } as usize;
+    String::from_utf16_lossy(&buf[..n])
+}
+
+/// Minimize a window (also an elevated one).
+fn minimize(hwnd: HWND) {
+    unsafe {
+        // ShowWindowAsync is refused for elevated windows (UIPI); WM_SYSCOMMAND gets through.
+        if !ShowWindowAsync(hwnd, SW_MINIMIZE).as_bool() {
+            let _ = PostMessageW(hwnd, WM_SYSCOMMAND, WPARAM(SC_MINIMIZE as usize), LPARAM(0));
+        }
+    }
 }
 
 fn activate(hwnd: HWND, foreground: HWND) {

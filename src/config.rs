@@ -1,5 +1,5 @@
 use serde::{Deserialize, Serialize};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -52,6 +52,10 @@ pub struct BarConfig {
     pub menubar: bool,
     /// Custom dock icons: app id (lowercase) -> image file.
     pub icons: std::collections::BTreeMap<String, String>,
+    /// One dock icon per app (its windows together), as on macOS; off = one per window.
+    pub group_apps: bool,
+    /// Resting on an app with several windows fans out pictures of them above its icon.
+    pub window_fan: bool,
 }
 
 /// An app kept in the dock.
@@ -86,6 +90,8 @@ impl Default for BarConfig {
             icons: std::collections::BTreeMap::new(),
             app_switcher: true,
             spotlight: true,
+            group_apps: true,
+            window_fan: true,
         }
     }
 }
@@ -119,9 +125,16 @@ impl Config {
     /// wallpaper.
     pub fn load() -> Self {
         let Some(path) = Self::path() else { return Self::default() };
-        match std::fs::read(&path) {
-            Ok(bytes) => serde_json::from_slice(&bytes).unwrap_or_default(),
-            Err(_) => Self { wallpaper: default_wallpaper(), ..Self::default() },
+        let parse = |p: &Path| std::fs::read(p).ok().map(|b| serde_json::from_slice::<Self>(&b));
+        match parse(&path) {
+            Some(Ok(cfg)) => cfg,
+            // Unreadable (a save cut off by a crash or power loss before saves were atomic):
+            // fall back to the copy kept from the save before.
+            Some(Err(_)) => match parse(&path.with_extension("json.bak")) {
+                Some(Ok(cfg)) => cfg,
+                _ => Self::default(),
+            },
+            None => Self { wallpaper: default_wallpaper(), ..Self::default() },
         }
     }
 
@@ -131,9 +144,29 @@ impl Config {
             let _ = std::fs::create_dir_all(dir);
         }
         if let Ok(bytes) = serde_json::to_vec_pretty(self) {
-            let _ = std::fs::write(path, bytes);
+            let _ = write_atomic(&path, &bytes);
         }
     }
+}
+
+/// Write `bytes` to `path` so that a crash or power cut never leaves a half-written file:
+/// write a temporary file next to it, flush it to disk, keep the old file as `.bak` and
+/// swap the new one in (a rename on the same volume replaces the file in one step).
+pub fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("");
+    let tmp = path.with_extension(format!("{ext}.tmp"));
+    {
+        let mut f = std::fs::File::create(&tmp)?;
+        f.write_all(bytes)?;
+        f.sync_all()?;
+    }
+    if path.exists() {
+        let _ = std::fs::copy(path, path.with_extension(format!("{ext}.bak")));
+    }
+    std::fs::rename(&tmp, path).inspect_err(|_| {
+        let _ = std::fs::remove_file(&tmp);
+    })
 }
 
 /// MyDock's own wallpaper (built in), written next to the settings so it can be shown like
@@ -204,5 +237,21 @@ pub struct IslandConfig {
 impl Default for IslandConfig {
     fn default() -> Self {
         Self { enabled: true, music_app: String::new(), notifications: true }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn write_atomic_keeps_previous_copy() {
+        let dir = std::env::temp_dir().join(format!("mydock-atomic-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.json");
+        super::write_atomic(&path, b"one").unwrap();
+        super::write_atomic(&path, b"two").unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"two");
+        assert_eq!(std::fs::read(dir.join("config.json.bak")).unwrap(), b"one");
+        assert!(!dir.join("config.json.tmp").exists());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

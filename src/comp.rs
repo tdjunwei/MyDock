@@ -413,6 +413,49 @@ pub fn screen_luminance(r: windows::Win32::Foundation::RECT) -> f32 {
     }
 }
 
+/// What the screen shows inside `r`, at full resolution: BGRA rows, top to bottom (our own
+/// windows included, so it reads the glass as drawn).
+pub fn screen_pixels(r: windows::Win32::Foundation::RECT) -> Option<Vec<u8>> {
+    use windows::Win32::Graphics::Gdi::*;
+    let (w, h) = (r.right - r.left, r.bottom - r.top);
+    if w <= 0 || h <= 0 {
+        return None;
+    }
+    unsafe {
+        let screen = GetDC(windows::Win32::Foundation::HWND::default());
+        let mem = CreateCompatibleDC(screen);
+        let bmp = CreateCompatibleBitmap(screen, w, h);
+        let old = SelectObject(mem, bmp);
+        let _ = BitBlt(mem, 0, 0, w, h, screen, r.left, r.top, SRCCOPY);
+        let mut info = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: w,
+                biHeight: -h,
+                biPlanes: 1,
+                biBitCount: 32,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut px = vec![0u8; (w * h * 4) as usize];
+        let got = GetDIBits(mem, bmp, 0, h as u32, Some(px.as_mut_ptr() as *mut _), &mut info, DIB_RGB_COLORS);
+        SelectObject(mem, old);
+        let _ = DeleteObject(bmp);
+        let _ = DeleteDC(mem);
+        ReleaseDC(windows::Win32::Foundation::HWND::default(), screen);
+        (got != 0).then_some(px)
+    }
+}
+
+/// Fade a colour brush to `to` (a quarter second, eased).
+pub fn fade_brush(comp: &Comp, brush: &CompositionColorBrush, to: Color) -> Result<()> {
+    let anim = comp.compositor.CreateColorKeyFrameAnimation()?;
+    anim.InsertKeyFrame(1.0, to)?;
+    anim.SetDuration(windows::Foundation::TimeSpan { Duration: 250 * 10_000 })?;
+    brush.StartAnimation(&windows::core::HSTRING::from("Color"), &anim)
+}
+
 /// How much black to lay under the glass so white text stays readable over a backdrop this
 /// bright (0 on dark backdrops, up to 0.6 on white). Mid-grey already needs some: white text
 /// on grey is hard to read long before the background is white.

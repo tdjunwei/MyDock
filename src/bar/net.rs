@@ -136,6 +136,19 @@ fn route_is_wifi() -> Option<bool> {
     }
 }
 
+/// Whether Windows sees a way to the internet (its own connectivity test, NCSI): false on a
+/// network without internet access or behind a sign-in page not yet filled in. None when
+/// Windows can't be asked.
+pub fn has_internet() -> Option<bool> {
+    use windows::Win32::Networking::NetworkListManager::*;
+    use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_ALL};
+    unsafe {
+        let nlm: INetworkListManager = CoCreateInstance(&NetworkListManager, None, CLSCTX_ALL).ok()?;
+        let c = nlm.GetConnectivity().ok()?;
+        Some(c.0 & (NLM_CONNECTIVITY_IPV4_INTERNET.0 | NLM_CONNECTIVITY_IPV6_INTERNET.0) != 0)
+    }
+}
+
 /// The network state for the menu bar.
 pub fn net_status() -> Net {
     let wlan = Wlan::open();
