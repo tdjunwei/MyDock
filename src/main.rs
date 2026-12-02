@@ -22,6 +22,7 @@ mod popup;
 mod settings;
 mod shellmenu;
 mod spotlight;
+mod genie;
 mod startmenu;
 mod switcher;
 mod util;

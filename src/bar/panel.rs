@@ -742,6 +742,22 @@ impl Panel {
         POINT { x: self.origin.x + x as i32, y: self.origin.y + (self.extra + self.bar_h / 2.0) as i32 }
     }
 
+    /// Where the icon showing `hit` is on screen right now (magnified or not).
+    pub fn icon_screen_rect(&self, hit: Hit) -> Option<RECT> {
+        let item = self.items.iter().find(|it| it.hit == hit)?;
+        let (o, size, sc) = (item.visual.Offset().ok()?, item.visual.Size().ok()?, item.visual.Scale().ok()?);
+        // Scaled about the bottom center.
+        let left = o.X + size.X / 2.0 * (1.0 - sc.X);
+        let bottom = o.Y + size.Y;
+        let (w, h) = (size.X * sc.X, size.Y * sc.Y);
+        Some(RECT {
+            left: self.origin.x + left as i32,
+            top: self.origin.y + (bottom - h) as i32,
+            right: self.origin.x + (left + w) as i32,
+            bottom: self.origin.y + bottom as i32,
+        })
+    }
+
     /// The rectangle of the slot showing `hit`.
     pub fn slot_rect(&self, hit: Hit) -> Option<D2D_RECT_F> {
         self.slots.iter().find(|(_, h)| *h == hit).map(|(r, _)| *r)

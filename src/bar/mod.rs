@@ -56,6 +56,8 @@ const HSHELL_RUDEAPPACTIVATED: usize = 0x8004;
 const WM_TRAY_CHANGED: u32 = WM_APP + 11;
 /// Re-check the Trash shortly after files were dropped on it.
 const TIMER_BIN: usize = 8;
+/// Drives the genie effects: drops finished ones, restores the window at the end of one.
+const TIMER_GENIE: usize = 9;
 /// How many recently quit apps the dock shows.
 const RECENTS: usize = 3;
 /// Icon surfaces are rendered once at this size; plenty for 36 DIP × 150% DPI × 1.8 zoom.
@@ -183,6 +185,16 @@ pub struct Bars {
     bin_checked: Option<std::time::Instant>,
     /// The items after the apps, as last shown.
     last_extras: Vec<Hit>,
+    /// Snapshots of windows minimized from the dock (to genie them back out).
+    snaps: HashMap<isize, crate::genie::Snapshot>,
+    /// Running genie effects and when each ends.
+    genies: Vec<(crate::genie::Genie, std::time::Instant)>,
+    /// A window to restore once its genie has poured it back out.
+    pending_restore: Option<(HWND, std::time::Instant)>,
+    /// Windows' own minimize animation, while ours has it switched off.
+    system_anim: Option<bool>,
+    /// When the last genie action happened (the system animation comes back after that).
+    genie_last: Option<std::time::Instant>,
 }
 
 impl Bars {
@@ -229,6 +241,11 @@ impl Bars {
                 bin_full: false,
                 bin_checked: None,
                 last_extras: Vec::new(),
+                snaps: HashMap::new(),
+                genies: Vec::new(),
+                pending_restore: None,
+                system_anim: None,
+                genie_last: None,
             })
         }
     }
@@ -282,6 +299,11 @@ impl Bars {
     /// Remove our bars. The caller restores the system taskbar.
     pub fn disable(&mut self) {
         self.tray = None;
+        self.genies.clear();
+        self.pending_restore = None;
+        if let Some(was) = self.system_anim.take() {
+            crate::genie::set_system_animation(was);
+        }
         for mut p in self.panels.drain(..) {
             unsafe {
                 let _ = DeregisterShellHookWindow(p.hwnd);
@@ -487,6 +509,7 @@ impl Bars {
         if list != self.tasks {
             self.note_quits(&list);
             self.surfaces.retain(|k, _| list.iter().any(|h| h.0 as isize == *k));
+            self.snaps.retain(|k, _| list.iter().any(|h| h.0 as isize == *k));
             self.flashed.retain(|k, _| list.iter().any(|h| h.0 as isize == *k));
             self.tasks = list;
         }
@@ -523,6 +546,112 @@ impl Bars {
         self.pin_surfaces.retain(|k, _| pins.iter().any(|p| pin_key(&p.id) == *k));
         self.pins = pins;
         self.refresh(true);
+    }
+
+    /// Click on a window's icon: minimize it (pouring it into the icon) when it is in front,
+    /// restore it (pouring it back out) when minimized, else bring it to the front.
+    fn click_task(&mut self, i: usize, t: HWND) {
+        const OUT_MS: u64 = 520;
+        const BACK_MS: u64 = 420;
+        let fg = foreground_task(&self.tasks);
+        let iconic = unsafe { IsIconic(t).as_bool() };
+        let now = std::time::Instant::now();
+        if fg == t && !iconic {
+            if let Some((snap, frame)) = crate::genie::capture(&self.comp, &self.gfx, t) {
+                let Some(icon) = self.icon_near(i, &frame, Hit::Task(t)) else {
+                    activate(t, fg);
+                    return;
+                };
+                self.system_animation_off();
+                activate(t, fg);
+                if let Some(g) = crate::genie::play(&self.comp, &snap, frame, icon, false, OUT_MS) {
+                    self.genies.push((g, now + std::time::Duration::from_millis(OUT_MS + 40)));
+                }
+                if self.snaps.len() >= 8 {
+                    let drop_key = self.snaps.keys().copied().find(|&k| k != t.0 as isize);
+                    if let Some(k) = drop_key {
+                        self.snaps.remove(&k);
+                    }
+                }
+                self.snaps.insert(t.0 as isize, snap);
+                self.genie_started(i);
+                return;
+            }
+        } else if iconic {
+            let frame = crate::genie::restored_frame(t);
+            let icon = frame.and_then(|f| self.icon_near(i, &f, Hit::Task(t)));
+            if let (Some(icon), Some(frame), Some(snap)) = (icon, frame, self.snaps.get(&(t.0 as isize))) {
+                if let Some(g) = crate::genie::play(&self.comp, snap, frame, icon, true, BACK_MS) {
+                    // The restore happens later, when this click no longer counts: hand the
+                    // right to come to the front to the app now.
+                    unsafe {
+                        let mut pid = 0u32;
+                        GetWindowThreadProcessId(t, Some(&mut pid));
+                        let _ = windows::Win32::UI::WindowsAndMessaging::AllowSetForegroundWindow(pid);
+                    }
+                    // The real window appears just as the effect lands; the effect then
+                    // stays a moment longer on top so the swap isn't seen.
+                    self.genies.push((g, now + std::time::Duration::from_millis(BACK_MS + 160)));
+                    self.pending_restore = Some((t, now + std::time::Duration::from_millis(BACK_MS.saturating_sub(30))));
+                    self.genie_started(i);
+                    return;
+                }
+            }
+        }
+        activate(t, fg);
+    }
+
+    /// The icon showing `hit` on the dock of the screen `frame` is on (the effect stays on that
+    /// screen), else on the dock that was clicked.
+    fn icon_near(&self, clicked: usize, frame: &RECT, hit: Hit) -> Option<RECT> {
+        use windows::Win32::Graphics::Gdi::{MonitorFromRect, MonitorFromWindow, MONITOR_DEFAULTTONEAREST};
+        let mon = unsafe { MonitorFromRect(frame, MONITOR_DEFAULTTONEAREST) };
+        self.panels
+            .iter()
+            .find(|p| unsafe { MonitorFromWindow(p.hwnd, MONITOR_DEFAULTTONEAREST) } == mon)
+            .and_then(|p| p.icon_screen_rect(hit))
+            .or_else(|| self.panels[clicked].icon_screen_rect(hit))
+    }
+
+    fn system_animation_off(&mut self) {
+        if self.system_anim.is_none() {
+            self.system_anim = Some(crate::genie::set_system_animation(false));
+        }
+    }
+
+    fn genie_started(&mut self, i: usize) {
+        self.genie_last = Some(std::time::Instant::now());
+        unsafe {
+            SetTimer(self.panels[i].hwnd, TIMER_GENIE, 15, None);
+        }
+    }
+
+    /// Finish what is due: restore a window whose effect landed, drop finished effects, and
+    /// give Windows its animation back once all is quiet.
+    fn genie_tick(&mut self, hwnd: HWND) {
+        let now = std::time::Instant::now();
+        if let Some((t, at)) = self.pending_restore {
+            if now >= at {
+                self.pending_restore = None;
+                self.system_animation_off();
+                self.genie_last = Some(now);
+                unsafe {
+                    // The app restores (and activates) itself; also works for elevated windows.
+                    let _ = PostMessageW(t, WM_SYSCOMMAND, WPARAM(SC_RESTORE as usize), LPARAM(0));
+                    let _ = SetForegroundWindow(t);
+                }
+            }
+        }
+        self.genies.retain(|(_, end)| now < *end);
+        let quiet = self.genie_last.map_or(true, |t| now.duration_since(t).as_millis() > 700);
+        if self.genies.is_empty() && self.pending_restore.is_none() && quiet {
+            if let Some(was) = self.system_anim.take() {
+                crate::genie::set_system_animation(was);
+            }
+            unsafe {
+                let _ = KillTimer(hwnd, TIMER_GENIE);
+            }
+        }
     }
 
     /// Recently quit apps (from the config at start).
@@ -1077,7 +1206,7 @@ impl Bars {
                     let p = &self.panels[i];
                     match p.hit(x, y) {
                         Some(Hit::Start) => return BarResult::StartMenu(p.screen_rect(), p.s),
-                        Some(Hit::Task(t)) => activate(t, foreground_task(&self.tasks)),
+                        Some(Hit::Task(t)) => self.click_task(i, t),
                         Some(Hit::Pin(k)) => {
                             if let Some(pin) = self.pins.iter().find(|p| pin_key(&p.id) == k) {
                                 launch_target(&pin.launch);
@@ -1216,6 +1345,10 @@ impl Bars {
                     let _ = KillTimer(hwnd, TIMER_BIN);
                     self.bin_checked = None;
                     self.refresh(false);
+                    BarResult::Handled
+                }
+                WM_TIMER if wp.0 == TIMER_GENIE => {
+                    self.genie_tick(hwnd);
                     BarResult::Handled
                 }
                 WM_TIMER if wp.0 == TIMER_IME => {
