@@ -44,6 +44,8 @@ pub enum TopHit {
     Wifi,
     Ai,
     Spotlight,
+    /// Start's Apps view.
+    Apps,
     Control,
     Clock,
 }
@@ -75,6 +77,8 @@ pub struct Status {
     /// AI usage: tokens per second (last 5 min) and the tightest limit (0..1), when an agent's
     /// logs exist.
     pub ai: Option<(f32, Option<f32>)>,
+    /// Show the Apps button.
+    pub apps: bool,
 }
 
 pub struct MenuBar {
@@ -291,6 +295,10 @@ impl MenuBar {
             slots.push((rect(r - cell, r), hit));
             r -= cell;
         }
+        if st.apps {
+            slots.push((rect(r - cell, r), TopHit::Apps));
+            r -= cell;
+        }
         let ai_text = st.ai.filter(|(rate, _)| *rate >= 1.0).map(|(rate, _)| format!("{}/s", crate::aiusage::short(rate as f64)));
         if st.ai.is_some() {
             let aw = (24.0 * s).round() + ai_text.as_ref().map_or(0.0, |t| measure(t, &ui(12.0, DWRITE_FONT_WEIGHT_NORMAL)) + 4.0 * s) + 6.0 * s;
@@ -352,6 +360,16 @@ impl MenuBar {
                         TopHit::Clock => text(&st.clock, &regular, *r, &ink),
                         TopHit::Control => draw_control(dc, *r, h, s),
                         TopHit::Spotlight => text("\u{E721}", &glyphs, *r, &ink),
+                        // A 3 x 3 grid of dots, like macOS's Apps.
+                        TopHit::Apps => {
+                            let (cx, cy) = ((r.left + r.right) / 2.0, (r.top + r.bottom) / 2.0);
+                            let (gap, dot) = (4.6 * s, 1.45 * s);
+                            for k in 0..9 {
+                                let (col, row) = ((k % 3) as f32 - 1.0, (k / 3) as f32 - 1.0);
+                                let c = D2D_POINT_2F { x: cx + col * gap, y: cy + row * gap };
+                                dc.FillEllipse(&D2D1_ELLIPSE { point: c, radiusX: dot, radiusY: dot }, &ink);
+                            }
+                        }
                         TopHit::Wifi => {
                             match st.wifi {
                                 // Windows' own wired-network glyph (Segoe Fluent Icons "Ethernet").

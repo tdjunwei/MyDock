@@ -164,7 +164,7 @@ unsafe fn track(owner: HWND, menu: HMENU) -> usize {
 }
 
 /// The files being dragged (Explorer and most apps offer them as CF_HDROP).
-fn dropped_files(data: &IDataObject) -> Vec<String> {
+pub(crate) fn dropped_files(data: &IDataObject) -> Vec<String> {
     let format = FORMATETC { cfFormat: CF_HDROP.0, ptd: std::ptr::null_mut(), dwAspect: DVASPECT_CONTENT.0, lindex: -1, tymed: TYMED_HGLOBAL.0 as u32 };
     let mut out = Vec::new();
     unsafe {

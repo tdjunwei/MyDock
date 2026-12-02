@@ -225,6 +225,8 @@
         <label class="sw"><input type="checkbox" data-bind="bar.group_apps" data-id="group_apps"><i></i></label></div>
       <div class="row" data-needs="bar.group_apps"><div class="txt"><div class="t">悬停时扇形展开窗口</div><div class="d">鼠标停在有多个窗口的应用上，它的窗口像一手扑克牌一样在图标上方展开，点一张切换过去</div></div>
         <label class="sw"><input type="checkbox" data-bind="bar.window_fan" data-id="window_fan"><i></i></label></div>
+      <div class="row" data-needs="bar.enabled"><div class="txt"><div class="t">「应用程序」图标</div><div class="d">程序坞和菜单栏放一个图标，点一下直接打开按类别排列的所有应用</div></div>
+        <label class="sw"><input type="checkbox" data-bind="bar.apps_icon" data-id="apps_icon"><i></i></label></div>
       <div class="row" data-needs="bar.enabled"><div class="txt"><div class="t">程序坞显示无线设备电量</div><div class="d">无线鼠标、键盘、耳机和手柄的电量显示在下载堆栈前面，点一下查看每个设备（蓝牙、罗技、Xbox 手柄等）</div></div>
         <label class="sw"><input type="checkbox" data-bind="bar.device_batteries" data-id="device_batteries"><i></i></label></div>
     </div>
@@ -234,6 +236,8 @@
         <label class="sw"><input type="checkbox" data-bind="bar.switcher" data-id="switcher"><i></i></label></div>
       <div class="row"><div class="txt"><div class="t">Spotlight 搜索（Alt+空格）</div><div class="d">输入即搜索应用，回车打开，最后一行在网上搜索</div></div>
         <label class="sw"><input type="checkbox" data-bind="bar.spotlight" data-id="spotlight"><i></i></label></div>
+      <div class="row"><div class="txt"><div class="t">Windows 键打开 Spotlight</div><div class="d">单独按一下 Windows 键打开 Spotlight 而不是开始菜单；Win+其他键的快捷键不受影响，Ctrl+Esc 仍打开开始菜单</div></div>
+        <label class="sw"><input type="checkbox" data-bind="bar.win_spotlight" data-id="win_spotlight"><i></i></label></div>
     </div>
     <h2>任务栏样式</h2>
     <div class="group"><div class="chips" id="styles"></div></div>
@@ -257,6 +261,8 @@
         <label class="sw"><input type="checkbox" data-bind="island.enabled" data-id="island"><i></i></label></div>
       <div class="row" data-needs="island.enabled"><div class="txt"><div class="t">显示系统通知</div><div class="d">Discord、浏览器等的通知出现在灵动岛上，点击打开应用，带提示音</div></div>
         <label class="sw"><input type="checkbox" data-bind="island.notifications" data-id="notifications"><i></i></label></div>
+      <div class="row" data-needs="island.enabled"><div class="txt"><div class="t">流光</div><div class="d">灵动岛弹出、展开或来通知时，边缘亮起一圈 Siri 般流动的彩光</div></div>
+        <label class="sw"><input type="checkbox" data-bind="island.glow" data-id="island_glow"><i></i></label></div>
       <div class="row"><div class="txt"><div class="t">隐藏系统通知弹窗</div><div class="d">打开 Windows 的「请勿打扰」后，系统不再弹窗，通知只出现在灵动岛</div></div><button data-id="dnd">打开通知设置</button></div>
     </div>
     <h2>音乐</h2>

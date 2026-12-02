@@ -44,6 +44,8 @@ use crate::wallpaper::DeskScreen;
 
 #[path = "widgets.rs"]
 mod widgets;
+#[path = "deskdrag.rs"]
+mod drag;
 
 /// Mouse event routed from the hook: wParam = message, lParam = packed screen point.
 pub const WM_DESK_MOUSE: u32 = WM_APP + 60;
@@ -73,9 +75,17 @@ const GLIDE_MS: f32 = 120.0;
 
 /// A music widget button (wParam: 0 previous, 1 play / pause, 2 next).
 pub const WM_DESK_MEDIA_CMD: u32 = WM_APP + 68;
+/// A box item is being pulled out (wParam = its index in the items): run the shell drag.
+pub const WM_DESK_DRAG: u32 = WM_APP + 69;
+/// A drag from elsewhere moved (lParam = packed point; wParam 0 over the desktop, 2 off it,
+/// 1 the button was let go).
+pub const WM_DESK_DROP_HOVER: u32 = WM_APP + 70;
+/// Files were dropped on a box (see `drag::take_drop`).
+pub const WM_DESK_DROP: u32 = WM_APP + 71;
 /// A widget asks to be edited in Settings (wParam = its id).
 pub const WM_DESK_EDIT: u32 = WM_APP + 64;
 pub use widgets::{today, COLORS, KINDS, SIZES, STYLES};
+pub use drag::{drag_item, take_drop};
 
 // Layout in DIPs.
 const HEADER: f32 = 36.0;
@@ -263,6 +273,8 @@ pub struct Desk {
     selected: Option<(usize, usize)>,
     drag: Option<Drag>,
     press: Option<(usize, Option<usize>)>,
+    /// Where that press went down (an item pulled further than a few pixels is dragged).
+    press_at: POINT,
     last_click: Option<(usize, usize, Instant)>,
     cpu_last: Option<(u64, u64)>,
     cpu: f32,
@@ -317,6 +329,7 @@ impl Desk {
             selected: None,
             drag: None,
             press: None,
+            press_at: POINT::default(),
             last_click: None,
             cpu_last: None,
             cpu: 0.0,
@@ -520,19 +533,36 @@ impl Desk {
                     c.x != i32::MIN && cx >= m.left && cx < m.right && c.y + c.h / 2 >= m.top && c.y + c.h / 2 < m.bottom
                 })
                 .collect();
-            let Some(min_y) = on.iter().map(|&i| self.cards[i].y).min() else { continue };
-            let shift = self.top_of(&m) + self.top_margin() - min_y;
-            if shift <= 0 {
-                continue;
+            // Column by column (cards whose spans overlap sideways): only a column reaching
+            // under the bar moves down, as a whole, so other columns keep their line.
+            let mut columns: Vec<Vec<usize>> = Vec::new();
+            for &i in &on {
+                let (l, r) = (self.cards[i].x, self.cards[i].x + self.cards[i].w);
+                let touching: Vec<usize> = (0..columns.len())
+                    .filter(|&k| columns[k].iter().any(|&j| l < self.cards[j].x + self.cards[j].w && r > self.cards[j].x))
+                    .collect();
+                let mut merged = vec![i];
+                for &k in touching.iter().rev() {
+                    merged.extend(columns.remove(k));
+                }
+                columns.push(merged);
             }
-            for i in on {
-                let c = &mut self.cards[i];
-                moved.push((i, (c.x, c.y)));
-                c.y += shift;
-                let id = c.kind.id();
-                self.cfg.positions.insert(id, [c.x, c.y]);
+            let limit = self.top_of(&m) + self.top_margin();
+            for column in columns {
+                let Some(min_y) = column.iter().map(|&i| self.cards[i].y).min() else { continue };
+                let shift = limit - min_y;
+                if shift <= 0 {
+                    continue;
+                }
+                for i in column {
+                    let c = &mut self.cards[i];
+                    moved.push((i, (c.x, c.y)));
+                    c.y += shift;
+                    let id = c.kind.id();
+                    self.cfg.positions.insert(id, [c.x, c.y]);
+                }
+                self.dirty = true;
             }
-            self.dirty = true;
         }
         moved
     }
@@ -1459,9 +1489,166 @@ impl Desk {
         !matches!(card.kind, Kind::Box(_)) || ((pt.y - card.y) as f32) < HEADER * self.s
     }
 
+    /// The file (or shell path) of item `item`.
+    pub fn item_path(&self, item: usize) -> Option<PathBuf> {
+        self.items.get(item).map(|it| it.path.clone())
+    }
+
+    /// A pulled-out item's drag ended; `on_card`: let go over one of our cards (else a drop
+    /// target took it, or it was cancelled). On another box: filed there.
+    pub fn item_dragged(&mut self, item: usize, on_card: Option<POINT>) {
+        CAPTURE.store(false, Ordering::Relaxed);
+        let Some(pt) = on_card else { return };
+        let Some(key) = self.items.get(item).map(|it| it.key.clone()) else { return };
+        let Some(i) = self.card_at(pt) else { return };
+        let Kind::Box(to) = self.cards[i].kind else { return };
+        if self.cards[i].items.contains(&item) {
+            return;
+        }
+        self.move_item(&key, to);
+    }
+
+    /// A drag from elsewhere is over the desktop at `pt` (mode 0), off it (2) or was let go
+    /// (1): over a box, the catcher window goes under the pointer to take the drop.
+    pub fn drop_hover(&mut self, pt: POINT, mode: usize) {
+        if mode == 1 {
+            drag::released();
+            return;
+        }
+        let over_box = mode == 0 && self.card_at(pt).is_some_and(|i| matches!(self.cards[i].kind, Kind::Box(_)));
+        drag::show_catcher(over_box.then_some((self.host, pt, (48.0 * self.s) as i32)));
+    }
+
+    /// Files were dropped on the box at `pt`: they go to the Desktop (moved or copied, like
+    /// Explorer) and into that box. Files already on the Desktop are only filed.
+    pub fn files_dropped(&mut self, pt: POINT, files: Vec<String>, moving: bool) {
+        let Some(i) = self.card_at(pt) else { return };
+        let Kind::Box(to) = self.cards[i].kind else { return };
+        let dirs = desktop_dirs();
+        let Some(desk) = dirs.first().cloned() else { return };
+        let lower = |p: &Path| p.to_string_lossy().to_lowercase();
+        let mut keys = Vec::new();
+        let mut ops: Vec<(PathBuf, PathBuf)> = Vec::new();
+        for f in files {
+            let src = PathBuf::from(&f);
+            let on_desk = src.parent().is_some_and(|d| dirs.iter().any(|x| lower(x) == lower(d)));
+            let dest = if on_desk {
+                src.clone()
+            } else {
+                let Some(name) = src.file_name() else { continue };
+                let mut dest = desk.join(name);
+                // Taken (or being copied in this drop): "name (2).ext", like Explorer.
+                let stem = Path::new(name).file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+                let ext = Path::new(name).extension().map(|e| format!(".{}", e.to_string_lossy())).unwrap_or_default();
+                let mut k = 2;
+                while dest.exists() || ops.iter().any(|(_, d)| lower(d) == lower(&dest)) {
+                    dest = desk.join(format!("{stem} ({k}){ext}"));
+                    k += 1;
+                }
+                ops.push((src, dest.clone()));
+                dest
+            };
+            keys.push(format!("desk:{}", dest.display()));
+        }
+        // File them (before the files arrive, so they appear in this box straight away).
+        for key in &keys {
+            for b in &mut self.cfg.custom_boxes {
+                b.items.retain(|k| k != key);
+            }
+            if let BoxId::Custom(n) = to {
+                if let Some(b) = self.cfg.custom_boxes.iter_mut().find(|b| b.id == n) {
+                    b.items.push(key.clone());
+                }
+            }
+        }
+        self.dirty = true;
+        self.build_cards();
+        self.refresh_all();
+        if ops.is_empty() {
+            return;
+        }
+        // Copy / move with Explorer's own progress, undo and conflict handling, off this thread.
+        let host = self.host.0 as isize;
+        std::thread::spawn(move || {
+            for (src, dest) in ops {
+                let from = crate::util::wide(src.to_string_lossy().as_ref());
+                let to = crate::util::wide(dest.to_string_lossy().as_ref());
+                // Double-NUL terminated lists.
+                let (mut from, mut to) = (from, to);
+                from.push(0);
+                to.push(0);
+                let mut op = SHFILEOPSTRUCTW {
+                    hwnd: HWND(host as *mut _),
+                    wFunc: if moving { FO_MOVE } else { FO_COPY },
+                    pFrom: PCWSTR(from.as_ptr()),
+                    pTo: PCWSTR(to.as_ptr()),
+                    fFlags: (FOF_ALLOWUNDO.0 | FOF_NOCONFIRMMKDIR.0) as u16,
+                    ..Default::default()
+                };
+                unsafe {
+                    let _ = SHFileOperationW(&mut op);
+                }
+            }
+        });
+    }
+
+    /// The music widget button at `pt` (widget id, button), while something plays.
+    fn music_hot(&self, pt: POINT) -> Option<(u32, usize)> {
+        let i = self.card_at(pt)?;
+        let Kind::Widget(id) = self.cards[i].kind else { return None };
+        let wg = self.widget(id)?;
+        if wg.kind != "music" || self.feeds.media.as_ref().is_none_or(|m| m.title.is_empty()) {
+            return None;
+        }
+        let c = &self.cards[i];
+        match widgets::click(wg, (pt.x - c.x) as f32, (pt.y - c.y) as f32, c.w as f32, c.h as f32, self.s) {
+            widgets::Click::Media(k) => Some((id, k)),
+            _ => None,
+        }
+    }
+
+    /// Show a music button as hovered / pressed (None: none), redrawing the cards involved.
+    fn set_music_hot(&mut self, hot: Option<(u32, usize, bool)>) {
+        if hot == self.feeds.hot {
+            return;
+        }
+        let old = self.feeds.hot;
+        self.feeds.hot = hot;
+        let ids: HashSet<u32> = [old.map(|h| h.0), hot.map(|h| h.0)].into_iter().flatten().collect();
+        for id in ids {
+            if let Some(i) = self.cards.iter().position(|c| matches!(c.kind, Kind::Widget(w) if w == id)) {
+                self.draw(i);
+            }
+        }
+        self.commit();
+    }
+
     pub fn mouse(&mut self, msg: u32, pt: POINT) {
         match msg {
             WM_MOUSEMOVE => {
+                // Music buttons: hovered, or pressed while the press stays on them.
+                let hot = match &self.drag {
+                    Some(d) if d.moved => None,
+                    d => {
+                        let pressed = d.is_some();
+                        self.music_hot(pt).map(|(id, k)| (id, k, pressed))
+                    }
+                };
+                self.set_music_hot(hot);
+                // An item pulled away from where it was pressed: a shell drag (run by the host,
+                // outside this borrow).
+                if let Some((i, Some(n))) = self.press {
+                    let (dx, dy) = (pt.x - self.press_at.x, pt.y - self.press_at.y);
+                    if dx.abs() + dy.abs() >= (6.0 * self.s) as i32 {
+                        self.press = None;
+                        if let Some(&item) = self.cards[i].items.get(n) {
+                            unsafe {
+                                let _ = PostMessageW(self.host, WM_DESK_DRAG, WPARAM(item), LPARAM(0));
+                            }
+                        }
+                        return;
+                    }
+                }
                 if let Some(d) = &mut self.drag {
                     let (dx, dy) = (pt.x - d.from.x, pt.y - d.from.y);
                     if !d.moved && dx.abs() + dy.abs() < (4.0 * self.s) as i32 {
@@ -1532,8 +1719,11 @@ impl Desk {
             }
             WM_LBUTTONDOWN => {
                 let Some(i) = self.card_at(pt) else { return };
+                let hot = self.music_hot(pt).map(|(id, k)| (id, k, true));
+                self.set_music_hot(hot);
                 let item = self.item_at(i, pt);
                 self.press = Some((i, item));
+                self.press_at = pt;
                 CAPTURE.store(true, Ordering::Relaxed);
                 if item.is_none() && self.in_header(i, pt) {
                     self.drag = Some(Drag { card: i, from: pt, origin: (self.cards[i].x, self.cards[i].y), moved: false });
@@ -1549,6 +1739,8 @@ impl Desk {
             }
             WM_LBUTTONUP => {
                 CAPTURE.store(false, Ordering::Relaxed);
+                let hot = self.music_hot(pt).map(|(id, k)| (id, k, false));
+                self.set_music_hot(hot);
                 if let Some(d) = self.drag.take() {
                     let i = d.card;
                     if d.moved {
@@ -2646,8 +2838,53 @@ fn on_desktop(pt: POINT) -> bool {
         let mut class = [0u16; 32];
         let n = GetClassNameW(root, &mut class) as usize;
         let class = String::from_utf16_lossy(&class[..n]);
-        class == "Progman" || class == "WorkerW"
+        class == "Progman" || class == "WorkerW" || class == drag::CATCHER_CLASS
     }
+}
+
+/// The desktop is what shows at `pt`: no window above it there (the catcher, click-through
+/// and cloaked windows don't count). For drags, while the catcher sits under the pointer.
+fn desktop_under(pt: POINT) -> bool {
+    unsafe {
+        let catcher = FindWindowW(&HSTRING::from(drag::CATCHER_CLASS), PCWSTR::null()).unwrap_or_default();
+        let mut h = GetTopWindow(HWND::default()).unwrap_or_default();
+        while !h.0.is_null() {
+            let mut r = RECT::default();
+            let ex = GetWindowLongW(h, GWL_EXSTYLE) as u32;
+            let mut cloaked = 0u32;
+            let _ = windows::Win32::Graphics::Dwm::DwmGetWindowAttribute(h, windows::Win32::Graphics::Dwm::DWMWA_CLOAKED, &mut cloaked as *mut u32 as *mut _, 4);
+            // Overlays (game / GPU overlays, our own snow) are layered tool windows the
+            // pointer goes through: not in the way.
+            // So are our own windows (the island's is mostly see-through; dock and menu bar
+            // never sit over a box).
+            let mut pid = 0u32;
+            GetWindowThreadProcessId(h, Some(&mut pid));
+            let overlay = pid == std::process::id() || (ex & WS_EX_LAYERED.0 != 0 && ex & (WS_EX_TOOLWINDOW.0 | WS_EX_NOACTIVATE.0 | WS_EX_TRANSPARENT.0) != 0);
+            if h != catcher
+                && IsWindowVisible(h).as_bool()
+                && !overlay
+                && ex & WS_EX_TRANSPARENT.0 == 0
+                && cloaked == 0
+                && GetWindowRect(h, &mut r).is_ok()
+                && pt.x >= r.left
+                && pt.x < r.right
+                && pt.y >= r.top
+                && pt.y < r.bottom
+            {
+                let mut class = [0u16; 32];
+                let n = GetClassNameW(h, &mut class) as usize;
+                let class = String::from_utf16_lossy(&class[..n]);
+                return class == "Progman" || class == "WorkerW";
+            }
+            h = GetWindow(h, GW_HWNDNEXT).unwrap_or_default();
+        }
+        false
+    }
+}
+
+/// `pt` is on one of our cards, on the desktop (not under a window).
+fn over_card(pt: POINT) -> bool {
+    HIT.lock().is_ok_and(|h| h.iter().any(|r| pt.x >= r.left && pt.x < r.right && pt.y >= r.top && pt.y < r.bottom)) && on_desktop(pt)
 }
 
 fn pack(pt: POINT) -> LPARAM {
@@ -2664,11 +2901,51 @@ unsafe extern "system" fn mouse_hook(code: i32, wp: WPARAM, lp: LPARAM) -> LRESU
         let info = &*(lp.0 as *const MSLLHOOKSTRUCT);
         let pt = info.pt;
         let msg = wp.0 as u32;
+        // Our own press for a shell drag: Windows' to see.
+        if info.dwExtraInfo == drag::MARK {
+            return CallNextHookEx(HHOOK::default(), code, wp, lp);
+        }
+        // The release matching the press we handed Windows for a shell drag: Windows' too.
+        if msg == WM_LBUTTONUP && drag::PRESS_SENT.swap(false, Ordering::Relaxed) {
+            drag::HELD.store(false, Ordering::Relaxed);
+            return CallNextHookEx(HHOOK::default(), code, wp, lp);
+        }
+        if msg == WM_LBUTTONUP && drag::SHELL_DRAG.load(Ordering::Relaxed) {
+            drag::HELD.store(false, Ordering::Relaxed);
+            return LRESULT(1);
+        }
         let capture = CAPTURE.load(Ordering::Relaxed);
         let inside = HIT.lock().is_ok_and(|h| h.iter().any(|r| pt.x >= r.left && pt.x < r.right && pt.y >= r.top && pt.y < r.bottom));
-        let route = capture || (inside && on_desktop(pt));
+        let mut route = capture || (inside && on_desktop(pt));
+        let host = HWND(HOOK_HOST.load(Ordering::Relaxed) as *mut _);
+        if msg == WM_LBUTTONDOWN && route {
+            drag::HELD.store(true, Ordering::Relaxed);
+        }
+        if msg == WM_LBUTTONUP {
+            // Only the release of a press we took is ours: a drag from elsewhere let go over
+            // a box must reach its source (else it never ends).
+            let ours = drag::HELD.swap(false, Ordering::Relaxed);
+            if !ours && !capture {
+                route = false;
+                if drag::CATCHING.load(Ordering::Relaxed) {
+                    let _ = PostMessageW(host, WM_DESK_DROP_HOVER, WPARAM(1), pack(pt));
+                }
+            }
+        }
+        // A drag from elsewhere (the button is down, not for us) over a box, or leaving one.
+        if msg == WM_MOUSEMOVE && !capture && !drag::HELD.load(Ordering::Relaxed) {
+            use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON};
+            let dragging = GetAsyncKeyState(VK_LBUTTON.0 as i32) < 0;
+            let catching = drag::CATCHING.load(Ordering::Relaxed);
+            if dragging && (inside || catching) {
+                // Over a box only where the desktop itself is under the pointer (not a window).
+                let here = inside && desktop_under(pt);
+                if here || catching {
+                    let _ = PostMessageW(host, WM_DESK_DROP_HOVER, WPARAM(if here { 0 } else { 2 }), pack(pt));
+                }
+            }
+        }
         if route || (msg == WM_MOUSEMOVE && HOVERING.load(Ordering::Relaxed)) {
-            let host = HWND(HOOK_HOST.load(Ordering::Relaxed) as *mut _);
             if msg == WM_MOUSEWHEEL {
                 let delta = (info.mouseData >> 16) as u16 as i16;
                 let _ = PostMessageW(host, WM_DESK_WHEEL, WPARAM(delta as u16 as usize), pack(pt));

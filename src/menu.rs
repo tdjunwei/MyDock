@@ -153,6 +153,39 @@ thread_local! {
     static OPEN: Cell<bool> = const { Cell::new(false) };
     /// New items for the open menu (see `replace`).
     static PENDING: RefCell<Option<Vec<Item>>> = const { RefCell::new(None) };
+    /// The menu bar's titles (screen rectangles) and which one this menu belongs to, for
+    /// the next menu shown (see `switch_zones`).
+    static ZONES: RefCell<(Vec<RECT>, usize)> = const { RefCell::new((Vec::new(), 0)) };
+    /// The title the pointer or an arrow key moved to (see `take_switch`).
+    static SWITCH_TO: Cell<Option<usize>> = const { Cell::new(None) };
+}
+
+/// The next menu belongs to a menu bar: resting on another of these titles (or Left /
+/// Right) closes it and `take_switch` says which title to open, like macOS.
+pub fn switch_zones(titles: Vec<RECT>, current: usize) {
+    ZONES.with(|z| *z.borrow_mut() = (titles, current));
+}
+
+/// The title the last menu bar menu was left for, if any.
+pub fn take_switch() -> Option<usize> {
+    SWITCH_TO.with(|s| s.take())
+}
+
+/// The menu bar title under `p` that is not the open menu's.
+fn zone_at(p: POINT) -> Option<usize> {
+    ZONES.with(|z| {
+        let (zones, current) = &*z.borrow();
+        zones.iter().position(|r| p.x >= r.left && p.x < r.right && p.y >= r.top && p.y < r.bottom).filter(|j| j != current)
+    })
+}
+
+/// The menu bar title `step` places from the open menu's.
+fn zone_step(step: i32) -> Option<usize> {
+    ZONES.with(|z| {
+        let (zones, current) = &*z.borrow();
+        let j = *current as i32 + step;
+        (!zones.is_empty() && j >= 0 && (j as usize) < zones.len()).then_some(j as usize)
+    })
 }
 
 /// Show new items in the open menu, in place (same window, resized; no flash).
@@ -770,11 +803,14 @@ fn fade_away(ctx: &Ctx, levels: Vec<Level>) {
 
 fn run(owner: HWND, items: Vec<Item>, at: POINT, h: HAlign, v: VAlign, on_pick: &mut dyn FnMut(usize) -> Option<Vec<Item>>) -> Option<usize> {
     let ctx = CTX.with(|c| c.borrow_mut().take())?;
+    SWITCH_TO.with(|s| s.set(None));
     let result = (|| {
         let first = open_level(&ctx, items, at, None, h, v, None)?;
         Some(modal(&ctx, owner, first, (at, h, v), on_pick))
     })();
     CTX.with(|c| *c.borrow_mut() = Some(ctx));
+    // The zones are for this menu only.
+    ZONES.with(|z| z.borrow_mut().0.clear());
     result
 }
 
@@ -859,9 +895,7 @@ fn modal(ctx: &Ctx, owner: HWND, first: Level, (at, ha, va): (POINT, HAlign, VAl
         // New items for the menu (the Wi-Fi scan finished, ...): show them in place.
         if let Some(new) = PENDING.with(|p| p.borrow_mut().take()) {
             if relayout(ctx, &mut levels, new, at, ha, va) {
-                unsafe {
-                    SetTimer(capture, ANIM, 15, None);
-                }
+                crate::frames::start(capture, ANIM);
             }
             spin_timer(&levels);
             if let Some((l, k)) = hit(&levels, cursor()) {
@@ -882,10 +916,9 @@ fn modal(ctx: &Ctx, owner: HWND, first: Level, (at, ha, va): (POINT, HAlign, VAl
         let ours = levels.iter().any(|l| l.popup.hwnd == msg.hwnd) || msg.hwnd == owner;
         match msg.message {
             WM_TIMER if msg.hwnd == capture && msg.wParam.0 == ANIM => {
+                crate::frames::took(capture, ANIM);
                 if !anim_step(ctx, &mut levels[0]) {
-                    unsafe {
-                        let _ = KillTimer(capture, ANIM);
-                    }
+                    crate::frames::stop(capture, ANIM);
                 }
                 continue;
             }
@@ -912,6 +945,10 @@ fn modal(ctx: &Ctx, owner: HWND, first: Level, (at, ha, va): (POINT, HAlign, VAl
                 last_move = p;
                 if let Some((l, k)) = hit(&levels, p) {
                     hover(&mut levels, l, k);
+                } else if let Some(j) = zone_at(p) {
+                    // Onto another menu bar title: that menu instead.
+                    SWITCH_TO.with(|s| s.set(Some(j)));
+                    break;
                 } else if let Some(last) = levels.last_mut() {
                     // Off the menus: drop the highlight unless it leads to an open submenu.
                     if last.hover.is_some_and(|k| !matches!(last.items[k].kind, Kind::Sub(_))) {
@@ -943,9 +980,7 @@ fn modal(ctx: &Ctx, owner: HWND, first: Level, (at, ha, va): (POINT, HAlign, VAl
                             // Stays open, showing the new state.
                             Some(new) => {
                                 if relayout(ctx, &mut levels, new, at, ha, va) {
-                                    unsafe {
-                                        SetTimer(capture, ANIM, 15, None);
-                                    }
+                                    crate::frames::start(capture, ANIM);
                                 }
                                 spin_timer(&levels);
                                 if let Some((l, k)) = hit(&levels, cursor()) {
@@ -966,6 +1001,17 @@ fn modal(ctx: &Ctx, owner: HWND, first: Level, (at, ha, va): (POINT, HAlign, VAl
             WM_KEYDOWN | WM_SYSKEYDOWN => {
                 let l = levels.len() - 1;
                 let key = VIRTUAL_KEY(msg.wParam.0 as u16);
+                // Left from the top level, Right where no submenu opens: the next menu bar menu.
+                let into_sub = levels[l].hover.is_some_and(|k| matches!(levels[l].items[k].kind, Kind::Sub(_)));
+                let step = match key {
+                    VK_LEFT if l == 0 => -1,
+                    VK_RIGHT if !into_sub => 1,
+                    _ => 0,
+                };
+                if let Some(j) = (step != 0).then(|| zone_step(step)).flatten() {
+                    SWITCH_TO.with(|s| s.set(Some(j)));
+                    break;
+                }
                 match key {
                     VK_ESCAPE => {
                         if l == 0 {
@@ -1016,9 +1062,7 @@ fn modal(ctx: &Ctx, owner: HWND, first: Level, (at, ha, va): (POINT, HAlign, VAl
                                     // Stays open, showing the new state.
                                     Some(new) => {
                                         if relayout(ctx, &mut levels, new, at, ha, va) {
-                                            unsafe {
-                                                SetTimer(capture, ANIM, 15, None);
-                                            }
+                                            crate::frames::start(capture, ANIM);
                                         }
                                         if let Some((l, k)) = hit(&levels, cursor()) {
                                             hover(&mut levels, l, k);
@@ -1049,7 +1093,7 @@ fn modal(ctx: &Ctx, owner: HWND, first: Level, (at, ha, va): (POINT, HAlign, VAl
     unsafe {
         let _ = KillTimer(capture, SPIN);
         let _ = KillTimer(capture, TICK);
-        let _ = KillTimer(capture, ANIM);
+        crate::frames::stop(capture, ANIM);
         let _ = ReleaseCapture();
     }
     OPEN.with(|o| o.set(false));
@@ -1062,12 +1106,21 @@ fn modal(ctx: &Ctx, owner: HWND, first: Level, (at, ha, va): (POINT, HAlign, VAl
 /// Input methods compose at the caret. None = cancelled (or nothing typed).
 pub fn prompt(title: &str, initial: &str) -> Option<String> {
     let ctx = CTX.with(|c| c.borrow_mut().take())?;
-    let result = ask(&ctx, title, initial);
+    let result = ask(&ctx, title, initial, false);
     CTX.with(|c| *c.borrow_mut() = Some(ctx));
     result.map(|t| t.trim().to_string()).filter(|t| !t.is_empty())
 }
 
-fn ask(ctx: &Ctx, title: &str, initial: &str) -> Option<String> {
+/// Like `prompt`, for a password: the text shows as dots, no input method composes, and
+/// spaces are kept.
+pub fn prompt_secret(title: &str) -> Option<String> {
+    let ctx = CTX.with(|c| c.borrow_mut().take())?;
+    let result = ask(&ctx, title, "", true);
+    CTX.with(|c| *c.borrow_mut() = Some(ctx));
+    result.filter(|t| !t.is_empty())
+}
+
+fn ask(ctx: &Ctx, title: &str, initial: &str, secret: bool) -> Option<String> {
     use windows::Win32::Graphics::Direct2D::Common::D2D_POINT_2F;
     let mut cur = POINT::default();
     unsafe {
@@ -1110,6 +1163,14 @@ fn ask(ctx: &Ctx, title: &str, initial: &str) -> Option<String> {
     };
     let text_x = field.left + 10.0 * s;
     let draw_box = |text: &[char], caret: usize, all: bool| {
+        // A password shows as dots.
+        let dots: Vec<char>;
+        let text: &[char] = if secret {
+            dots = vec!['\u{2022}'; text.len()];
+            &dots
+        } else {
+            text
+        };
         let shown: String = text.iter().collect();
         let caret_x = text_x + width_of(&text[..caret]);
         let full_w = width_of(text);
@@ -1163,6 +1224,12 @@ fn ask(ctx: &Ctx, title: &str, initial: &str) -> Option<String> {
             }
         }
     };
+    if secret {
+        // No input method for a password (it would show what is typed).
+        unsafe {
+            let _ = windows::Win32::UI::Input::Ime::ImmAssociateContext(popup.hwnd, windows::Win32::UI::Input::Ime::HIMC::default());
+        }
+    }
     draw_box(&text, caret, all);
 
     const TICK: usize = 0x4D50;
@@ -1246,7 +1313,7 @@ fn ask(ctx: &Ctx, title: &str, initial: &str) -> Option<String> {
                                 all = false;
                             }
                             for c in paste.chars().filter(|c| !c.is_control()) {
-                                if text.len() < 60 {
+                                if text.len() < 64 {
                                     text.insert(caret, c);
                                     caret += 1;
                                 }
@@ -1267,7 +1334,7 @@ fn ask(ctx: &Ctx, title: &str, initial: &str) -> Option<String> {
                         caret = 0;
                         all = false;
                     }
-                    if text.len() < 60 {
+                    if text.len() < 64 {
                         text.insert(caret, c);
                         caret += 1;
                     }

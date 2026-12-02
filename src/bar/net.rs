@@ -171,6 +171,9 @@ struct Network {
     connected: bool,
     profile: Option<String>,
     iface: GUID,
+    /// How it signs in and encrypts (DOT11_AUTH_ALGORITHM, DOT11_CIPHER_ALGORITHM).
+    auth: i32,
+    cipher: i32,
 }
 
 /// Nearby networks, strongest first (one entry per name; the connected one first).
@@ -198,6 +201,8 @@ fn networks(wlan: &Wlan) -> Vec<Network> {
                     connected: net.dwFlags & WLAN_AVAILABLE_NETWORK_CONNECTED != 0,
                     profile: (net.dwFlags & WLAN_AVAILABLE_NETWORK_HAS_PROFILE != 0 && profile_len > 0).then(|| String::from_utf16_lossy(&net.strProfileName[..profile_len])),
                     iface,
+                    auth: net.dot11DefaultAuthAlgorithm.0,
+                    cipher: net.dot11DefaultCipherAlgorithm.0,
                 };
                 match out.iter_mut().find(|e| e.ssid == entry.ssid) {
                     Some(e) => {
@@ -452,12 +457,91 @@ pub fn wifi_menu(owner: HWND, anchor: POINT, wake: (isize, u32)) {
                         WlanConnect(wlan.0, &n.iface, &params, None);
                     }
                 }
-                // A new network needs its password: Windows' own flyout asks for it.
+                // A new network: ask for its password here (personal / open networks);
+                // Windows' own flyout for the rest (enterprise sign-in).
+                (None, Some(wlan)) => {
+                    if !join_new(&wlan, n) {
+                        super::launch_target("ms-availablenetworks:");
+                    }
+                }
                 _ => super::launch_target("ms-availablenetworks:"),
             }
         }
         _ => {}
     }
+}
+
+/// Join a network without a profile: ask for its password in a glass prompt, save a profile
+/// and connect. False: not a kind this can join (Windows' flyout should). A wrong password
+/// leaves no profile behind, so the next try asks again.
+fn join_new(wlan: &Wlan, n: &Network) -> bool {
+    // DOT11_AUTH_ALGORITHM: 1 open, 4 WPA-PSK, 7 WPA2-PSK (RSNA PSK), 9 WPA3-SAE.
+    let auth = match (n.secured, n.auth) {
+        (false, 1) => "open",
+        (true, 4) => "WPAPSK",
+        (true, 7) => "WPA2PSK",
+        (true, 9) => "WPA3SAE",
+        _ => return false,
+    };
+    // DOT11_CIPHER_ALGORITHM: 0 none, 2 TKIP, 4 CCMP (AES).
+    let cipher = match (auth, n.cipher) {
+        ("open", _) => "none",
+        (_, 2) => "TKIP",
+        _ => "AES",
+    };
+    let key = if auth == "open" {
+        String::new()
+    } else {
+        // WPA passphrases are 8 to 63 characters (or 64 hex digits): ask again when shorter.
+        let mut title = crate::i18n::fill(crate::i18n::tr("输入「{}」的密码"), &[&n.ssid]);
+        let pass = loop {
+            let Some(pass) = crate::menu::prompt_secret(&title) else { return true };
+            if pass.chars().count() >= 8 {
+                break pass;
+            }
+            title = crate::i18n::tr("密码至少要 8 个字符").to_string();
+        };
+        format!("<sharedKey><keyType>passPhrase</keyType><protected>false</protected><keyMaterial>{}</keyMaterial></sharedKey>", xml_escape(&pass))
+    };
+    let name = xml_escape(&n.ssid);
+    let xml = format!(
+        "<?xml version=\"1.0\"?><WLANProfile xmlns=\"http://www.microsoft.com/networking/WLAN/profile/v1\"><name>{name}</name>\
+         <SSIDConfig><SSID><name>{name}</name></SSID></SSIDConfig><connectionType>ESS</connectionType><connectionMode>auto</connectionMode>\
+         <MSM><security><authEncryption><authentication>{auth}</authentication><encryption>{cipher}</encryption><useOneX>false</useOneX></authEncryption>{key}</security></MSM></WLANProfile>"
+    );
+    let xml_w = crate::util::wide(&xml);
+    let profile_w = crate::util::wide(&n.ssid);
+    let mut reason = 0u32;
+    unsafe {
+        if WlanSetProfile(wlan.0, &n.iface, 0, PCWSTR(xml_w.as_ptr()), PCWSTR::null(), true, None, &mut reason) != 0 {
+            return false;
+        }
+        let params = WLAN_CONNECTION_PARAMETERS { wlanConnectionMode: wlan_connection_mode_profile, strProfile: PCWSTR(profile_w.as_ptr()), ..Default::default() };
+        WlanConnect(wlan.0, &n.iface, &params, None);
+    }
+    // Not connected after a while (a wrong password): drop the profile, so the next
+    // click asks for the password again.
+    let (ssid, iface) = (n.ssid.clone(), n.iface);
+    std::thread::spawn(move || {
+        for _ in 0..20 {
+            std::thread::sleep(std::time::Duration::from_secs(1));
+            let Some(w) = Wlan::open() else { return };
+            if w.connection(&iface).is_some_and(|(s, _)| s == ssid) {
+                return;
+            }
+        }
+        if let Some(w) = Wlan::open() {
+            let name = crate::util::wide(&ssid);
+            unsafe {
+                WlanDeleteProfile(w.0, &iface, PCWSTR(name.as_ptr()), None);
+            }
+        }
+    });
+    true
+}
+
+fn xml_escape(s: &str) -> String {
+    s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;").replace('\'', "&apos;")
 }
 
 /// Battery menu: charge, power source and time left, and the battery settings.

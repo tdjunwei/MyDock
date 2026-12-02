@@ -59,6 +59,12 @@ const TIMER_IDLE: usize = 8;
 /// While hovered: check the cursor is still there (a WM_MOUSELEAVE can get lost while the
 /// app is busy, which would leave the island stuck open).
 const TIMER_HOVER: usize = 9;
+/// The Siri-style light has finished: stop turning its colours.
+const TIMER_GLOW: usize = 10;
+/// How long the light shows when the island comes out or opens.
+const GLOW_MS: u64 = 2200;
+/// One turn of the light's colours round the capsule.
+const GLOW_TURN_MS: u64 = 2400;
 /// After the music pauses the island stays this long (to resume it), then tucks away.
 const PAUSE_LINGER_MS: u32 = 6000;
 /// How long a notification stays (hovering keeps it).
@@ -221,6 +227,10 @@ pub struct Island {
     look: std::cell::Cell<Look>,
     dim: std::cell::Cell<f32>,
     rim: ShapeVisual,
+    /// Siri-style light round the capsule's edge (shown in flashes, see `flash_glow`).
+    edge_glow: ContainerVisual,
+    edge_brush: CompositionLinearGradientBrush,
+    glow_on: bool,
     /// "Size" (Vector2) and "Radius" (scalar) of the capsule, sprung between shapes.
     props: CompositionPropertySet,
     compact: ContainerVisual,
@@ -481,6 +491,35 @@ impl Island {
                 bar_props.push(props_bar);
             }
 
+            // Siri-style light: bands of blue, violet, pink, orange and cyan running round the
+            // capsule's edge. Layered strokes (wide and faint to thin and bright) make a soft
+            // glow that spills a little over the glass. Hidden until a flash.
+            let edge_glow = c.CreateContainerVisual()?;
+            edge_glow.SetSize(v2(win_w, win_h))?;
+            edge_glow.SetOpacity(0.0)?;
+            let edge_brush = c.CreateLinearGradientBrush()?;
+            for (offset, (r, g, b)) in [
+                (0.0f32, (64u8, 140u8, 255u8)),
+                (0.2, (150, 92, 255)),
+                (0.4, (255, 84, 170)),
+                (0.6, (255, 152, 64)),
+                (0.8, (64, 220, 232)),
+                (1.0, (64, 140, 255)),
+            ] {
+                edge_brush.ColorStops()?.Append(&c.CreateColorGradientStopWithOffsetAndColor(offset, color(255, r, g, b))?)?;
+            }
+            for (width, alpha) in [(20.0f32, 0.14f32), (12.0, 0.26), (6.0, 0.5), (2.2, 1.0)] {
+                let layer = c.CreateShapeVisual()?;
+                layer.SetSize(v2(win_w, win_h))?;
+                layer.SetOpacity(alpha)?;
+                let stroke = c.CreateSpriteShapeWithGeometry(&pill_geometry(comp, &props)?)?;
+                stroke.SetStrokeBrush(&edge_brush)?;
+                stroke.SetStrokeThickness(width * s)?;
+                layer.Shapes()?.Append(&stroke)?;
+                edge_glow.Children()?.InsertAtTop(&layer)?;
+            }
+            root.Children()?.InsertAtTop(&edge_glow)?;
+
             root.Children()?.InsertAtTop(&rim)?;
 
             let mut island = Self {
@@ -494,6 +533,9 @@ impl Island {
                 look: std::cell::Cell::new(look),
                 dim: std::cell::Cell::new(0.0),
                 rim,
+                edge_glow,
+                edge_brush,
+                glow_on: true,
                 props,
                 compact,
                 art_small,
@@ -532,6 +574,81 @@ impl Island {
             island.peek();
             Ok(island)
         }
+    }
+
+    /// Turn the Siri-style light on or off (a flash shows what it looks like).
+    pub fn set_glow(&mut self, comp: &Comp, on: bool) {
+        self.glow_on = on;
+        if on && self.shown {
+            self.flash_glow(comp, GLOW_MS);
+        } else if !on {
+            self.stop_glow();
+        }
+    }
+
+    /// Light up the edge for `ms`: it fades in, breathes while its colours run round the
+    /// capsule, and fades out. Only animates while it shows.
+    fn flash_glow(&self, comp: &Comp, ms: u64) {
+        if !self.glow_on {
+            return;
+        }
+        let ms = ms.max(1200);
+        let run = || -> Result<()> {
+            let c = &comp.compositor;
+            // The gradient's axis turns round the middle: the colours run along the edge.
+            let start = c.CreateVector2KeyFrameAnimation()?;
+            let end = c.CreateVector2KeyFrameAnimation()?;
+            const STEPS: usize = 16;
+            for k in 0..=STEPS {
+                let t = k as f32 / STEPS as f32;
+                let a = t * std::f32::consts::TAU;
+                let (dx, dy) = (0.5 * a.cos(), 0.5 * a.sin());
+                start.InsertKeyFrame(t, v2(0.5 - dx, 0.5 - dy))?;
+                end.InsertKeyFrame(t, v2(0.5 + dx, 0.5 + dy))?;
+            }
+            for a in [&start, &end] {
+                a.SetDuration(TimeSpan::from(Duration::from_millis(GLOW_TURN_MS)))?;
+                a.SetIterationBehavior(AnimationIterationBehavior::Forever)?;
+            }
+            self.edge_brush.StartAnimation(h!("StartPoint"), &start)?;
+            self.edge_brush.StartAnimation(h!("EndPoint"), &end)?;
+            // Fade in, breathe (bright / soft every 0.9 s), fade out.
+            let total = ms as f32;
+            let fade_in = 260.0 / total;
+            let fade_out = 1.0 - 420.0 / total;
+            let ease = c.CreateCubicBezierEasingFunction(v2(0.4, 0.0), v2(0.6, 1.0))?;
+            let opacity = c.CreateScalarKeyFrameAnimation()?;
+            opacity.InsertKeyFrame(0.0, 0.0)?;
+            opacity.InsertKeyFrameWithEasingFunction(fade_in, 1.0, &ease)?;
+            let mut t = fade_in;
+            let mut bright = false;
+            while t + 450.0 / total < fade_out {
+                t += 450.0 / total;
+                opacity.InsertKeyFrameWithEasingFunction(t, if bright { 1.0 } else { 0.55 }, &ease)?;
+                bright = !bright;
+            }
+            opacity.InsertKeyFrameWithEasingFunction(fade_out, 0.9, &ease)?;
+            opacity.InsertKeyFrameWithEasingFunction(1.0, 0.0, &ease)?;
+            opacity.SetDuration(TimeSpan::from(Duration::from_millis(ms)))?;
+            self.edge_glow.StartAnimation(h!("Opacity"), &opacity)?;
+            Ok(())
+        };
+        if run().is_ok() {
+            unsafe {
+                SetTimer(self.hwnd, TIMER_GLOW, ms as u32 + 60, None);
+            }
+        }
+    }
+
+    /// Put the light out and stop its animations.
+    fn stop_glow(&self) {
+        unsafe {
+            let _ = KillTimer(self.hwnd, TIMER_GLOW);
+        }
+        let _ = self.edge_glow.StopAnimation(h!("Opacity"));
+        let _ = self.edge_glow.SetOpacity(0.0);
+        let _ = self.edge_brush.StopAnimation(h!("StartPoint"));
+        let _ = self.edge_brush.StopAnimation(h!("EndPoint"));
     }
 
     /// The current artwork's accent colour.
@@ -648,9 +765,11 @@ impl Island {
 
     fn set_mode(&mut self, comp: &Comp, gfx: &Gfx, mode: Mode) {
         let s = self.s;
+        let (before, was_shown) = (self.mode, self.shown);
         self.mode = mode;
         unsafe {
             if mode == Mode::Hidden || Self::fullscreen() {
+                self.stop_glow();
                 if self.shown {
                     // Shrink away, then hide the window.
                     let _ = self.spring(comp, HIDDEN);
@@ -692,6 +811,12 @@ impl Island {
             _ => {}
         }
         self.update_region(mode.shape());
+        // The light: through a notification, or a moment as the island comes out or opens.
+        if mode == Mode::Notice && before != Mode::Notice {
+            self.flash_glow(comp, NOTICE_MS as u64);
+        } else if !was_shown || (mode == Mode::Expanded && before != Mode::Expanded) {
+            self.flash_glow(comp, GLOW_MS);
+        }
         unsafe {
             if media && self.media.playing {
                 SetTimer(self.hwnd, TIMER_BARS, 33, None);
@@ -1249,6 +1374,9 @@ impl Island {
                         let m = self.settle_mode();
                         self.set_mode(comp, gfx, m);
                     }
+                }
+                WM_TIMER if wp.0 == TIMER_GLOW => {
+                    self.stop_glow();
                 }
                 WM_TIMER if wp.0 == TIMER_REGION => {
                     let _ = KillTimer(self.hwnd, TIMER_REGION);

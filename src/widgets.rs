@@ -77,6 +77,9 @@ pub struct Feeds {
     /// The weather could not be found (no location and no city set).
     pub weather_missing: bool,
     pub cpu: f32,
+    /// The music button under the pointer: widget id, button (0 previous, 1 play, 2 next),
+    /// pressed.
+    pub hot: Option<(u32, usize, bool)>,
 }
 
 fn color_of(w: &Widget) -> (f32, f32, f32) {
@@ -227,7 +230,7 @@ pub unsafe fn paint(p: &Painter, widget: &Widget, feeds: &Feeds, hidden_drives: 
         "battery" => battery(p, w, h),
         "system" => system(p, feeds, hidden_drives, w, h),
         "countdown" => countdown(p, widget, w, h),
-        "music" => music(p, feeds, w, h),
+        "music" => music(p, feeds, feeds.hot.filter(|t| t.0 == widget.id).map(|t| (t.1, t.2)), w, h),
         "ai" => ai(p, feeds, w, h),
         "notes" => notes(p, widget, w, h),
         "tasks" => tasks(p, widget, w, h),
@@ -700,7 +703,7 @@ fn music_layout(w: f32, h: f32, s: f32) -> MusicLayout {
     }
 }
 
-unsafe fn music(p: &Painter, feeds: &Feeds, w: f32, h: f32) {
+unsafe fn music(p: &Painter, feeds: &Feeds, hot: Option<(usize, bool)>, w: f32, h: f32) {
     let s = p.s;
     let Some(m) = feeds.media.as_ref().filter(|m| !m.title.is_empty()) else {
         p.text("\u{E8D6}", ICONS, 28.0, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_CENTER, rect(0.0, h * 0.26, w, h * 0.50), 0.5);
@@ -742,6 +745,30 @@ unsafe fn music(p: &Painter, feeds: &Feeds, w: f32, h: f32) {
     }
     // Previous, play / pause (a white disc), next.
     let [prev, play, next] = l.buttons;
+    // Under the pointer: a soft disc behind previous / next, and a pressed button sinks a
+    // little (the play disc grows on hover and shrinks while pressed).
+    let disc = |r: D2D_RECT_F, scale: f32, color: D2D1_COLOR_F| {
+        let c = D2D_POINT_2F { x: (r.left + r.right) / 2.0, y: (r.top + r.bottom) / 2.0 };
+        let rad = (r.right - r.left) / 2.0 * scale;
+        if let Ok(b) = p.dc.CreateSolidColorBrush(&color, None) {
+            p.dc.FillEllipse(&D2D1_ELLIPSE { point: c, radiusX: rad, radiusY: rad }, &b);
+        }
+    };
+    for (k, r) in [(0, prev), (2, next)] {
+        if let Some((_, pressed)) = hot.filter(|h| h.0 == k) {
+            disc(r, if pressed { 0.92 } else { 1.0 }, rgba(WHITE, if pressed { 0.30 } else { 0.18 }));
+        }
+    }
+    let play_scale = match hot {
+        Some((1, true)) => 0.9,
+        Some((1, false)) => 1.08,
+        _ => 1.0,
+    };
+    let play = {
+        let (cx, cy) = ((play.left + play.right) / 2.0, (play.top + play.bottom) / 2.0);
+        let half = (play.right - play.left) / 2.0 * play_scale;
+        rect(cx - half, cy - half, cx + half, cy + half)
+    };
     p.text("\u{E892}", ICONS, 15.0, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_CENTER, prev, 0.92);
     p.text("\u{E893}", ICONS, 15.0, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_CENTER, next, 0.92);
     let c = D2D_POINT_2F { x: (play.left + play.right) / 2.0, y: (play.top + play.bottom) / 2.0 };

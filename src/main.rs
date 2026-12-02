@@ -25,6 +25,7 @@ mod settings;
 mod shellmenu;
 mod spotlight;
 mod genie;
+mod frames;
 mod hang;
 mod calendar;
 mod control;

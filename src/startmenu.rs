@@ -170,6 +170,13 @@ impl StartMenu {
         self.popup.s
     }
 
+    /// Switch to the Apps view (all apps by category), as the Apps icons open it.
+    pub fn show_apps(&mut self, catalog: &mut Catalog) {
+        self.view = View::All;
+        self.category = None;
+        self.load_entries(catalog);
+    }
+
     /// Grid viewport in popup pixels: (x, y, w, h).
     fn viewport_rect(&self) -> (f32, f32, f32, f32) {
         let s = self.s();

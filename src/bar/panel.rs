@@ -681,9 +681,9 @@ impl Panel {
             }
         }
         // Dividers: before the recent apps, and before the Downloads / Trash.
-        let side = |h: &Hit| matches!(h, Hit::Recent(_) | Hit::Batteries | Hit::Downloads | Hit::Trash(_));
+        let side = |h: &Hit| matches!(h, Hit::Apps | Hit::Recent(_) | Hit::Batteries | Hit::Downloads | Hit::Trash(_));
         self.breaks = (1..hits.len())
-            .filter(|&k| (side(&hits[k]) && !side(&hits[k - 1])) || (matches!(hits[k], Hit::Batteries | Hit::Downloads | Hit::Trash(_)) && matches!(hits[k - 1], Hit::Recent(_))))
+            .filter(|&k| (side(&hits[k]) && !side(&hits[k - 1])) || (matches!(hits[k], Hit::Batteries | Hit::Downloads | Hit::Trash(_)) && matches!(hits[k - 1], Hit::Recent(_) | Hit::Apps)))
             .collect();
         while self.dividers.len() < self.breaks.len() {
             let line = comp.sprite_with_color(color(90, 255, 255, 255))?;

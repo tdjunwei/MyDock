@@ -404,5 +404,13 @@
   "游戏": ["Games", "遊戲"],
   "工具": ["Utilities", "工具"],
   "最近使用": ["Recently used", "最近使用"],
-  "体感 {}° · 湿度 {}% · 风 {} km/h": ["Feels like {}° · Humidity {}% · Wind {} km/h", "體感 {}° · 濕度 {}% · 風 {} km/h"]
+  "体感 {}° · 湿度 {}% · 风 {} km/h": ["Feels like {}° · Humidity {}% · Wind {} km/h", "體感 {}° · 濕度 {}% · 風 {} km/h"],
+  "「应用程序」图标": ["Apps icon", "「應用程式」圖示"],
+  "程序坞和菜单栏放一个图标，点一下直接打开按类别排列的所有应用": ["An icon in the dock and the menu bar that opens all your apps, by category", "程式塢和選單列放一個圖示，點一下直接開啟依類別排列的所有應用程式"],
+  "Windows 键打开 Spotlight": ["Windows key opens Spotlight", "Windows 鍵開啟 Spotlight"],
+  "单独按一下 Windows 键打开 Spotlight 而不是开始菜单；Win+其他键的快捷键不受影响，Ctrl+Esc 仍打开开始菜单": ["Pressing the Windows key on its own opens Spotlight instead of Start; Win+key shortcuts still work and Ctrl+Esc still opens Start", "單獨按一下 Windows 鍵開啟 Spotlight 而不是開始功能表；Win+其他鍵的快速鍵不受影響，Ctrl+Esc 仍開啟開始功能表"],
+  "输入「{}」的密码": ["Password for “{}”", "輸入「{}」的密碼"],
+  "密码至少要 8 个字符": ["The password needs at least 8 characters", "密碼至少要 8 個字元"],
+  "流光": ["Glow", "流光"],
+  "灵动岛弹出、展开或来通知时，边缘亮起一圈 Siri 般流动的彩光": ["A Siri-like light runs round the island's edge when it comes out, opens or shows a notification", "靈動島彈出、展開或來通知時，邊緣亮起一圈 Siri 般流動的彩光"]
 }

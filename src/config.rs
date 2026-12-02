@@ -48,6 +48,8 @@ pub struct BarConfig {
     pub app_switcher: bool,
     /// Alt+Space opens the Spotlight search.
     pub spotlight: bool,
+    /// The Windows key on its own opens Spotlight instead of Start.
+    pub win_spotlight: bool,
     /// The macOS-style menu bar on top (it takes the tray and clock; the dock floats).
     pub menubar: bool,
     /// Custom dock icons: app id (lowercase) -> image file.
@@ -58,6 +60,8 @@ pub struct BarConfig {
     pub window_fan: bool,
     /// A tile on the dock with the batteries of wireless mice, keyboards, headsets, pads.
     pub device_batteries: bool,
+    /// Apps icons in the dock and menu bar (they open Start's Apps view).
+    pub apps_icon: bool,
     /// Christmas theme: "" = through December, "on" or "off"; and its snow turned off.
     pub christmas: String,
     pub christmas_snow_off: bool,
@@ -95,9 +99,11 @@ impl Default for BarConfig {
             icons: std::collections::BTreeMap::new(),
             app_switcher: true,
             spotlight: true,
+            win_spotlight: false,
             group_apps: true,
             window_fan: true,
             device_batteries: true,
+            apps_icon: true,
             christmas: String::new(),
             christmas_snow_off: false,
         }
@@ -344,11 +350,13 @@ pub struct IslandConfig {
     pub music_app: String,
     /// Show system notifications (Discord, browsers, …) on the island.
     pub notifications: bool,
+    /// A Siri-style light runs round the island when it comes out, opens or shows a notice.
+    pub glow: bool,
 }
 
 impl Default for IslandConfig {
     fn default() -> Self {
-        Self { enabled: true, music_app: String::new(), notifications: true }
+        Self { enabled: true, music_app: String::new(), notifications: true, glow: true }
     }
 }
 

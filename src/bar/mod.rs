@@ -88,6 +88,8 @@ pub enum Hit {
     Pin(u64),
     /// A recently quit app (after the divider; key from its id).
     Recent(u64),
+    /// Opens Start's Apps view (all apps by category).
+    Apps,
     /// Wireless devices' batteries.
     Batteries,
     /// The Downloads stack.
@@ -123,6 +125,8 @@ pub enum BarResult {
     DownloadsMenu,
     /// The wireless battery tile was clicked: its menu above this point.
     BatteriesMenu(POINT),
+    /// Open Start on its Apps view (the dock's bar rectangle and DPI scale).
+    AppsView(RECT, f32),
     /// Right-click on the Trash.
     TrashMenu,
     /// A menu of the menu bar (logo, app, File…) at this screen point, for the app window in
@@ -168,6 +172,8 @@ pub struct Settings {
     pub window_fan: bool,
     /// The wireless battery tile (see `BarConfig::device_batteries`).
     pub device_batteries: bool,
+    /// The Apps icons in the dock and menu bar (see `BarConfig::apps_icon`).
+    pub apps_icon: bool,
     /// Christmas theme: 0 = in December, 1 = on, 2 = off; and snow (menu bar and dock).
     pub christmas: u8,
     pub snow: bool,
@@ -200,6 +206,7 @@ impl From<&BarConfig> for Settings {
             group_apps: c.group_apps,
             window_fan: c.window_fan,
             device_batteries: c.device_batteries,
+            apps_icon: c.apps_icon,
             christmas: match c.christmas.as_str() {
                 "on" => 1,
                 "off" => 2,
@@ -240,7 +247,9 @@ pub struct Bars {
     hits: Vec<Hit>,
     hit_pins: Vec<Option<usize>>,
     /// When each window last bounced for attention (apps flash repeatedly).
-    flashed: HashMap<isize, std::time::Instant>,
+    /// Per window asking for attention: its last bounce, the bounces of this request, and
+    /// its last flash (a new request after a quiet spell starts over).
+    flashed: HashMap<isize, (Option<std::time::Instant>, u8, std::time::Instant)>,
     /// Windows by when they were last activated, most recent first (for the app switcher).
     recent: Vec<isize>,
     /// Recently quit apps, most recent first (the dock shows those not kept or running).
@@ -466,7 +475,7 @@ impl Bars {
         // off just re-lays out the icons in place.
         let rebuild = settings.magnify_scale != self.settings.magnify_scale || settings.autohide != self.settings.autohide || settings.menubar != self.settings.menubar;
         let magnify_changed = settings.magnify != self.settings.magnify;
-        let regroup = settings.group_apps != self.settings.group_apps || settings.device_batteries != self.settings.device_batteries;
+        let regroup = settings.group_apps != self.settings.group_apps || settings.device_batteries != self.settings.device_batteries || settings.apps_icon != self.settings.apps_icon;
         self.settings = settings;
         if !settings.window_fan {
             self.close_fan(true);
@@ -668,6 +677,7 @@ impl Bars {
             no_internet: self.no_internet,
             update: self.update,
             ai: self.ai,
+            apps: self.settings.apps_icon,
         }
     }
 
@@ -747,6 +757,32 @@ impl Bars {
     }
 
     /// The menu of a menu bar item closed: drop its highlight.
+    /// The menu titles (logo, app, menus) of the menu bar a menu opened under at `anchor`:
+    /// each with its screen rectangle and where its menu opens.
+    pub fn menu_titles(&self, anchor: POINT) -> Vec<(menubar::TopHit, RECT, POINT)> {
+        let Some(t) = self.tops.iter().find(|t| {
+            let r = t.screen_rect();
+            anchor.y == r.bottom && anchor.x >= r.left && anchor.x < r.right
+        }) else {
+            return Vec::new();
+        };
+        let o = t.screen_rect();
+        t.slots
+            .iter()
+            .filter(|(_, h)| h.is_menu())
+            .map(|(r, h)| (*h, RECT { left: o.left + r.left as i32, top: o.top, right: o.left + r.right as i32, bottom: o.bottom }, t.menu_anchor(*h)))
+            .collect()
+    }
+
+    /// Show `hit` as the open menu's title on the menu bar at `anchor`.
+    pub fn top_menu_moved(&mut self, anchor: POINT, hit: menubar::TopHit) {
+        for t in &self.tops {
+            let r = t.screen_rect();
+            let mine = anchor.y == r.bottom && anchor.x >= r.left && anchor.x < r.right;
+            t.set_hover(mine.then_some(hit), true);
+        }
+    }
+
     pub fn top_menu_closed(&mut self) {
         self.top_hover = None;
         for t in &self.tops {
@@ -779,7 +815,10 @@ impl Bars {
                     let t = &mut self.tops[k];
                     t.tracking = false;
                     self.top_hover = None;
-                    t.set_hover(None, false);
+                    // An open menu took the mouse: its title stays lit until it closes.
+                    if !crate::menu::is_open() {
+                        t.set_hover(None, false);
+                    }
                     BarResult::Handled
                 }
                 WM_LBUTTONDOWN => {
@@ -814,6 +853,18 @@ impl Bars {
                             return BarResult::WifiMenu(anchor);
                         }
                         TopHit::Spotlight => return BarResult::Spotlight,
+                        TopHit::Apps => {
+                            // The dock on this menu bar's screen (Start opens above it).
+                            let bar = t.screen_rect();
+                            let here = |p: &&panel::Panel| {
+                                let r = p.screen_rect();
+                                let cx = (r.left + r.right) / 2;
+                                cx >= bar.left && cx < bar.right
+                            };
+                            if let Some(p) = self.panels.iter().find(here).or(self.panels.first()) {
+                                return BarResult::AppsView(p.screen_rect(), p.s);
+                            }
+                        }
                         TopHit::Ai => return BarResult::AiUsage(anchor, t.s),
                         TopHit::Control => return BarResult::ControlCenter(anchor, t.s),
                         TopHit::Clock => return BarResult::Calendar(anchor, t.s),
@@ -1281,9 +1332,7 @@ impl Bars {
 
     fn genie_started(&mut self, i: usize) {
         self.genie_last = Some(std::time::Instant::now());
-        unsafe {
-            SetTimer(self.panels[i].hwnd, TIMER_GENIE, 15, None);
-        }
+        crate::frames::start(self.panels[i].hwnd, TIMER_GENIE);
     }
 
     /// Finish what is due: restore a window whose effect landed, drop finished effects, and
@@ -1311,9 +1360,7 @@ impl Bars {
             if let Some(was) = self.system_anim.take() {
                 crate::genie::set_system_animation(was);
             }
-            unsafe {
-                let _ = KillTimer(hwnd, TIMER_GENIE);
-            }
+            crate::frames::stop(hwnd, TIMER_GENIE);
         }
     }
 
@@ -1385,6 +1432,9 @@ impl Bars {
             .take(RECENTS)
             .map(|r| Hit::Recent(pin_key(&r.id)))
             .collect();
+        if self.settings.apps_icon {
+            out.insert(0, Hit::Apps);
+        }
         if self.settings.device_batteries && !self.batteries.is_empty() {
             out.push(Hit::Batteries);
         }
@@ -1987,6 +2037,7 @@ impl Bars {
                         }
                         Some(Hit::Downloads) => return BarResult::DownloadsMenu,
                         Some(Hit::Batteries) => return BarResult::BatteriesMenu(p.anchor_above(Hit::Batteries)),
+                        Some(Hit::Apps) => return BarResult::AppsView(p.screen_rect(), p.s),
                         Some(Hit::Trash(_)) => stacks::open_bin(),
                         Some(Hit::Clock) => send_keys(&[VK_LWIN, VIRTUAL_KEY(b'N' as u16)]),
                         Some(Hit::TrayIcon(idx)) => tray::click(hwnd, idx, tray::Button::Left, p.anchor(x)),
@@ -2032,6 +2083,7 @@ impl Bars {
                         },
                         Some(Hit::Downloads) => BarResult::DownloadsMenu,
                         Some(Hit::Batteries) => BarResult::BatteriesMenu(p.anchor_above(Hit::Batteries)),
+                        Some(Hit::Apps) => BarResult::AppsView(p.screen_rect(), p.s),
                         Some(Hit::Trash(_)) => BarResult::TrashMenu,
                         // Input method switcher, as on Windows.
                         Some(Hit::Ime) => {
@@ -2171,6 +2223,7 @@ impl Bars {
                     BarResult::Handled
                 }
                 WM_TIMER if wp.0 == TIMER_GENIE => {
+                    crate::frames::took(hwnd, TIMER_GENIE);
                     self.genie_tick(hwnd);
                     BarResult::Handled
                 }
@@ -2185,6 +2238,8 @@ impl Bars {
                 }
                 m if m == self.shell_msg && m != 0 => {
                     if (wp.0 == HSHELL_WINDOWACTIVATED || wp.0 == HSHELL_RUDEAPPACTIVATED) && lp.0 != 0 {
+                        // Seen: its next request for attention may bounce again.
+                        self.flashed.remove(&lp.0);
                         self.recent.retain(|&k| k != lp.0);
                         self.recent.insert(0, lp.0);
                         self.recent.truncate(64);
@@ -2192,9 +2247,21 @@ impl Bars {
                     if wp.0 == HSHELL_FLASH {
                         // An app wants attention: bounce its icon (not again for a while).
                         let h = HWND(lp.0 as *mut _);
-                        let recent = self.flashed.get(&(h.0 as isize)).is_some_and(|t| t.elapsed().as_secs() < 5);
-                        if !recent && foreground_task(&self.tasks) != h {
-                            self.flashed.insert(h.0 as isize, std::time::Instant::now());
+                        // Like macOS: a few bounces per request, not one every few seconds for
+                        // as long as the app keeps flashing.
+                        const MAX_BOUNCES: u8 = 3;
+                        let now = std::time::Instant::now();
+                        let key = h.0 as isize;
+                        let entry = self.flashed.entry(key).or_insert((None, 0, now));
+                        if entry.2.elapsed().as_secs() > 30 {
+                            // Quiet for a while: this is a new request.
+                            entry.1 = 0;
+                        }
+                        entry.2 = now;
+                        let due = entry.0.map_or(true, |t| t.elapsed().as_secs() >= 5) && entry.1 < MAX_BOUNCES;
+                        if due && foreground_task(&self.tasks) != h {
+                            entry.0 = Some(now);
+                            entry.1 += 1;
                             self.bounce(Hit::Task(self.leader_of(h)), 3);
                         }
                     }
@@ -2291,6 +2358,14 @@ fn icon_surface(
                 Some(surface)
             })
             .clone(),
+        Hit::Apps => pin_surfaces
+            .entry(5)
+            .or_insert_with(|| {
+                let surface = comp.surface(ICON_PX, ICON_PX).ok()?;
+                comp::draw(&surface, |dc| unsafe { draw_apps_glyph(dc, ICON_PX) }).ok()?;
+                Some(surface)
+            })
+            .clone(),
         Hit::Start => {
             if start_surface.is_none() {
                 let surface = comp.surface(ICON_PX, ICON_PX).ok()?;
@@ -2346,6 +2421,30 @@ fn icon_surface(
 }
 
 /// Four rounded squares on a soft tile, sized like an app icon.
+/// The Apps icon: a tile with a 3 x 3 grid of coloured dots (like macOS's Apps).
+unsafe fn draw_apps_glyph(dc: &windows::Win32::Graphics::Direct2D::ID2D1DeviceContext, size: f32) {
+    use windows::Win32::Graphics::Direct2D::Common::*;
+    let m = size * 0.07;
+    let tile = D2D1_ROUNDED_RECT { rect: D2D_RECT_F { left: m, top: m, right: size - m, bottom: size - m }, radiusX: size * 0.22, radiusY: size * 0.22 };
+    if let Ok(b) = dc.CreateSolidColorBrush(&D2D1_COLOR_F { r: 0.95, g: 0.95, b: 0.97, a: 1.0 }, None) {
+        dc.FillRoundedRectangle(&tile, &b);
+    }
+    const DOTS: [(f32, f32, f32); 9] = [
+        (1.0, 0.36, 0.36), (1.0, 0.62, 0.20), (1.0, 0.82, 0.25),
+        (0.35, 0.80, 0.42), (0.20, 0.72, 0.95), (0.36, 0.48, 1.0),
+        (0.66, 0.42, 0.98), (0.96, 0.40, 0.72), (0.55, 0.60, 0.68),
+    ];
+    let inner = size - 2.0 * m;
+    let r = inner * 0.095;
+    for (k, (cr, cg, cb)) in DOTS.iter().enumerate() {
+        let (row, col) = ((k / 3) as f32, (k % 3) as f32);
+        let c = D2D_POINT_2F { x: m + inner * (0.25 + 0.25 * col), y: m + inner * (0.25 + 0.25 * row) };
+        if let Ok(b) = dc.CreateSolidColorBrush(&D2D1_COLOR_F { r: *cr, g: *cg, b: *cb, a: 1.0 }, None) {
+            dc.FillEllipse(&windows::Win32::Graphics::Direct2D::D2D1_ELLIPSE { point: c, radiusX: r, radiusY: r }, &b);
+        }
+    }
+}
+
 unsafe fn draw_start_glyph(dc: &windows::Win32::Graphics::Direct2D::ID2D1DeviceContext, size: f32) {
     let rr = |x: f32, y: f32, w: f32, r: f32| D2D1_ROUNDED_RECT {
         rect: D2D_RECT_F { left: x, top: y, right: x + w, bottom: y + w },

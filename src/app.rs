@@ -77,6 +77,9 @@ const TIMER_WEATHER: usize = 0x5E47;
 const ID_WINDOW_FAN: usize = 191;
 const ID_DEVICE_BATTERIES: usize = 192;
 const ID_CHRISTMAS_SNOW: usize = 193;
+const ID_APPS_ICON: usize = 194;
+const ID_WIN_SPOTLIGHT: usize = 195;
+const ID_ISLAND_GLOW: usize = 196;
 /// New battery levels for the dock's wireless device tile.
 const WM_BATTERIES: u32 = WM_APP + 67;
 const ID_SWITCHER: usize = 94;
@@ -130,6 +133,8 @@ static UPDATE_ERROR: std::sync::Mutex<String> = std::sync::Mutex::new(String::ne
 /// macOS-style Alt+Tab / Alt+Space are on (read by the keyboard hook thread).
 static SWITCHER_ON: AtomicBool = AtomicBool::new(true);
 static SPOTLIGHT_ON: AtomicBool = AtomicBool::new(true);
+/// The Windows key on its own opens Spotlight (not Start).
+static WIN_SPOTLIGHT: AtomicBool = AtomicBool::new(false);
 
 thread_local! {
     static PENDING_PINS: RefCell<Vec<(String, bool)>> = const { RefCell::new(Vec::new()) };
@@ -208,6 +213,9 @@ struct App {
     popup: Option<ActivePopup>,
     start_closed_at: Option<Instant>,
     island: Option<Island>,
+    /// The desktop's own watch on what is playing, for the music widget while the island
+    /// (which has one) is off.
+    media: Option<crate::media::MediaWorker>,
     /// Desktop boxes and widgets (on the wallpaper layer).
     desk: Option<crate::desk::Desk>,
     /// Built-in YouTube Music panel (created on first use; kept so the music keeps playing).
@@ -268,6 +276,23 @@ impl App {
 
     /// Create / update / remove desktop boxes and widgets to match the config, and attach
     /// them to the (possibly rebuilt) wallpaper windows.
+    /// Run the desktop's own player watch only while a music widget needs one and the
+    /// island (which has its own) is off.
+    fn sync_media(&mut self) {
+        let wanted = self.island.is_none() && self.desk.as_ref().is_some_and(|d| d.shows("music"));
+        if wanted && self.media.is_none() {
+            // The watch calls back on its own thread: post to the host window directly.
+            let host = HOST.with(|h| h.get()).0 as isize;
+            self.media = Some(crate::media::MediaWorker::start(move || unsafe {
+                let _ = PostMessageW(HWND(host as *mut _), WM_DESK_MEDIA, WPARAM(0), LPARAM(0));
+            }));
+        } else if !wanted {
+            self.media = None;
+        }
+        // Show what is playing now.
+        notify_media();
+    }
+
     fn sync_desk(&mut self) {
         let want = self.cfg.desk.any();
         let viz_on = !self.cfg.desk.visualizer_off;
@@ -297,6 +322,7 @@ impl App {
         }
         // Keep the positions chosen for new cards (below the menu bar).
         self.fit_desk();
+        self.sync_media();
     }
 
     /// Pin / unpin an app in MyDock's start menu (kept in our config, since Windows 11 does
@@ -491,13 +517,19 @@ impl App {
     fn set_island(&mut self, on: bool) {
         self.island = None;
         if !on {
+            self.sync_media();
             return;
         }
         let (monitor, scale) = primary_monitor();
         let look = bar::Settings::from(&self.cfg.bar).look();
         crate::island::NOTCH.store(self.notch(), Ordering::Relaxed);
         match Island::new(&self.comp, self.hinstance, monitor, scale, look, self.analyzer.latest.clone(), self.cfg.island.notifications) {
-            Ok(i) => self.island = Some(i),
+            Ok(mut i) => {
+                if !self.cfg.island.glow {
+                    i.set_glow(&self.comp, false);
+                }
+                self.island = Some(i);
+            }
             Err(e) => log!("island failed: {e}"),
         }
     }
@@ -568,7 +600,11 @@ pub fn bar_event(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT
             Some(LRESULT(0))
         }
         BarResult::StartMenu(bar_rect, scale) => {
-            open_start_menu(bar_rect, scale);
+            open_start_menu(bar_rect, scale, false);
+            Some(LRESULT(0))
+        }
+        BarResult::AppsView(bar_rect, scale) => {
+            open_start_menu(bar_rect, scale, true);
             Some(LRESULT(0))
         }
         BarResult::TrayOverflow(anchor, scale) => {
@@ -602,12 +638,24 @@ pub fn bar_event(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT
             }
             Some(LRESULT(0))
         }
-        BarResult::TopMenu(hit, anchor, target, name) => {
-            match hit {
-                bar::menubar::TopHit::Logo => logo_menu(hwnd, anchor),
-                bar::menubar::TopHit::App => bar::menubar::run_menu(hwnd, None, anchor, target, &name),
-                bar::menubar::TopHit::Menu(k) => bar::menubar::run_menu(hwnd, Some(k), anchor, target, &name),
-                _ => {}
+        BarResult::TopMenu(mut hit, mut anchor, target, name) => {
+            // Resting on a neighbouring title (or Left / Right) moves to its menu, like macOS.
+            loop {
+                let titles = with_app(|a| a.bars.menu_titles(anchor)).unwrap_or_default();
+                if let Some(current) = titles.iter().position(|t| t.0 == hit) {
+                    crate::menu::switch_zones(titles.iter().map(|t| t.1).collect(), current);
+                }
+                // The open menu's title stays lit.
+                with_app(|a| a.bars.top_menu_moved(anchor, hit));
+                match hit {
+                    bar::menubar::TopHit::Logo => logo_menu(hwnd, anchor),
+                    bar::menubar::TopHit::App => bar::menubar::run_menu(hwnd, None, anchor, target, &name),
+                    bar::menubar::TopHit::Menu(k) => bar::menubar::run_menu(hwnd, Some(k), anchor, target, &name),
+                    _ => {}
+                }
+                let Some(next) = crate::menu::take_switch().and_then(|j| titles.get(j)) else { break };
+                hit = next.0;
+                anchor = next.2;
             }
             with_app(|a| a.bars.top_menu_closed());
             Some(LRESULT(0))
@@ -697,6 +745,7 @@ pub fn run() -> Result<()> {
         crate::i18n::set(&cfg.language);
         SWITCHER_ON.store(cfg.bar.app_switcher, Ordering::Relaxed);
         SPOTLIGHT_ON.store(cfg.bar.spotlight, Ordering::Relaxed);
+        WIN_SPOTLIGHT.store(cfg.bar.win_spotlight, Ordering::Relaxed);
         let wallpaper = Wallpaper::new(hinstance, gfx.clone())?;
         let comp = Rc::new(Comp::new(&gfx)?);
         let bars = Bars::new(hinstance, gfx.clone(), comp.clone())?;
@@ -718,6 +767,7 @@ pub fn run() -> Result<()> {
                 popup: None,
                 start_closed_at: None,
                 island: None,
+                media: None,
                 desk: None,
                 music: None,
                 analyzer: crate::audio::Analyzer::start(),
@@ -821,6 +871,39 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         return r;
     }
     match msg {
+        crate::desk::WM_DESK_DRAG => {
+            // The shell drag runs its own loop: outside the app borrow.
+            if let Some(path) = with_app(|a| a.desk.as_ref().and_then(|d| d.item_path(wp.0))).flatten() {
+                let on_card = crate::desk::drag_item(hwnd, &path);
+                with_app(|a| {
+                    if let Some(d) = &mut a.desk {
+                        d.item_dragged(wp.0, on_card);
+                    }
+                    a.save_desk();
+                });
+            }
+            LRESULT(0)
+        }
+        crate::desk::WM_DESK_DROP_HOVER => {
+            let pt = crate::desk::unpack(lp);
+            with_app(|a| {
+                if let Some(d) = &mut a.desk {
+                    d.drop_hover(pt, wp.0);
+                }
+            });
+            LRESULT(0)
+        }
+        crate::desk::WM_DESK_DROP => {
+            if let Some((pt, files, moving)) = crate::desk::take_drop() {
+                with_app(|a| {
+                    if let Some(d) = &mut a.desk {
+                        d.files_dropped(pt, files, moving);
+                    }
+                    a.save_desk();
+                });
+            }
+            LRESULT(0)
+        }
         crate::desk::WM_DESK_MOUSE => {
             let pt = crate::desk::unpack(lp);
             with_app(|a| {
@@ -941,6 +1024,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             LRESULT(0)
         }
         WM_TIMER if wp.0 == TIMER_POPUP_ANIM => {
+            crate::frames::took(hwnd, TIMER_POPUP_ANIM);
             let more = with_app(|a| {
                 let App { gfx, popup, .. } = a;
                 match popup {
@@ -951,7 +1035,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             })
             .unwrap_or(false);
             if !more {
-                let _ = KillTimer(hwnd, TIMER_POPUP_ANIM);
+                crate::frames::stop(hwnd, TIMER_POPUP_ANIM);
             }
             LRESULT(0)
         }
@@ -994,11 +1078,15 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             open_spotlight();
             LRESULT(0)
         }
+        WM_OPEN_START if wp.0 == 1 => {
+            open_spotlight();
+            LRESULT(0)
+        }
         WM_OPEN_START => {
             // In a fullscreen game the bar is hidden: bring it up with the menu, like Windows.
             with_app(|a| a.bars.reveal());
             if let Some(Some((rect, s))) = with_app(|a| a.bars.bar_at_cursor()) {
-                open_start_menu(rect, s);
+                open_start_menu(rect, s, false);
             }
             LRESULT(0)
         }
@@ -1012,7 +1100,12 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         }
         WM_DESK_MEDIA => {
             with_app(|a| {
-                let media = a.island.as_ref().map(|i| i.media()).filter(|m| !m.title.is_empty());
+                let media = match (&a.island, &a.media) {
+                    (Some(i), _) => Some(i.media()),
+                    (None, Some(w)) => w.latest.lock().ok().map(|m| m.clone()),
+                    _ => None,
+                }
+                .filter(|m| !m.title.is_empty());
                 if let Some(d) = &mut a.desk {
                     d.set_media(media);
                 }
@@ -1037,12 +1130,16 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             // Through the island's player watch (the session shown); without the island,
             // the media keys every player understands.
             let sent = with_app(|a| {
-                let Some(island) = &a.island else { return false };
-                island.media_cmd(match wp.0 {
+                let cmd = || match wp.0 {
                     0 => crate::media::Cmd::Prev,
                     1 => crate::media::Cmd::PlayPause,
                     _ => crate::media::Cmd::Next,
-                });
+                };
+                match (&a.island, &a.media) {
+                    (Some(island), _) => island.media_cmd(cmd()),
+                    (None, Some(w)) => w.send(cmd()),
+                    _ => return false,
+                }
                 true
             })
             .unwrap_or(false);
@@ -1374,7 +1471,7 @@ fn settings_state() -> Option<String> {
         serde_json::json!({
             "version": env!("CARGO_PKG_VERSION"),
             "ids": {
-                "bar_toggle": ID_BAR_TOGGLE, "magnify": ID_MAGNIFY, "autohide": ID_AUTOHIDE, "group_apps": ID_GROUP_APPS, "window_fan": ID_WINDOW_FAN, "device_batteries": ID_DEVICE_BATTERIES, "christmas_snow": ID_CHRISTMAS_SNOW, "menubar": ID_MENUBAR, "switcher": ID_SWITCHER, "spotlight": ID_SPOTLIGHT, "island": ID_ISLAND, "notifications": ID_NOTIFICATIONS,
+                "bar_toggle": ID_BAR_TOGGLE, "magnify": ID_MAGNIFY, "autohide": ID_AUTOHIDE, "group_apps": ID_GROUP_APPS, "window_fan": ID_WINDOW_FAN, "device_batteries": ID_DEVICE_BATTERIES, "christmas_snow": ID_CHRISTMAS_SNOW, "apps_icon": ID_APPS_ICON, "menubar": ID_MENUBAR, "switcher": ID_SWITCHER, "spotlight": ID_SPOTLIGHT, "win_spotlight": ID_WIN_SPOTLIGHT, "island": ID_ISLAND, "notifications": ID_NOTIFICATIONS, "island_glow": ID_ISLAND_GLOW,
                 "dnd": ID_DND_SETTINGS, "music": ID_MUSIC_SHOW_HIDE, "pick": ID_PICK, "default_wall": ID_DEFAULT_WALL, "library": ID_WE_LIBRARY,
                 "secondary": ID_SECONDARY_ANIM, "clear": ID_CLEAR, "boxes": ID_DESK_BOXES, "hide_icons": ID_HIDE_ICONS, "viz": ID_VIZ,
                 "autostart": ID_AUTOSTART, "exit": ID_EXIT, "taskmgr": ID_TASKMGR, "taskbar_settings": ID_TASKBAR_SETTINGS,
@@ -1383,14 +1480,14 @@ fn settings_state() -> Option<String> {
             },
             "bar": {
                 "enabled": a.cfg.bar.enabled, "magnify": a.cfg.bar.magnify, "autohide": a.cfg.bar.autohide, "menubar": a.cfg.bar.menubar,
-                "group_apps": a.cfg.bar.group_apps, "window_fan": a.cfg.bar.window_fan, "device_batteries": a.cfg.bar.device_batteries,
+                "group_apps": a.cfg.bar.group_apps, "window_fan": a.cfg.bar.window_fan, "device_batteries": a.cfg.bar.device_batteries, "apps_icon": a.cfg.bar.apps_icon,
                 "christmas": if a.cfg.bar.christmas.is_empty() { "auto".to_string() } else { a.cfg.bar.christmas.clone() }, "christmas_snow": !a.cfg.bar.christmas_snow_off,
-                "switcher": a.cfg.bar.app_switcher, "spotlight": a.cfg.bar.spotlight,
+                "switcher": a.cfg.bar.app_switcher, "spotlight": a.cfg.bar.spotlight, "win_spotlight": a.cfg.bar.win_spotlight,
                 "styles": styles, "style": style,
                 "levels": TRANSPARENCY_LEVELS.iter().map(|(_, l)| crate::i18n::tr(l)).collect::<Vec<_>>(), "transparency": transparency,
             },
             "island": {
-                "enabled": a.cfg.island.enabled, "notifications": a.cfg.island.notifications,
+                "enabled": a.cfg.island.enabled, "notifications": a.cfg.island.notifications, "glow": a.cfg.island.glow,
                 "music_app": a.cfg.island.music_app, "music_apps": music_apps,
                 "music_open": crate::musicpanel::MusicPanel::is_open(),
             },
@@ -1540,6 +1637,13 @@ fn handle_command(hwnd: HWND, cmd: usize) {
                 a.bars.update_settings(bar::Settings::from(&a.cfg.bar));
             });
         }
+        ID_APPS_ICON => {
+            with_app(|a| {
+                a.cfg.bar.apps_icon = !a.cfg.bar.apps_icon;
+                a.cfg.save();
+                a.bars.update_settings(bar::Settings::from(&a.cfg.bar));
+            });
+        }
         ID_CHRISTMAS_SNOW => {
             with_app(|a| {
                 a.cfg.bar.christmas_snow_off = !a.cfg.bar.christmas_snow_off;
@@ -1585,6 +1689,13 @@ fn handle_command(hwnd: HWND, cmd: usize) {
                 SWITCHER_ON.store(a.cfg.bar.app_switcher, Ordering::Relaxed);
             });
         }
+        ID_WIN_SPOTLIGHT => {
+            with_app(|a| {
+                a.cfg.bar.win_spotlight = !a.cfg.bar.win_spotlight;
+                a.cfg.save();
+                WIN_SPOTLIGHT.store(a.cfg.bar.win_spotlight, Ordering::Relaxed);
+            });
+        }
         ID_SPOTLIGHT => {
             with_app(|a| {
                 a.cfg.bar.spotlight = !a.cfg.bar.spotlight;
@@ -1613,6 +1724,16 @@ fn handle_command(hwnd: HWND, cmd: usize) {
             with_app(|a| match &a.music {
                 Some(m) if crate::musicpanel::MusicPanel::is_open() => m.hide(),
                 _ => a.toggle_music(),
+            });
+        }
+        ID_ISLAND_GLOW => {
+            with_app(|a| {
+                a.cfg.island.glow = !a.cfg.island.glow;
+                a.cfg.save();
+                let on = a.cfg.island.glow;
+                if let Some(i) = &mut a.island {
+                    i.set_glow(&a.comp, on);
+                }
             });
         }
         ID_NOTIFICATIONS => {
@@ -1754,7 +1875,8 @@ fn pick_image(owner: HWND) -> Option<PathBuf> {
     Some(PathBuf::from(OsString::from_wide(&buf[..len])))
 }
 
-fn open_start_menu(bar: RECT, scale: f32) {
+/// Open Start (on its Apps view when `apps`), or close it when it is open.
+fn open_start_menu(bar: RECT, scale: f32, apps: bool) {
     with_app(|a| {
         // Clicking the start button while the menu is open: the click first deactivates
         // (closes) the menu — don't immediately reopen it.
@@ -1768,7 +1890,10 @@ fn open_start_menu(bar: RECT, scale: f32) {
         match Popup::new(&a.comp, a.hinstance, rect, scale, a.bars.look(), startmenu::radius()) {
             Ok(popup) => {
                 match StartMenu::new(popup, a.comp.clone(), &mut a.catalog) {
-                    Ok(menu) => {
+                    Ok(mut menu) => {
+                        if apps {
+                            menu.show_apps(&mut a.catalog);
+                        }
                         menu.draw(&a.gfx);
                         a.popup = Some(ActivePopup::Start(menu));
                     }
@@ -2017,6 +2142,8 @@ fn widget_edit(v: &serde_json::Value) -> bool {
         }
         if !a.cfg.desk.any() {
             a.sync_desk();
+        } else {
+            a.sync_media();
         }
         true
     })
@@ -2332,11 +2459,9 @@ fn open_tray_overflow(anchor: POINT, scale: f32) {
     });
 }
 
-/// Run the open popup's transition, a frame per timer tick (see TIMER_POPUP_ANIM).
+/// Run the open popup's transition, a frame per screen refresh (see TIMER_POPUP_ANIM).
 fn start_popup_anim() {
-    unsafe {
-        SetTimer(HOST.with(|h| h.get()), TIMER_POPUP_ANIM, 15, None);
-    }
+    crate::frames::start(HOST.with(|h| h.get()), TIMER_POPUP_ANIM);
 }
 
 fn post_close_popup() {
@@ -2697,7 +2822,10 @@ unsafe extern "system" fn keyboard_hook(code: i32, wp: WPARAM, lp: LPARAM) -> LR
                         },
                     };
                     SendInput(&[dummy(false), dummy(true)], std::mem::size_of::<INPUT>() as i32);
-                    let _ = PostMessageW(host, WM_OPEN_START, WPARAM(0), LPARAM(0));
+                    // Spotlight instead of Start when chosen (not over a fullscreen game:
+                    // there the Win key brings the dock up with Start, as before).
+                    let spot = WIN_SPOTLIGHT.load(Ordering::Relaxed) && crate::bar::fullscreen_monitor(GetForegroundWindow()).is_none();
+                    let _ = PostMessageW(host, WM_OPEN_START, WPARAM(spot as usize), LPARAM(0));
                 }
                 WIN_DOWN.with(|w| w.set(false));
             } else if down && WIN_DOWN.with(|w| w.get()) {
