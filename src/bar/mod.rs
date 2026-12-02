@@ -558,7 +558,8 @@ impl Bars {
         let now = std::time::Instant::now();
         if fg == t && !iconic {
             if let Some((snap, frame)) = crate::genie::capture(&self.comp, &self.gfx, t) {
-                let Some(icon) = self.icon_near(i, &frame, Hit::Task(t)) else {
+                // Into the icon on the dock that was clicked.
+                let Some(icon) = self.panels[i].icon_screen_rect(Hit::Task(t)) else {
                     activate(t, fg);
                     return;
                 };
@@ -579,7 +580,7 @@ impl Bars {
             }
         } else if iconic {
             let frame = crate::genie::restored_frame(t);
-            let icon = frame.and_then(|f| self.icon_near(i, &f, Hit::Task(t)));
+            let icon = self.panels[i].icon_screen_rect(Hit::Task(t));
             if let (Some(icon), Some(frame), Some(snap)) = (icon, frame, self.snaps.get(&(t.0 as isize))) {
                 if let Some(g) = crate::genie::play(&self.comp, snap, frame, icon, true, BACK_MS) {
                     // The restore happens later, when this click no longer counts: hand the
@@ -599,18 +600,6 @@ impl Bars {
             }
         }
         activate(t, fg);
-    }
-
-    /// The icon showing `hit` on the dock of the screen `frame` is on (the effect stays on that
-    /// screen), else on the dock that was clicked.
-    fn icon_near(&self, clicked: usize, frame: &RECT, hit: Hit) -> Option<RECT> {
-        use windows::Win32::Graphics::Gdi::{MonitorFromRect, MonitorFromWindow, MONITOR_DEFAULTTONEAREST};
-        let mon = unsafe { MonitorFromRect(frame, MONITOR_DEFAULTTONEAREST) };
-        self.panels
-            .iter()
-            .find(|p| unsafe { MonitorFromWindow(p.hwnd, MONITOR_DEFAULTTONEAREST) } == mon)
-            .and_then(|p| p.icon_screen_rect(hit))
-            .or_else(|| self.panels[clicked].icon_screen_rect(hit))
     }
 
     fn system_animation_off(&mut self) {
@@ -1361,7 +1350,12 @@ impl Bars {
                         // The shell says a fullscreen app opened/closed on this monitor. Trust a
                         // "fullscreen" (exclusive-mode games may not fill the monitor
                         // geometrically); for "closed", let our own check decide.
-                        if lp.0 != 0 && !self.revealed {
+                        // Our own genie overlay can fill the screen for a moment (a big window
+                        // pouring into its icon): that is not a fullscreen app.
+                        let genie = !self.genies.is_empty() || self.genie_last.is_some_and(|t| t.elapsed().as_millis() < 1000);
+                        if lp.0 != 0 && genie {
+                            // Ignored.
+                        } else if lp.0 != 0 && !self.revealed {
                             if !self.fullscreen_hidden.contains(&hwnd) {
                                 self.fullscreen_hidden.push(hwnd);
                             }
