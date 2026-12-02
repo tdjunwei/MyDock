@@ -23,6 +23,7 @@ pub struct Popup {
     root: ContainerVisual,
     glass: Glass,
     surface: CompositionDrawingSurface,
+    content: SpriteVisual,
 }
 
 pub fn register(hinstance: HINSTANCE) {
@@ -76,7 +77,7 @@ impl Popup {
             let _ = comp.animate_in(&root.cast()?, w, h, s);
             let _ = ShowWindow(hwnd, SW_SHOW);
             let _ = SetForegroundWindow(hwnd);
-            Ok(Self { hwnd, w, h, s, _target: target, root, glass, surface })
+            Ok(Self { hwnd, w, h, s, _target: target, root, glass, surface, content })
         }
     }
 
@@ -94,6 +95,24 @@ impl Popup {
     /// Add a visual above the popup's drawn content (inside the glass).
     pub fn add(&self, v: &Visual) -> Result<()> {
         self.glass.root.Children()?.InsertAtTop(v)
+    }
+
+    /// Change the height (the top edge stays put).
+    pub fn resize(&mut self, comp: &Comp, h: f32) -> Result<()> {
+        let h = h.round().max(1.0);
+        if (h - self.h).abs() < 0.5 {
+            return Ok(());
+        }
+        self.h = h;
+        unsafe {
+            let _ = SetWindowPos(self.hwnd, HWND::default(), 0, 0, self.w as i32, h as i32, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
+        }
+        self.glass.set_size(comp, self.w, h)?;
+        self.surface = comp.surface(self.w, h)?;
+        let brush = comp.compositor.CreateSurfaceBrushWithSurface(&self.surface)?;
+        brush.SetStretch(CompositionStretch::None)?;
+        self.content.SetBrush(&brush)?;
+        self.content.SetSize(v2(self.w, h))
     }
 
     pub fn redraw(&self, f: impl FnOnce(&ID2D1DeviceContext)) -> Result<()> {

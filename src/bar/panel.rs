@@ -41,6 +41,26 @@ pub const CLOCK_WIDTH: f32 = 96.0;
 pub const TRAY_CELL: f32 = 30.0;
 /// Icon motion: fast ease-out, restarted on every new target (smooth exponential follow).
 const ANIM_MS: u64 = 160;
+/// How high a bouncing icon hops.
+const BOUNCE: f32 = 16.0;
+
+/// An icon being dragged along the dock (reorder) or off it (remove).
+#[derive(Clone, Copy, Debug)]
+pub struct Drag {
+    /// Index of the dragged item.
+    pub from: usize,
+    pub start: (f32, f32),
+    /// Current mouse position (window coordinates).
+    pub x: f32,
+    pub y: f32,
+    /// Moved far enough to be a drag (else it is a click).
+    pub active: bool,
+    /// Item positions it may land on (its own section), inclusive.
+    pub lo: usize,
+    pub hi: usize,
+    /// Dragging it off the dock removes it (kept apps).
+    pub removable: bool,
+}
 
 pub struct Item {
     pub hit: Hit,
@@ -48,6 +68,8 @@ pub struct Item {
     dot: SpriteVisual,
     /// Implicit animations are attached after the first placement (so it doesn't fly in).
     placed: bool,
+    /// Current magnification (a bounce hops the same height at any size).
+    scale: f32,
 }
 
 pub struct Panel {
@@ -87,6 +109,11 @@ pub struct Panel {
     origin: POINT,
     pub expanded: bool,
     pub tracking_mouse: bool,
+    pub drag: Option<Drag>,
+    /// Autohide: the dock slides below the screen edge when the mouse leaves it.
+    pub autohide: bool,
+    /// Hidden below the edge; only a thin strip on the bottom edge takes the mouse.
+    pub tucked: bool,
 }
 
 fn appbar_data(hwnd: HWND) -> APPBARDATA {
@@ -100,7 +127,8 @@ impl Panel {
         // Headroom for magnified icons, kept even while magnification is off (it is outside the
         // window region then): toggling magnification needs no new window, so no flash.
         let max_scale = settings.magnify_scale.max(1.0);
-        let extra = if max_scale > 1.0 { (ICON * s * (max_scale - 1.0) + 6.0 * s).ceil() } else { 0.0 };
+        // Plus room for a launch / attention bounce above a magnified icon.
+        let extra = if max_scale > 1.0 { (ICON * s * (max_scale - 1.0) + 6.0 * s + BOUNCE * s).ceil() } else { (BOUNCE * s).ceil() };
         let w = (mon.right - mon.left) as f32;
         let total_h = (bar_h + extra) as i32;
 
@@ -129,7 +157,9 @@ impl Panel {
             // claims — e.g. a secondary taskbar right after Explorer restarts — leaving the bar
             // floating mid-screen. Our bar replaces that taskbar, so it always sits on the
             // monitor's bottom edge.
-            abd.rc = RECT { left: mon.left, top: mon.bottom - bar_h as i32, right: mon.right, bottom: mon.bottom };
+            // Autohide reserves nothing: maximized windows use the whole screen.
+            let reserve = if settings.autohide { 0 } else { bar_h as i32 };
+            abd.rc = RECT { left: mon.left, top: mon.bottom - reserve, right: mon.right, bottom: mon.bottom };
             SHAppBarMessage(ABM_SETPOS, &mut abd);
             let bottom = mon.bottom;
 
@@ -257,7 +287,13 @@ impl Panel {
                 origin: POINT { x: mon.left, y: bottom - total_h },
                 expanded: false,
                 tracking_mouse: false,
+                drag: None,
+                autohide: settings.autohide,
+                tucked: settings.autohide,
             };
+            if panel.tucked {
+                panel.root.SetOffset(v3(0.0, total_h as f32, 0.0))?;
+            }
             panel.draw_clock(gfx)?;
             panel.set_expanded(false);
             panel.apply_look(settings.look())?;
@@ -341,10 +377,78 @@ impl Panel {
     pub fn set_expanded(&mut self, expanded: bool) {
         self.expanded = expanded;
         unsafe {
-            let top = if expanded || self.extra == 0.0 { 0 } else { self.extra as i32 };
-            let rgn = CreateRectRgn(0, top, self.w as i32, (self.extra + self.bar_h) as i32);
+            let bottom = (self.extra + self.bar_h) as i32;
+            // Tucked away (autohide): just a strip on the screen edge for the mouse to touch.
+            let top = if self.tucked { bottom - 2 } else if expanded || self.extra == 0.0 { 0 } else { self.extra as i32 };
+            let rgn = CreateRectRgn(0, top, self.w as i32, bottom);
             SetWindowRgn(self.hwnd, rgn, true);
         }
+    }
+
+    /// Autohide: slide the dock below the screen edge, or back up. Hiding keeps the window
+    /// region until the slide is done (the caller shrinks it with `set_expanded` afterwards).
+    pub fn tuck(&mut self, comp: &Comp, hide: bool) {
+        if self.tucked == hide {
+            return;
+        }
+        self.tucked = hide;
+        let y = if hide { self.extra + self.bar_h } else { 0.0 };
+        let c = &comp.compositor;
+        let (ease, ms) = if hide { (c.CreateCubicBezierEasingFunction(v2(0.4, 0.0), v2(0.7, 0.2)), 260) } else { (c.CreateCubicBezierEasingFunction(v2(0.2, 0.9), v2(0.3, 1.0)), 300) };
+        if let (Ok(a), Ok(ease)) = (c.CreateScalarKeyFrameAnimation(), ease) {
+            let _ = a.InsertKeyFrameWithEasingFunction(1.0, y, &ease);
+            let _ = a.SetDuration(windows::Foundation::TimeSpan::from(std::time::Duration::from_millis(ms)));
+            let _ = self.root.StartAnimation(windows::core::h!("Offset.Y"), &a);
+        }
+        if !hide {
+            self.set_expanded(false);
+        }
+    }
+
+    /// Bounce item `idx` `times` times (launching / wants attention). Returns how long it
+    /// lasts (ms); the window region is grown meanwhile so the hops aren't clipped.
+    pub fn bounce(&mut self, comp: &Comp, idx: usize, times: i32) -> u32 {
+        const HOP_MS: u32 = 640;
+        let Some(item) = self.items.get(idx) else { return 0 };
+        let s = self.s;
+        let height = BOUNCE * s;
+        let c = &comp.compositor;
+        let (Ok(a), Ok(up), Ok(down)) = (
+            c.CreateScalarKeyFrameAnimation(),
+            c.CreateCubicBezierEasingFunction(v2(0.2, 0.6), v2(0.35, 1.0)),
+            c.CreateCubicBezierEasingFunction(v2(0.6, 0.0), v2(0.8, 0.4)),
+        ) else {
+            return 0;
+        };
+        let _ = a.InsertKeyFrame(0.0, 0.0);
+        // AnchorPoint lifts the icon by a fraction of its size; the layout never touches it,
+        // so hops and the magnification's Offset / Scale animations run side by side.
+        let lift = height / ((ICON * s).round() * item.scale.max(0.5));
+        let _ = a.InsertKeyFrameWithEasingFunction(0.45, lift, &up);
+        let _ = a.InsertKeyFrameWithEasingFunction(0.9, 0.0, &down);
+        let _ = a.InsertKeyFrame(1.0, 0.0);
+        let _ = a.SetDuration(windows::Foundation::TimeSpan::from(std::time::Duration::from_millis(HOP_MS as u64)));
+        let _ = a.SetIterationBehavior(AnimationIterationBehavior::Count);
+        let _ = a.SetIterationCount(times.max(1));
+        let _ = item.visual.StartAnimation(windows::core::h!("AnchorPoint.Y"), &a);
+        if !self.expanded && !self.tucked {
+            self.set_expanded(true);
+        }
+        HOP_MS * times.max(1) as u32
+    }
+
+    /// Where a dragged icon would land (item index, within its section).
+    pub fn drag_target(&self, d: &Drag) -> usize {
+        let slot = (ICON * self.s).round() + SPACING * self.s;
+        let n = self.items.len();
+        let base_left = ((self.w - n as f32 * slot) / 2.0).round();
+        let t = ((d.x - base_left) / slot).floor().max(0.0) as usize;
+        t.clamp(d.lo, d.hi.max(d.lo))
+    }
+
+    /// The dragged icon is far enough above the dock to be removed when dropped.
+    pub fn drag_removing(&self, d: &Drag) -> bool {
+        d.removable && d.active && d.y < self.extra + self.bar_h / 2.0 - 1.6 * ICON * self.s
     }
 
     /// Make the item visuals match `hits`, reusing existing ones so animations stay smooth.
@@ -372,7 +476,7 @@ impl Panel {
             dot.SetIsVisible(false)?;
             children.InsertAtTop(&visual)?;
             children.InsertAtTop(&dot)?;
-            self.items.push(Item { hit: *hit, visual, dot, placed: false });
+            self.items.push(Item { hit: *hit, visual, dot, placed: false, scale: 1.0 });
         }
         for gone in old {
             let _ = children.Remove(&gone.visual);
@@ -431,7 +535,36 @@ impl Panel {
         let mut slots = Vec::with_capacity(n + 1 + self.tray_slots.len());
         let (hover_icon, pressed) = (self.hover_icon, self.pressed_icon);
         let magnify = max_scale > 1.0;
+        // Dragging: the others make room where the icon would land; it follows the mouse.
+        let drag = self.drag.filter(|d| d.active);
+        let target = drag.map(|d| self.drag_target(&d));
+        let removing = drag.is_some_and(|d| self.drag_removing(&d));
+        let extra = self.extra;
         for (idx, (item, sc)) in self.items.iter_mut().zip(&scales).enumerate() {
+            if let (Some(d), Some(t)) = (drag, target) {
+                let pos = if idx == d.from {
+                    t
+                } else {
+                    let j = if idx > d.from { idx - 1 } else { idx };
+                    if j >= t { j + 1 } else { j }
+                };
+                let rest = base_left + slot * (pos as f32 + 0.5);
+                let (cx, lift, scale) = if idx == d.from {
+                    // Up to the window's top edge (beyond it the icon would be cut off).
+                    let rise = ((icon_bottom - icon / 2.0) - d.y).clamp(0.0, extra.max(0.0) + 2.0 * s);
+                    (d.x, rise, 1.12)
+                } else {
+                    (rest, 0.0, 1.0)
+                };
+                item.visual.SetOffset(v3(cx - icon / 2.0, icon_bottom - icon - lift, 0.0))?;
+                item.visual.SetScale(v3(scale, scale, 1.0))?;
+                item.visual.SetOpacity(if idx == d.from && removing { 0.35 } else { 1.0 })?;
+                item.dot.SetIsVisible(idx != d.from && item.dot.IsVisible().unwrap_or(false))?;
+                let dw = item.dot.Size().map(|z| z.X).unwrap_or(0.0);
+                item.dot.SetOffset(v3(rest - dw / 2.0, cap_top + cap_h - (4.0 * s).round() - 1.0 * s, 0.0))?;
+                slots.push((D2D_RECT_F { left: rest - slot / 2.0, top: icon_bottom - icon, right: rest + slot / 2.0, bottom: self.extra + self.bar_h }, item.hit));
+                continue;
+            }
             // Without magnification the hovered icon still answers: it lifts and grows a
             // little (Windows 11 taskbar style); pressed, it dips. Both ease via the implicit
             // Offset / Scale animations.
@@ -450,6 +583,7 @@ impl Panel {
             }
             item.visual.SetOffset(v3(center - icon / 2.0, icon_bottom - icon - lift, 0.0))?;
             item.visual.SetScale(v3(sc * react, sc * react, 1.0))?;
+            item.scale = sc * react;
 
             let d = (4.0 * s).round();
             let (open, is_active) = match item.hit {

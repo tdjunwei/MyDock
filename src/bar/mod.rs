@@ -26,11 +26,11 @@ use windows::Win32::UI::Shell::ABN_FULLSCREENAPP;
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::UI::Composition::CompositionDrawingSurface;
 
-use crate::config::{BarConfig, BarStyle};
+use crate::config::{BarConfig, BarStyle, DockPin};
 use crate::gfx::Gfx;
 use crate::util::log;
 use crate::comp::{self, Comp};
-use panel::Panel;
+use panel::{Drag, Panel};
 
 pub use system::{autohide as system_autohide, restore as restore_system_taskbar};
 pub use tray::{click as tray_click, explorer_tray, with_icons as with_tray_icons, Button as TrayButton};
@@ -43,6 +43,14 @@ const TIMER_COLLAPSE: usize = 2;
 const TIMER_REHIDE: usize = 3;
 const TIMER_TRAY: usize = 4; // coalesces bursts of tray changes
 const TIMER_IME: usize = 5;
+/// Autohide: the mouse left the dock; tuck it away unless it came back.
+const TIMER_AUTOHIDE: usize = 6;
+/// Autohide: the dock finished sliding down; shrink the window to the edge strip.
+const TIMER_TUCKED: usize = 7;
+/// Shell hook code: a window flashes for attention (HSHELL_REDRAW | HSHELL_HIGHBIT).
+const HSHELL_FLASH: usize = 0x8006;
+const HSHELL_WINDOWACTIVATED: usize = 4;
+const HSHELL_RUDEAPPACTIVATED: usize = 0x8004;
 /// Posted by the tray host when icons changed.
 const WM_TRAY_CHANGED: u32 = WM_APP + 11;
 /// Icon surfaces are rendered once at this size; plenty for 36 DIP × 150% DPI × 1.8 zoom.
@@ -52,6 +60,8 @@ const ICON_PX: f32 = 160.0;
 pub enum Hit {
     Start,
     Task(HWND),
+    /// A kept app that is not running (key from its id, stable across reordering).
+    Pin(u64),
     Clock,
     /// Index into the tray icon list.
     TrayIcon(usize),
@@ -72,8 +82,20 @@ pub enum BarResult {
     StartMenu(RECT, f32),
     /// Open the tray overflow popup anchored at this screen point.
     TrayOverflow(POINT, f32),
-    /// Right-click on a task: its window menu (shown outside the app-state borrow).
-    TaskMenu(HWND),
+    /// Right-click on a dock item: its menu (shown outside the app-state borrow). The window
+    /// (none for a kept app that is not running), the app as a pin, and whether it is kept.
+    ItemMenu(Option<HWND>, DockPin, bool),
+    /// The kept apps changed (reordered, dragged off): save them.
+    PinsChanged,
+}
+
+/// What the user chose in a dock item's menu that the app has to apply.
+pub enum MenuChoice {
+    Nothing,
+    /// Keep in Dock.
+    Keep,
+    /// Remove from Dock.
+    Remove,
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -82,6 +104,7 @@ pub struct Settings {
     pub magnify: bool,
     pub magnify_scale: f32,
     pub transparency: f32,
+    pub autohide: bool,
 }
 
 impl Settings {
@@ -97,6 +120,7 @@ impl From<&BarConfig> for Settings {
             magnify: c.magnify,
             magnify_scale: c.magnify_scale.clamp(1.0, 3.0),
             transparency: c.transparency.clamp(0.0, 1.0),
+            autohide: c.autohide,
         }
     }
 }
@@ -124,6 +148,16 @@ pub struct Bars {
     /// Hovered tray item / clock: (bar window, item), and whether the button is down on it.
     tray_hover: Option<(HWND, Hit)>,
     tray_pressed: bool,
+    /// Kept apps, in dock order.
+    pins: Vec<DockPin>,
+    pin_surfaces: HashMap<u64, Option<CompositionDrawingSurface>>,
+    /// The dock items after the start button, and the kept app each belongs to.
+    hits: Vec<Hit>,
+    hit_pins: Vec<Option<usize>>,
+    /// When each window last bounced for attention (apps flash repeatedly).
+    flashed: HashMap<isize, std::time::Instant>,
+    /// Windows by when they were last activated, most recent first (for the app switcher).
+    recent: Vec<isize>,
 }
 
 impl Bars {
@@ -158,6 +192,12 @@ impl Bars {
                 ime: String::new(),
                 tray_hover: None,
                 tray_pressed: false,
+                pins: Vec::new(),
+                pin_surfaces: HashMap::new(),
+                hits: Vec::new(),
+                hit_pins: Vec::new(),
+                flashed: HashMap::new(),
+                recent: Vec::new(),
             })
         }
     }
@@ -223,7 +263,7 @@ impl Bars {
     pub fn update_settings(&mut self, settings: Settings) {
         // Only a new magnification size needs new windows (their headroom); switching it on or
         // off just re-lays out the icons in place.
-        let rebuild = settings.magnify_scale != self.settings.magnify_scale;
+        let rebuild = settings.magnify_scale != self.settings.magnify_scale || settings.autohide != self.settings.autohide;
         let magnify_changed = settings.magnify != self.settings.magnify;
         self.settings = settings;
         if !self.is_enabled() {
@@ -411,24 +451,200 @@ impl Bars {
             return;
         }
         self.last_iconic = iconic;
-        let list_changed = list != self.tasks;
-        if list_changed {
+        if list != self.tasks {
             self.surfaces.retain(|k, _| list.iter().any(|h| h.0 as isize == *k));
+            self.flashed.retain(|k, _| list.iter().any(|h| h.0 as isize == *k));
             self.tasks = list;
         }
         self.last_foreground = foreground;
 
+        let dock = self.dock_hits();
+        let changed = dock != self.hits;
+        self.hits = dock;
         let mut hits = vec![Hit::Start];
-        hits.extend(self.tasks.iter().map(|h| Hit::Task(*h)));
+        hits.extend(self.hits.iter().copied());
         for i in 0..self.panels.len() {
-            if list_changed || force {
-                let Bars { comp, gfx, surfaces, start_surface, panels, .. } = self;
-                let mut surface_for = |hit: Hit| icon_surface(comp, gfx, surfaces, start_surface, hit);
+            if changed || force {
+                let Bars { comp, gfx, surfaces, start_surface, pin_surfaces, pins, panels, .. } = self;
+                let mut surface_for = |hit: Hit| icon_surface(comp, gfx, surfaces, start_surface, pin_surfaces, pins, hit);
                 if let Err(e) = panels[i].set_items(comp, &hits, &mut surface_for) {
                     log!("set_items failed: {e}");
                 }
             }
             self.layout(i);
+        }
+    }
+
+    /// The kept apps, in dock order.
+    pub fn pins(&self) -> &[DockPin] {
+        &self.pins
+    }
+
+    pub fn set_pins(&mut self, pins: Vec<DockPin>) {
+        self.pin_surfaces.retain(|k, _| pins.iter().any(|p| pin_key(&p.id) == *k));
+        self.pins = pins;
+        self.refresh(true);
+    }
+
+    /// Dock order: each kept app in place (its windows, or its own icon while it isn't
+    /// running), then the other windows.
+    fn dock_hits(&mut self) -> Vec<Hit> {
+        let ids: Vec<Option<String>> = self.tasks.iter().map(|&h| jumplist::app_id(h)).collect();
+        let mut used = vec![false; self.tasks.len()];
+        let mut hits = Vec::new();
+        let mut owners = Vec::new();
+        for (j, pin) in self.pins.iter().enumerate() {
+            let mut running = false;
+            for (k, &t) in self.tasks.iter().enumerate() {
+                if !used[k] && ids[k].as_deref().is_some_and(|id| id.eq_ignore_ascii_case(&pin.id)) {
+                    used[k] = true;
+                    running = true;
+                    hits.push(Hit::Task(t));
+                    owners.push(Some(j));
+                }
+            }
+            if !running {
+                hits.push(Hit::Pin(pin_key(&pin.id)));
+                owners.push(Some(j));
+            }
+        }
+        for (k, &t) in self.tasks.iter().enumerate() {
+            if !used[k] {
+                hits.push(Hit::Task(t));
+                owners.push(None);
+            }
+        }
+        self.hit_pins = owners;
+        hits
+    }
+
+    /// The kept app a dock item belongs to.
+    fn pin_of(&self, hit: Hit) -> Option<usize> {
+        let k = self.hits.iter().position(|h| *h == hit)?;
+        self.hit_pins.get(k).copied().flatten()
+    }
+
+    /// Where dock item `k` (index among the panel's items, 0 = start) may be dropped:
+    /// (first, last, removable). Kept apps move among themselves (and can be dragged off),
+    /// the other windows among themselves.
+    fn drag_range(&self, k: usize) -> (usize, usize, bool) {
+        let n = self.hits.len();
+        let kept = self.hit_pins.iter().filter(|o| o.is_some()).count();
+        if k <= kept {
+            (1, kept.max(1), true)
+        } else {
+            (kept + 1, n, false)
+        }
+    }
+
+    /// Mouse messages while an icon may be dragged. Some(result) when the drag took it.
+    fn drag_message(&mut self, i: usize, hwnd: HWND, msg: u32, lp: LPARAM) -> Option<BarResult> {
+        let (x, y) = ((lp.0 & 0xFFFF) as i16 as f32, ((lp.0 >> 16) & 0xFFFF) as i16 as f32);
+        unsafe {
+            match msg {
+                WM_LBUTTONDOWN => {
+                    let k = self.panels[i].hover_icon.filter(|&k| k > 0 && k <= self.hits.len())?;
+                    let (lo, hi, removable) = self.drag_range(k);
+                    self.panels[i].drag = Some(Drag { from: k, start: (x, y), x, y, active: false, lo, hi, removable });
+                    SetCapture(hwnd);
+                    None
+                }
+                WM_MOUSEMOVE => {
+                    let p = &mut self.panels[i];
+                    let mut d = p.drag?;
+                    d.x = x;
+                    d.y = y;
+                    if !d.active && ((x - d.start.0).abs() > 6.0 * p.s || (y - d.start.1).abs() > 6.0 * p.s) {
+                        d.active = true;
+                        p.mouse_x = None;
+                        p.hover_icon = None;
+                        p.pressed_icon = false;
+                        p.set_hover(None, false);
+                        p.set_expanded(true);
+                        let _ = KillTimer(hwnd, TIMER_COLLAPSE);
+                    }
+                    p.drag = Some(d);
+                    if !d.active {
+                        return None;
+                    }
+                    self.layout(i);
+                    Some(BarResult::Handled)
+                }
+                WM_LBUTTONUP => {
+                    let d = self.panels[i].drag.take()?;
+                    let _ = ReleaseCapture();
+                    if !d.active {
+                        return None;
+                    }
+                    self.panels[i].pressed_icon = false;
+                    let r = self.drop_item(i, d);
+                    SetTimer(hwnd, TIMER_COLLAPSE, 300, None);
+                    Some(r)
+                }
+                WM_CAPTURECHANGED => {
+                    if self.panels[i].drag.take().is_some_and(|d| d.active) {
+                        self.layout(i);
+                        SetTimer(hwnd, TIMER_COLLAPSE, 300, None);
+                    }
+                    Some(BarResult::Handled)
+                }
+                _ => None,
+            }
+        }
+    }
+
+    /// An icon was dropped: reorder (or remove a kept app dragged off the dock).
+    fn drop_item(&mut self, i: usize, d: Drag) -> BarResult {
+        let k = d.from - 1;
+        if k >= self.hits.len() {
+            self.layout(i);
+            return BarResult::Handled;
+        }
+        if self.panels[i].drag_removing(&d) {
+            if let Some(j) = self.hit_pins.get(k).copied().flatten() {
+                self.pins.remove(j);
+                self.refresh(true);
+                return BarResult::PinsChanged;
+            }
+        }
+        let t = self.panels[i].drag_target(&d).saturating_sub(1);
+        let mut order: Vec<usize> = (0..self.hits.len()).collect();
+        let moved = order.remove(k);
+        order.insert(t.min(order.len()), moved);
+        let hits = &self.hits;
+        let rank = |hit: Hit| order.iter().position(|&o| hits[o] == hit).unwrap_or(usize::MAX);
+        let mut tasks = self.tasks.clone();
+        tasks.sort_by_key(|&t| rank(Hit::Task(t)));
+        let mut pin_rank = vec![usize::MAX; self.pins.len()];
+        for (pos, &o) in order.iter().enumerate() {
+            if let Some(j) = self.hit_pins.get(o).copied().flatten() {
+                pin_rank[j] = pin_rank[j].min(pos);
+            }
+        }
+        let mut idx: Vec<usize> = (0..self.pins.len()).collect();
+        idx.sort_by_key(|&j| pin_rank[j]);
+        let pins: Vec<DockPin> = idx.iter().map(|&j| self.pins[j].clone()).collect();
+        let changed = pins != self.pins;
+        self.tasks = tasks;
+        self.pins = pins;
+        self.refresh(true);
+        if changed {
+            BarResult::PinsChanged
+        } else {
+            BarResult::Handled
+        }
+    }
+
+    /// Bounce the icon showing `hit` on every bar (launch / attention).
+    fn bounce(&mut self, hit: Hit, times: i32) {
+        let Bars { comp, panels, .. } = self;
+        for p in panels.iter_mut() {
+            if let Some(idx) = p.items.iter().position(|it| it.hit == hit) {
+                let ms = p.bounce(comp, idx, times);
+                unsafe {
+                    SetTimer(p.hwnd, TIMER_COLLAPSE, ms + 60, None);
+                }
+            }
         }
     }
 
@@ -525,6 +741,19 @@ impl Bars {
         };
         let pos = || ((lp.0 & 0xFFFF) as i16 as f32, ((lp.0 >> 16) & 0xFFFF) as i16 as f32);
         unsafe {
+            // Autohide: the mouse touched the strip on the bottom edge.
+            if msg == WM_MOUSEMOVE && self.panels[i].tucked {
+                let _ = KillTimer(hwnd, TIMER_TUCKED);
+                let p = &mut self.panels[i];
+                p.tuck(&self.comp, false);
+                let mut tme = TRACKMOUSEEVENT { cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32, dwFlags: TME_LEAVE, hwndTrack: hwnd, dwHoverTime: 0 };
+                let _ = TrackMouseEvent(&mut tme);
+                p.tracking_mouse = true;
+                return BarResult::Handled;
+            }
+            if let Some(r) = self.drag_message(i, hwnd, msg, lp) {
+                return r;
+            }
             match msg {
                 WM_MOUSEMOVE => {
                     {
@@ -590,7 +819,14 @@ impl Bars {
                     }
                     BarResult::Handled
                 }
+                WM_MOUSELEAVE if self.panels[i].drag.is_some_and(|d| d.active) => {
+                    self.panels[i].tracking_mouse = false;
+                    BarResult::Handled
+                }
                 WM_MOUSELEAVE => {
+                    if self.panels[i].autohide {
+                        SetTimer(hwnd, TIMER_AUTOHIDE, 700, None);
+                    }
                     self.tray_hover = None;
                     self.tray_pressed = false;
                     self.panels[i].set_hover(None, false);
@@ -654,6 +890,12 @@ impl Bars {
                     match p.hit(x, y) {
                         Some(Hit::Start) => return BarResult::StartMenu(p.screen_rect(), p.s),
                         Some(Hit::Task(t)) => activate(t, foreground_task(&self.tasks)),
+                        Some(Hit::Pin(k)) => {
+                            if let Some(pin) = self.pins.iter().find(|p| pin_key(&p.id) == k) {
+                                launch_target(&pin.launch);
+                            }
+                            self.bounce(Hit::Pin(k), 5);
+                        }
                         Some(Hit::Clock) => send_keys(&[VK_LWIN, VIRTUAL_KEY(b'N' as u16)]),
                         Some(Hit::TrayIcon(idx)) => tray::click(hwnd, idx, tray::Button::Left, p.anchor(x)),
                         Some(Hit::TrayMore) => return BarResult::TrayOverflow(p.anchor(x), p.s),
@@ -682,7 +924,15 @@ impl Bars {
                             tray::click(hwnd, idx, tray::Button::Right, p.anchor(x));
                             BarResult::Handled
                         }
-                        Some(Hit::Task(t)) => BarResult::TaskMenu(t),
+                        Some(Hit::Task(t)) => {
+                            let kept = self.pin_of(Hit::Task(t));
+                            let pin = kept.map(|j| self.pins[j].clone()).or_else(|| pin_for_window(t)).unwrap_or_default();
+                            BarResult::ItemMenu(Some(t), pin, kept.is_some())
+                        }
+                        Some(Hit::Pin(k)) => match self.pins.iter().find(|p| pin_key(&p.id) == k) {
+                            Some(pin) => BarResult::ItemMenu(None, pin.clone(), true),
+                            None => BarResult::Handled,
+                        },
                         // Input method switcher, as on Windows.
                         Some(Hit::Ime) => {
                             send_keys(&[VK_LWIN, VK_SPACE]);
@@ -732,6 +982,31 @@ impl Bars {
                     self.check_fullscreen();
                     BarResult::Handled
                 }
+                WM_TIMER if wp.0 == TIMER_AUTOHIDE => {
+                    let _ = KillTimer(hwnd, TIMER_AUTOHIDE);
+                    let p = &mut self.panels[i];
+                    let mut pt = POINT::default();
+                    let _ = GetCursorPos(&mut pt);
+                    let r = p.screen_rect();
+                    let over = pt.x >= r.left && pt.x < r.right && pt.y >= r.top - p.extra as i32 && pt.y < r.bottom;
+                    if over || p.drag.is_some() || in_menu() {
+                        SetTimer(hwnd, TIMER_AUTOHIDE, 700, None);
+                    } else {
+                        p.tuck(&self.comp, true);
+                        SetTimer(hwnd, TIMER_TUCKED, 320, None);
+                    }
+                    BarResult::Handled
+                }
+                WM_TIMER if wp.0 == TIMER_TUCKED => {
+                    let _ = KillTimer(hwnd, TIMER_TUCKED);
+                    let p = &mut self.panels[i];
+                    p.mouse_x = None;
+                    p.hover_icon = None;
+                    p.set_hover(None, false);
+                    p.set_expanded(false);
+                    self.layout(i);
+                    BarResult::Handled
+                }
                 WM_TIMER if wp.0 == TIMER_IME => {
                     let _ = KillTimer(hwnd, TIMER_IME);
                     self.update_ime();
@@ -754,6 +1029,20 @@ impl Bars {
                     BarResult::Handled
                 }
                 m if m == self.shell_msg && m != 0 => {
+                    if (wp.0 == HSHELL_WINDOWACTIVATED || wp.0 == HSHELL_RUDEAPPACTIVATED) && lp.0 != 0 {
+                        self.recent.retain(|&k| k != lp.0);
+                        self.recent.insert(0, lp.0);
+                        self.recent.truncate(64);
+                    }
+                    if wp.0 == HSHELL_FLASH {
+                        // An app wants attention: bounce its icon (not again for a while).
+                        let h = HWND(lp.0 as *mut _);
+                        let recent = self.flashed.get(&(h.0 as isize)).is_some_and(|t| t.elapsed().as_secs() < 5);
+                        if !recent && foreground_task(&self.tasks) != h {
+                            self.flashed.insert(h.0 as isize, std::time::Instant::now());
+                            self.bounce(Hit::Task(h), 3);
+                        }
+                    }
                     self.refresh(false);
                     BarResult::Handled
                 }
@@ -769,9 +1058,35 @@ fn icon_surface(
     gfx: &Gfx,
     surfaces: &mut HashMap<isize, Option<CompositionDrawingSurface>>,
     start_surface: &mut Option<CompositionDrawingSurface>,
+    pin_surfaces: &mut HashMap<u64, Option<CompositionDrawingSurface>>,
+    pins: &[DockPin],
     hit: Hit,
 ) -> Option<CompositionDrawingSurface> {
     match hit {
+        Hit::Pin(k) => pin_surfaces
+            .entry(k)
+            .or_insert_with(|| {
+                let pin = pins.iter().find(|p| pin_key(&p.id) == k)?;
+                let surface = comp.surface(ICON_PX, ICON_PX).ok()?;
+                let packaged = pin.id.contains('!');
+                let logo = if packaged { crate::appx::logo_for_aumid(&pin.id) } else { None };
+                let source = if packaged { crate::iconloader::Source::Package(pin.id.clone()) } else { crate::iconloader::Source::Shell(pin.launch.clone()) };
+                let decoded = if logo.is_none() {
+                    unsafe { crate::iconloader::pixels(&gfx.wic, &source, ICON_PX as u32).ok().and_then(|px| gfx.bitmap_from_pixels(&px, ICON_PX as u32, ICON_PX as u32)) }
+                } else {
+                    None
+                };
+                comp::draw(&surface, |dc| unsafe {
+                    if let Some(bmp) = logo.as_deref().and_then(|p| gfx.file_image(dc, p)).or(decoded) {
+                        let m = ICON_PX * 0.07;
+                        let r = D2D_RECT_F { left: m, top: m, right: ICON_PX - m, bottom: ICON_PX - m };
+                        dc.DrawBitmap(&bmp, Some(&r), 1.0, D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC, None, None);
+                    }
+                })
+                .ok()?;
+                Some(surface)
+            })
+            .clone(),
         Hit::Start => {
             if start_surface.is_none() {
                 let surface = comp.surface(ICON_PX, ICON_PX).ok()?;
@@ -892,29 +1207,35 @@ fn foreground_task(tasks: &[HWND]) -> HWND {
     }
 }
 
-/// Right-click menu of a task button, laid out like Windows': the app's jump list (custom
-/// categories, Recent / Frequent, Tasks), then the app itself (opens a new window) and
-/// "关闭窗口". Shift+right-click gives the window menu (restore / minimize / maximize), as on
-/// Windows. WM_SYSCOMMAND is used because it also reaches windows of elevated apps.
-pub fn task_menu(owner: HWND, task: HWND) {
-    if unsafe { GetKeyState(VK_SHIFT.0 as i32) } < 0 {
-        window_menu(owner, task);
-        return;
+/// Right-click menu of a dock item, laid out like Windows': the app's jump list (custom
+/// categories, Recent / Frequent, Tasks), then the app itself (opens a new window), "Keep in
+/// Dock" / "Remove from Dock" and "关闭窗口". Shift+right-click on a window gives the window
+/// menu (restore / minimize / maximize), as on Windows. WM_SYSCOMMAND is used because it also
+/// reaches windows of elevated apps. `task` is None for a kept app that is not running.
+pub fn task_menu(owner: HWND, task: Option<HWND>, pin: &DockPin, pinned: bool) -> MenuChoice {
+    if let Some(t) = task {
+        if unsafe { GetKeyState(VK_SHIFT.0 as i32) } < 0 {
+            window_menu(owner, t);
+            return MenuChoice::Nothing;
+        }
     }
     const NEW: usize = 1;
     const CLOSE: usize = 2;
+    const KEEP: usize = 3;
     const ENTRY_BASE: usize = 100;
-    let app_id = jumplist::app_id(task);
+    let app_id = task.and_then(jumplist::app_id).or_else(|| (!pin.id.is_empty()).then(|| pin.id.clone()));
     let sections = app_id.as_deref().map(jumplist::load).unwrap_or_default();
-    let name = app_id
-        .as_deref()
-        .and_then(jumplist::app_name)
-        .or_else(|| tasks::exe_path(task).and_then(|p| std::path::Path::new(&p).file_stem().map(|s| s.to_string_lossy().into_owned())))
+    let exe = task.and_then(tasks::exe_path);
+    let name = Some(pin.name.clone())
+        .filter(|n| !n.is_empty())
+        .or_else(|| app_id.as_deref().and_then(jumplist::app_name))
+        .or_else(|| exe.as_deref().and_then(|p| std::path::Path::new(p).file_stem().map(|s| s.to_string_lossy().into_owned())))
         .unwrap_or_else(|| crate::i18n::tr("打开新窗口").to_string());
     let mut targets = Vec::new();
     let mut bitmaps = Vec::new();
+    let mut choice = MenuChoice::Nothing;
     unsafe {
-        let Ok(menu) = CreatePopupMenu() else { return };
+        let Ok(menu) = CreatePopupMenu() else { return choice };
         let set_bitmap = |id: usize, bmp: Option<HBITMAP>, bitmaps: &mut Vec<HBITMAP>| {
             if let Some(b) = bmp {
                 let info = MENUITEMINFOW {
@@ -949,24 +1270,25 @@ pub fn task_menu(owner: HWND, task: HWND) {
         }
         let label = crate::util::wide(name.replace('&', "&&"));
         let _ = AppendMenuW(menu, MF_STRING, NEW, PCWSTR(label.as_ptr()));
-        let icon_source = app_id.as_deref().map(|id| format!("shell:AppsFolder\\{id}"));
-        let app_icon = icon_source
-            .as_deref()
-            .and_then(jumplist::icon_for_parsing_name)
-            .or_else(|| tasks::exe_path(task).as_deref().and_then(jumplist::icon_for_parsing_name));
-        set_bitmap(NEW, app_icon, &mut bitmaps);
-        let _ = AppendMenuW(menu, MF_STRING, CLOSE, &crate::i18n::h("关闭窗口"));
-
-        let mut pt = POINT::default();
-        let _ = GetCursorPos(&mut pt);
-        let _ = SetForegroundWindow(owner);
         // Right-clicking the app entry opens the system menu (Pin to Start, Properties…), as on
         // Windows; so no TPM_RIGHTBUTTON here (it would make right-click choose the item).
         let shell_name = app_id
             .as_deref()
             .map(|id| format!("shell:AppsFolder\\{id}"))
             .filter(|n| jumplist::icon_for_parsing_name(n).map(|b| { let _ = DeleteObject(b); }).is_some())
-            .or_else(|| tasks::exe_path(task));
+            .or_else(|| (!pin.launch.is_empty()).then(|| pin.launch.clone()))
+            .or_else(|| exe.clone());
+        set_bitmap(NEW, shell_name.as_deref().and_then(jumplist::icon_for_parsing_name), &mut bitmaps);
+        if !pin.id.is_empty() {
+            let _ = AppendMenuW(menu, MF_STRING, KEEP, &crate::i18n::h(if pinned { "从程序坞移除" } else { "保留在程序坞" }));
+        }
+        if task.is_some() {
+            let _ = AppendMenuW(menu, MF_STRING, CLOSE, &crate::i18n::h("关闭窗口"));
+        }
+
+        let mut pt = POINT::default();
+        let _ = GetCursorPos(&mut pt);
+        let _ = SetForegroundWindow(owner);
         APP_MENU.with(|m| *m.borrow_mut() = shell_name.map(|n| (menu, NEW, n)));
         let cmd = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_BOTTOMALIGN | TPM_CENTERALIGN, pt.x, pt.y, 0, owner, None);
         APP_MENU.with(|m| *m.borrow_mut() = None);
@@ -976,10 +1298,16 @@ pub fn task_menu(owner: HWND, task: HWND) {
         }
         let _ = PostMessageW(owner, WM_NULL, WPARAM(0), LPARAM(0));
         match cmd.0 as usize {
-            NEW => launch_new(task),
+            NEW => match task {
+                Some(t) => launch_new(t),
+                None => launch_target(&pin.launch),
+            },
             CLOSE => {
-                let _ = PostMessageW(task, WM_SYSCOMMAND, WPARAM(SC_CLOSE as usize), LPARAM(0));
+                if let Some(t) = task {
+                    let _ = PostMessageW(t, WM_SYSCOMMAND, WPARAM(SC_CLOSE as usize), LPARAM(0));
+                }
             }
+            KEEP => choice = if pinned { MenuChoice::Remove } else { MenuChoice::Keep },
             c if c >= ENTRY_BASE => {
                 if let Some(t) = targets.get(c - ENTRY_BASE) {
                     jumplist::invoke(t);
@@ -987,6 +1315,50 @@ pub fn task_menu(owner: HWND, task: HWND) {
             }
             _ => {}
         }
+    }
+    choice
+}
+
+/// The window's app as a dock pin (for "Keep in Dock").
+pub fn pin_for_window(task: HWND) -> Option<DockPin> {
+    let id = jumplist::app_id(task)?;
+    let exe = tasks::exe_path(task);
+    let listed = jumplist::app_name(&id);
+    let launch = match (&listed, &exe) {
+        (Some(_), _) => format!("shell:AppsFolder\\{id}"),
+        (None, Some(e)) => e.clone(),
+        (None, None) => return None,
+    };
+    let name = listed
+        .or_else(|| exe.as_deref().and_then(|p| std::path::Path::new(p).file_stem().map(|s| s.to_string_lossy().into_owned())))
+        .unwrap_or_default();
+    Some(DockPin { id, launch, name })
+}
+
+/// What a fresh dock keeps: File Explorer, Edge and Settings (those that are installed).
+pub fn default_pins() -> Vec<DockPin> {
+    ["Microsoft.Windows.Explorer", "MSEdge", "windows.immersivecontrolpanel_cw5n1h2txyewy!microsoft.windows.immersivecontrolpanel"]
+        .iter()
+        .filter_map(|id| {
+            let name = jumplist::app_name(id)?;
+            Some(DockPin { id: id.to_string(), launch: format!("shell:AppsFolder\\{id}"), name })
+        })
+        .collect()
+}
+
+/// Stable key of a kept app (by its id) for its dock item.
+fn pin_key(id: &str) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    id.to_lowercase().hash(&mut h);
+    h.finish()
+}
+
+/// Whether a menu is open on this thread (the dock stays out while it is).
+fn in_menu() -> bool {
+    unsafe {
+        let mut info = GUITHREADINFO { cbSize: std::mem::size_of::<GUITHREADINFO>() as u32, ..Default::default() };
+        GetGUIThreadInfo(0, &mut info).is_ok() && (info.flags.0 & (GUI_INMENUMODE.0 | GUI_POPUPMENUMODE.0)) != 0
     }
 }
 
@@ -1065,7 +1437,6 @@ fn window_menu(owner: HWND, task: HWND) {
 
 /// Start another instance of the app that owns `task` (its exe, or its AUMID for Store apps).
 fn launch_new(task: HWND) {
-    use windows::Win32::UI::Shell::ShellExecuteW;
     let target = match tasks::exe_path(task) {
         Some(p) if !p.to_ascii_lowercase().contains("\\windowsapps\\") => p,
         _ => match tasks::app_id(task) {
@@ -1073,10 +1444,16 @@ fn launch_new(task: HWND) {
             None => return,
         },
     };
-    if crate::launch::unelevated(&target, "", "") {
+    launch_target(&target);
+}
+
+/// Open a shell parsing name / path (as our normal, unelevated user).
+pub fn launch_target(target: &str) {
+    use windows::Win32::UI::Shell::ShellExecuteW;
+    if target.is_empty() || crate::launch::unelevated(target, "", "") {
         return;
     }
-    let target = crate::util::wide(&target);
+    let target = crate::util::wide(target);
     unsafe {
         let _ = ShellExecuteW(HWND::default(), w!("open"), PCWSTR(target.as_ptr()), PCWSTR::null(), PCWSTR::null(), SW_SHOWNORMAL);
     }
@@ -1108,6 +1485,49 @@ pub fn fullscreen_monitor(hwnd: HWND) -> Option<windows::Win32::Graphics::Gdi::H
         GetWindowRect(hwnd, &mut r).ok()?;
         let m = info.rcMonitor;
         (r.left <= m.left && r.top <= m.top && r.right >= m.right && r.bottom >= m.bottom).then_some(monitor)
+    }
+}
+
+/// Windows that get a dock / switcher entry, in z-order (most recently used first).
+pub fn task_windows() -> Vec<HWND> {
+    tasks::enumerate()
+}
+
+/// What groups a window with its app's other windows (its AppUserModelID).
+pub fn app_key(hwnd: HWND) -> Option<String> {
+    jumplist::app_id(hwnd)
+}
+
+/// The app's display name for a window (Start's name, else the exe name, else the title).
+pub fn app_label(hwnd: HWND, key: &str) -> String {
+    jumplist::app_name(key)
+        .or_else(|| tasks::exe_path(hwnd).and_then(|p| std::path::Path::new(&p).file_stem().map(|s| s.to_string_lossy().into_owned())))
+        .unwrap_or_else(|| unsafe {
+            let mut buf = [0u16; 256];
+            let n = GetWindowTextW(hwnd, &mut buf) as usize;
+            String::from_utf16_lossy(&buf[..n])
+        })
+}
+
+/// Bring a window to the front (restoring it if minimized), also for elevated apps.
+pub fn bring_to_front(hwnd: HWND) {
+    unsafe {
+        if IsIconic(hwnd).as_bool() || !SetForegroundWindow(hwnd).as_bool() {
+            SwitchToThisWindow(hwnd, true);
+        }
+    }
+}
+
+impl Bars {
+    /// The (cached) icon surface for a window, the same one the dock shows.
+    /// Windows by last activation, most recent first (only the ones seen activating).
+    pub fn recent(&self) -> &[isize] {
+        &self.recent
+    }
+
+    pub fn icon_for(&mut self, hwnd: HWND) -> Option<CompositionDrawingSurface> {
+        let Bars { comp, gfx, surfaces, start_surface, pin_surfaces, pins, .. } = self;
+        icon_surface(comp, gfx, surfaces, start_surface, pin_surfaces, pins, Hit::Task(hwnd))
     }
 }
 

@@ -147,5 +147,16 @@
   "语言": ["Language", "語言"],
   "界面显示的语言（默认跟随 Windows 的显示语言）": ["The language MyDock uses (follows the Windows display language by default)", "介面顯示的語言（預設跟隨 Windows 的顯示語言）"],
   "跟随系统": ["Follow system", "跟隨系統"],
-  "没有正在播放的音乐": ["Nothing playing", "沒有正在播放的音樂"]
+  "没有正在播放的音乐": ["Nothing playing", "沒有正在播放的音樂"],
+  "从程序坞移除": ["Remove from Dock", "從程式塢移除"],
+  "保留在程序坞": ["Keep in Dock", "保留在程式塢"],
+  "自动隐藏程序坞": ["Automatically hide the Dock", "自動隱藏程式塢"],
+  "macOS 式 Alt+Tab": ["macOS-style Alt+Tab", "macOS 式 Alt+Tab"],
+  "Spotlight 搜索（Alt+空格）": ["Spotlight search (Alt+Space)", "Spotlight 搜尋（Alt+空白鍵）"],
+  "Spotlight 搜索": ["Spotlight Search", "Spotlight 搜尋"],
+  "在网上搜索“{}”": ["Search the web for “{}”", "在網路上搜尋「{}」"],
+  "鼠标离开后程序坞滑到屏幕下方，碰到底边再滑出来": ["The Dock slides below the screen when the mouse leaves and comes back when it touches the bottom edge", "滑鼠離開後程式塢滑到螢幕下方，碰到底邊再滑出來"],
+  "快捷键": ["Shortcuts", "快速鍵"],
+  "每个应用一个图标，最近用过的在前；快速按一下直接切回上一个应用。Esc 取消，Q 退出应用，H 隐藏": ["One icon per app, most recently used first; a quick tap switches straight back to the previous app. Esc cancels, Q quits the app, H hides it", "每個應用程式一個圖示，最近用過的在前；快速按一下直接切回上一個應用程式。Esc 取消，Q 結束應用程式，H 隱藏"],
+  "输入即搜索应用，回车打开，最后一行在网上搜索": ["Type to find apps, Enter opens; the last row searches the web", "輸入即搜尋應用程式，Enter 開啟，最後一列在網路上搜尋"]
 }

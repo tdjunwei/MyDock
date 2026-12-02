@@ -36,6 +36,27 @@ pub struct BarConfig {
     pub magnify_scale: f32,
     /// 0.0 = fully frosted … 1.0 = clear glass.
     pub transparency: f32,
+    /// Apps kept in the dock (shown even when not running), in dock order.
+    pub pinned: Vec<DockPin>,
+    /// The default pins were added once (so removing them all sticks).
+    pub pins_seeded: bool,
+    /// Slide the dock away until the mouse touches the bottom edge.
+    pub autohide: bool,
+    /// macOS-style Alt+Tab (one icon per app); off = the Windows switcher.
+    pub app_switcher: bool,
+    /// Alt+Space opens the Spotlight search.
+    pub spotlight: bool,
+}
+
+/// An app kept in the dock.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DockPin {
+    /// What identifies its windows: the AppUserModelID the shell uses for them.
+    pub id: String,
+    /// What starts it: `shell:AppsFolder\<id>` or an exe / shortcut path.
+    pub launch: String,
+    pub name: String,
 }
 
 /// Transparency presets offered in the menu.
@@ -45,7 +66,18 @@ pub const TRANSPARENCY_LEVELS: [(f32, &str); 5] =
 impl Default for BarConfig {
     fn default() -> Self {
         // A fresh install starts with MyDock's own taskbar, in the gradient style.
-        Self { enabled: true, style: BarStyle::default(), magnify: true, magnify_scale: 1.8, transparency: 0.7 }
+        Self {
+            enabled: true,
+            style: BarStyle::default(),
+            magnify: true,
+            magnify_scale: 1.8,
+            transparency: 0.7,
+            pinned: Vec::new(),
+            pins_seeded: false,
+            autohide: false,
+            app_switcher: true,
+            spotlight: true,
+        }
     }
 }
 

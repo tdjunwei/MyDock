@@ -200,6 +200,15 @@
         <label class="sw"><input type="checkbox" data-bind="bar.enabled" data-id="bar_toggle"><i></i></label></div>
       <div class="row" data-needs="bar.enabled"><div class="txt"><div class="t">图标悬停放大</div><div class="d">鼠标经过时图标像 macOS 一样平滑放大</div></div>
         <label class="sw"><input type="checkbox" data-bind="bar.magnify" data-id="magnify"><i></i></label></div>
+      <div class="row" data-needs="bar.enabled"><div class="txt"><div class="t">自动隐藏程序坞</div><div class="d">鼠标离开后程序坞滑到屏幕下方，碰到底边再滑出来</div></div>
+        <label class="sw"><input type="checkbox" data-bind="bar.autohide" data-id="autohide"><i></i></label></div>
+    </div>
+    <h2>快捷键</h2>
+    <div class="group">
+      <div class="row"><div class="txt"><div class="t">macOS 式 Alt+Tab</div><div class="d">每个应用一个图标，最近用过的在前；快速按一下直接切回上一个应用。Esc 取消，Q 退出应用，H 隐藏</div></div>
+        <label class="sw"><input type="checkbox" data-bind="bar.switcher" data-id="switcher"><i></i></label></div>
+      <div class="row"><div class="txt"><div class="t">Spotlight 搜索（Alt+空格）</div><div class="d">输入即搜索应用，回车打开，最后一行在网上搜索</div></div>
+        <label class="sw"><input type="checkbox" data-bind="bar.spotlight" data-id="spotlight"><i></i></label></div>
     </div>
     <h2>任务栏样式</h2>
     <div class="group"><div class="chips" id="styles"></div></div>

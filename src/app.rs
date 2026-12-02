@@ -59,6 +59,10 @@ const TIMER_VIZ: usize = 12;
 /// ~30 fps: the music spectrum for a web wallpaper's audio listeners.
 const TIMER_WEB_AUDIO: usize = 13;
 const ID_EXIT: usize = 99;
+// 70..=90 are the music apps.
+const ID_AUTOHIDE: usize = 93;
+const ID_SWITCHER: usize = 94;
+const ID_SPOTLIGHT: usize = 95;
 const ID_STYLE_BASE: usize = 10;
 const ID_TRANSPARENCY_BASE: usize = 30;
 
@@ -72,6 +76,14 @@ const WM_IME_CHECK: u32 = WM_APP + 33;
 const WM_MUSIC_TOGGLE: u32 = WM_APP + 34;
 /// A pin change for MyDock's start menu (from a menu shown while the app state is busy).
 const WM_START_PIN: u32 = WM_APP + 35;
+/// From the keyboard hook: Alt+Tab switcher step (wparam: 0 = switch, 1 = next, 2 = back,
+/// 3 = cancel, 4 = quit the app, 5 = hide it).
+const WM_SWITCH: u32 = WM_APP + 37;
+/// From the keyboard hook: Alt+Space.
+const WM_SPOTLIGHT: u32 = WM_APP + 38;
+/// macOS-style Alt+Tab / Alt+Space are on (read by the keyboard hook thread).
+static SWITCHER_ON: AtomicBool = AtomicBool::new(true);
+static SPOTLIGHT_ON: AtomicBool = AtomicBool::new(true);
 
 thread_local! {
     static PENDING_PINS: RefCell<Vec<(String, bool)>> = const { RefCell::new(Vec::new()) };
@@ -115,6 +127,7 @@ enum ActivePopup {
     Start(StartMenu),
     Overflow(Overflow),
     Library(crate::walllib::WallLib),
+    Spotlight(crate::spotlight::Spotlight),
 }
 
 impl ActivePopup {
@@ -123,6 +136,7 @@ impl ActivePopup {
             ActivePopup::Start(m) => &m.popup,
             ActivePopup::Overflow(o) => &o.popup,
             ActivePopup::Library(l) => &l.popup,
+            ActivePopup::Spotlight(s) => &s.popup,
         }
     }
 
@@ -153,6 +167,8 @@ struct App {
     viz_fast: bool,
     /// Popups playing their exit fade.
     closing: Vec<ActivePopup>,
+    /// The Alt+Tab switcher while Alt is held.
+    switcher: Option<crate::switcher::Switcher>,
 }
 
 impl App {
@@ -162,6 +178,12 @@ impl App {
             self.cfg.taskbar_autohide_backup = Some(bar::system_autohide());
             self.cfg.save();
         }
+        if !self.cfg.bar.pins_seeded {
+            self.cfg.bar.pinned = bar::default_pins();
+            self.cfg.bar.pins_seeded = true;
+            self.cfg.save();
+        }
+        self.bars.set_pins(self.cfg.bar.pinned.clone());
         if let Err(e) = self.bars.enable(bar::Settings::from(&self.cfg.bar)) {
             log!("bar failed: {e}");
             self.disable_bar();
@@ -240,6 +262,47 @@ impl App {
         self.catalog.set_own_pins(&self.cfg.start_pins_added, &self.cfg.start_pins_removed);
         self.cfg.save();
         self.remember_pins();
+    }
+
+    /// A step of the Alt+Tab switcher (see WM_SWITCH).
+    fn switch(&mut self, cmd: usize) {
+        match cmd {
+            1 | 2 => match &mut self.switcher {
+                Some(s) => s.step(&self.gfx, cmd == 1),
+                None => {
+                    self.switcher = crate::switcher::Switcher::new(&self.comp, &self.gfx, &mut self.bars, self.hinstance, cmd == 1);
+                }
+            },
+            0 => {
+                if let Some(s) = self.switcher.take() {
+                    s.commit();
+                }
+            }
+            4 => {
+                if let Some(s) = &mut self.switcher {
+                    s.quit_selected(&self.gfx);
+                }
+            }
+            5 => {
+                if let Some(s) = &mut self.switcher {
+                    s.hide_selected(&self.gfx);
+                }
+            }
+            _ => self.switcher = None,
+        }
+        if self.switcher.as_ref().is_some_and(|s| s.is_empty()) {
+            self.switcher = None;
+        }
+    }
+
+    /// Keep an app in the dock, or remove it.
+    fn dock_pin(&mut self, pin: crate::config::DockPin, on: bool) {
+        self.cfg.bar.pinned.retain(|p| !p.id.eq_ignore_ascii_case(&pin.id));
+        if on && !pin.id.is_empty() {
+            self.cfg.bar.pinned.push(pin);
+        }
+        self.cfg.save();
+        self.bars.set_pins(self.cfg.bar.pinned.clone());
     }
 
     /// Mirror the pinned list for menus that cannot borrow the app state.
@@ -400,8 +463,19 @@ pub fn bar_event(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT
             open_tray_overflow(anchor, scale);
             Some(LRESULT(0))
         }
-        BarResult::TaskMenu(task) => {
-            crate::bar::task_menu(hwnd, task);
+        BarResult::ItemMenu(task, pin, pinned) => {
+            match crate::bar::task_menu(hwnd, task, &pin, pinned) {
+                bar::MenuChoice::Keep => with_app(|a| a.dock_pin(pin, true)),
+                bar::MenuChoice::Remove => with_app(|a| a.dock_pin(pin, false)),
+                bar::MenuChoice::Nothing => None,
+            };
+            Some(LRESULT(0))
+        }
+        BarResult::PinsChanged => {
+            with_app(|a| {
+                a.cfg.bar.pinned = a.bars.pins().to_vec();
+                a.cfg.save();
+            });
             Some(LRESULT(0))
         }
     }
@@ -445,6 +519,8 @@ pub fn run() -> Result<()> {
         let gfx = Rc::new(Gfx::new()?);
         let cfg = Config::load();
         crate::i18n::set(&cfg.language);
+        SWITCHER_ON.store(cfg.bar.app_switcher, Ordering::Relaxed);
+        SPOTLIGHT_ON.store(cfg.bar.spotlight, Ordering::Relaxed);
         let wallpaper = Wallpaper::new(hinstance, gfx.clone())?;
         let comp = Rc::new(Comp::new(&gfx)?);
         let bars = Bars::new(hinstance, gfx.clone(), comp.clone())?;
@@ -472,6 +548,7 @@ pub fn run() -> Result<()> {
                 viz: None,
                 viz_fast: false,
                 closing: Vec::new(),
+                switcher: None,
             })
         });
 
@@ -654,8 +731,11 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             with_app(|a| {
                 a.remember_pins();
                 if a.catalog.accept_icons(&a.gfx) > 0 {
-                    if let Some(ActivePopup::Start(m)) = &mut a.popup {
-                        m.icons_arrived();
+                    let App { popup, gfx, catalog, .. } = a;
+                    match popup {
+                        Some(ActivePopup::Start(m)) => m.icons_arrived(),
+                        Some(ActivePopup::Spotlight(s)) => s.draw(gfx, catalog),
+                        _ => {}
                     }
                 }
             });
@@ -698,6 +778,14 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         }
         WM_IME_CHECK => {
             with_app(|a| a.bars.schedule_ime());
+            LRESULT(0)
+        }
+        WM_SWITCH => {
+            with_app(|a| a.switch(wp.0));
+            LRESULT(0)
+        }
+        WM_SPOTLIGHT => {
+            open_spotlight();
             LRESULT(0)
         }
         WM_OPEN_START => {
@@ -842,6 +930,10 @@ fn show_menu(hwnd: HWND) {
             let _ = AppendMenuW(menu, MF_POPUP, tsub.0 as usize, &crate::i18n::h("玻璃透明度"));
         }
         let _ = AppendMenuW(menu, checked(magnify), ID_MAGNIFY, &crate::i18n::h("图标悬停放大"));
+        let (autohide, switcher, spotlight) = with_app(|a| (a.cfg.bar.autohide, a.cfg.bar.app_switcher, a.cfg.bar.spotlight)).unwrap_or((false, true, true));
+        let _ = AppendMenuW(menu, checked(autohide), ID_AUTOHIDE, &crate::i18n::h("自动隐藏程序坞"));
+        let _ = AppendMenuW(menu, checked(switcher), ID_SWITCHER, &crate::i18n::h("macOS 式 Alt+Tab"));
+        let _ = AppendMenuW(menu, checked(spotlight), ID_SPOTLIGHT, &crate::i18n::h("Spotlight 搜索（Alt+空格）"));
         let _ = AppendMenuW(menu, checked(island_on), ID_ISLAND, &crate::i18n::h("灵动岛"));
         let _ = AppendMenuW(menu, checked(island_on && notifications) | if island_on { MF_STRING } else { MF_GRAYED }, ID_NOTIFICATIONS, &crate::i18n::h("灵动岛显示系统通知"));
         let _ = AppendMenuW(menu, MF_STRING, ID_DND_SETTINGS, &crate::i18n::h("隐藏系统通知弹窗（开启「请勿打扰」）…"));
@@ -965,7 +1057,7 @@ fn settings_state() -> Option<String> {
         serde_json::json!({
             "version": env!("CARGO_PKG_VERSION"),
             "ids": {
-                "bar_toggle": ID_BAR_TOGGLE, "magnify": ID_MAGNIFY, "island": ID_ISLAND, "notifications": ID_NOTIFICATIONS,
+                "bar_toggle": ID_BAR_TOGGLE, "magnify": ID_MAGNIFY, "autohide": ID_AUTOHIDE, "switcher": ID_SWITCHER, "spotlight": ID_SPOTLIGHT, "island": ID_ISLAND, "notifications": ID_NOTIFICATIONS,
                 "dnd": ID_DND_SETTINGS, "music": ID_MUSIC_SHOW_HIDE, "pick": ID_PICK, "library": ID_WE_LIBRARY,
                 "secondary": ID_SECONDARY_ANIM, "clear": ID_CLEAR, "boxes": ID_DESK_BOXES, "viz": ID_VIZ,
                 "autostart": ID_AUTOSTART, "exit": ID_EXIT, "taskmgr": ID_TASKMGR, "taskbar_settings": ID_TASKBAR_SETTINGS,
@@ -973,7 +1065,8 @@ fn settings_state() -> Option<String> {
                 "widget_base": ID_WIDGET_BASE, "desk_screen_base": ID_DESK_SCREEN_BASE,
             },
             "bar": {
-                "enabled": a.cfg.bar.enabled, "magnify": a.cfg.bar.magnify,
+                "enabled": a.cfg.bar.enabled, "magnify": a.cfg.bar.magnify, "autohide": a.cfg.bar.autohide,
+                "switcher": a.cfg.bar.app_switcher, "spotlight": a.cfg.bar.spotlight,
                 "styles": styles, "style": style,
                 "levels": TRANSPARENCY_LEVELS.iter().map(|(_, l)| crate::i18n::tr(l)).collect::<Vec<_>>(), "transparency": transparency,
             },
@@ -1088,6 +1181,27 @@ fn handle_command(hwnd: HWND, cmd: usize) {
                 a.cfg.bar.magnify = !a.cfg.bar.magnify;
                 a.cfg.save();
                 a.bars.update_settings(bar::Settings::from(&a.cfg.bar));
+            });
+        }
+        ID_AUTOHIDE => {
+            with_app(|a| {
+                a.cfg.bar.autohide = !a.cfg.bar.autohide;
+                a.cfg.save();
+                a.bars.update_settings(bar::Settings::from(&a.cfg.bar));
+            });
+        }
+        ID_SWITCHER => {
+            with_app(|a| {
+                a.cfg.bar.app_switcher = !a.cfg.bar.app_switcher;
+                a.cfg.save();
+                SWITCHER_ON.store(a.cfg.bar.app_switcher, Ordering::Relaxed);
+            });
+        }
+        ID_SPOTLIGHT => {
+            with_app(|a| {
+                a.cfg.bar.spotlight = !a.cfg.bar.spotlight;
+                a.cfg.save();
+                SPOTLIGHT_ON.store(a.cfg.bar.spotlight, Ordering::Relaxed);
             });
         }
         ID_AUTOSTART => crate::autostart::set_enabled(!crate::autostart::is_enabled()),
@@ -1237,6 +1351,68 @@ fn open_start_menu(bar: RECT, scale: f32) {
     });
 }
 
+/// Spotlight (Alt+Space): open it on the primary monitor, or close it if it is open.
+fn open_spotlight() {
+    with_app(|a| {
+        if matches!(a.popup, Some(ActivePopup::Spotlight(_))) {
+            post_close_popup();
+            return;
+        }
+        a.popup = None;
+        a.catalog.refresh();
+        let (monitor, scale) = primary_monitor();
+        let rect = crate::spotlight::rect_for(monitor, scale);
+        match Popup::new(&a.comp, a.hinstance, rect, scale, a.bars.look(), crate::spotlight::radius()) {
+            Ok(popup) => match crate::spotlight::Spotlight::new(popup, a.comp.clone()) {
+                Ok(sp) => {
+                    sp.draw(&a.gfx, &mut a.catalog);
+                    a.popup = Some(ActivePopup::Spotlight(sp));
+                }
+                Err(e) => log!("spotlight failed: {e}"),
+            },
+            Err(e) => log!("spotlight failed: {e}"),
+        }
+    });
+}
+
+/// Mouse and timer messages for the Alt+Tab switcher's window.
+pub fn switcher_event(hwnd: HWND, msg: u32, _wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
+    let x = (lp.0 & 0xFFFF) as i16 as f32;
+    match msg {
+        WM_TIMER => {
+            with_app(|a| {
+                let App { switcher, comp, .. } = a;
+                if let Some(s) = switcher.as_mut().filter(|s| s.hwnd == hwnd) {
+                    s.show(comp);
+                }
+            });
+            Some(LRESULT(0))
+        }
+        WM_MOUSEMOVE => {
+            with_app(|a| {
+                let App { switcher, gfx, .. } = a;
+                if let Some(s) = switcher.as_mut().filter(|s| s.hwnd == hwnd) {
+                    s.hover(gfx, x);
+                }
+            });
+            Some(LRESULT(0))
+        }
+        WM_LBUTTONUP => {
+            with_app(|a| {
+                let App { switcher, gfx, .. } = a;
+                if let Some(s) = switcher.as_mut().filter(|s| s.hwnd == hwnd) {
+                    s.pick(gfx, x);
+                }
+                if let Some(s) = a.switcher.take() {
+                    s.commit();
+                }
+            });
+            Some(LRESULT(0))
+        }
+        _ => None,
+    }
+}
+
 /// The Wallpaper Engine library popup, centered on the primary monitor.
 fn open_wallpaper_library() {
     with_app(|a| {
@@ -1298,6 +1474,17 @@ pub fn popup_event(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESU
             None
         }
         WM_MOUSEACTIVATE => Some(LRESULT(MA_ACTIVATE as isize)),
+        // An IME starts composing in Spotlight: show it at the caret.
+        WM_IME_STARTCOMPOSITION => {
+            with_app(|a| {
+                if let Some(ActivePopup::Spotlight(sp)) = &a.popup {
+                    if sp.popup.hwnd == hwnd {
+                        sp.place_ime();
+                    }
+                }
+            });
+            None
+        }
         // Text cursor over the start menu's search field.
         WM_SETCURSOR if (lp.0 & 0xFFFF) as u32 == HTCLIENT => {
             let mut pt = POINT::default();
@@ -1382,6 +1569,27 @@ pub fn popup_event(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESU
                                 picked = Some(p);
                                 post_close_popup();
                             }
+                            Action::Nothing => {}
+                        }
+                    }
+                    ActivePopup::Spotlight(sp) => {
+                        use crate::spotlight::Action;
+                        let action = match msg {
+                            WM_MOUSEMOVE => {
+                                let (x, y) = pos();
+                                sp.on_mouse_move(x, y)
+                            }
+                            WM_LBUTTONUP => {
+                                let (x, y) = pos();
+                                sp.on_click(x, y)
+                            }
+                            WM_CHAR => char::from_u32(wp.0 as u32).map(|c| sp.on_char(c, catalog)).unwrap_or(Action::Nothing),
+                            WM_KEYDOWN => sp.on_key(wp.0 as u16),
+                            _ => Action::Nothing,
+                        };
+                        match action {
+                            Action::Redraw => sp.draw(gfx, catalog),
+                            Action::Close => post_close_popup(),
                             Action::Nothing => {}
                         }
                     }
@@ -1503,6 +1711,15 @@ unsafe extern "system" fn keyboard_hook(code: i32, wp: WPARAM, lp: LPARAM) -> LR
         static WIN_DOWN: Cell<bool> = const { Cell::new(false) };
         static COMBO: Cell<bool> = const { Cell::new(false) };
     }
+    if code >= 0 {
+        let k = &*(lp.0 as *const KBDLLHOOKSTRUCT);
+        if k.flags.0 & LLKHF_INJECTED.0 == 0 {
+            let down = wp.0 as u32 == WM_KEYDOWN || wp.0 as u32 == WM_SYSKEYDOWN;
+            if alt_keys(host, k.vkCode, down) {
+                return LRESULT(1);
+            }
+        }
+    }
     if code >= 0 && BAR_ON.load(Ordering::Relaxed) {
         let k = &*(lp.0 as *const KBDLLHOOKSTRUCT);
         let injected = k.flags.0 & LLKHF_INJECTED.0 != 0;
@@ -1544,6 +1761,85 @@ unsafe extern "system" fn keyboard_hook(code: i32, wp: WPARAM, lp: LPARAM) -> LR
         }
     }
     CallNextHookEx(HHOOK::default(), code, wp, lp)
+}
+
+/// Alt+Tab (our switcher) and Alt+Space (Spotlight), from the keyboard hook. True = swallow
+/// the key. Nothing happens while a fullscreen app (a game) is in front: Windows' own
+/// switcher works there.
+unsafe fn alt_keys(host: HWND, vk: u32, down: bool) -> bool {
+    use std::cell::Cell;
+    use windows::Win32::UI::Input::KeyboardAndMouse::*;
+    thread_local! {
+        static ALT: Cell<bool> = const { Cell::new(false) };
+        static SWITCHING: Cell<bool> = const { Cell::new(false) };
+        /// Alt was used for one of ours: its release must not open the app's menu bar.
+        static USED: Cell<bool> = const { Cell::new(false) };
+    }
+    let post = |m: u32, w: usize| {
+        let _ = PostMessageW(host, m, WPARAM(w), LPARAM(0));
+    };
+    if vk == VK_LMENU.0 as u32 || vk == VK_RMENU.0 as u32 || vk == VK_MENU.0 as u32 {
+        if down {
+            ALT.with(|a| a.set(true));
+        } else {
+            ALT.with(|a| a.set(false));
+            let switching = SWITCHING.with(|s| s.replace(false));
+            if switching || USED.with(|u| u.replace(false)) {
+                // A dummy key between: the app sees "Alt+<key>", not a lone Alt (menu bar).
+                let dummy = |up: bool| INPUT {
+                    r#type: INPUT_KEYBOARD,
+                    Anonymous: INPUT_0 { ki: KEYBDINPUT { wVk: VIRTUAL_KEY(0xE8), dwFlags: if up { KEYEVENTF_KEYUP } else { KEYBD_EVENT_FLAGS(0) }, ..Default::default() } },
+                };
+                SendInput(&[dummy(false), dummy(true)], std::mem::size_of::<INPUT>() as i32);
+            }
+            if switching {
+                post(WM_SWITCH, 0);
+            }
+        }
+        return false;
+    }
+    if !ALT.with(|a| a.get()) {
+        return false;
+    }
+    let held = |k: VIRTUAL_KEY| GetAsyncKeyState(k.0 as i32) < 0;
+    if SWITCHING.with(|s| s.get()) {
+        let cmd = match vk {
+            v if v == VK_TAB.0 as u32 => Some(if held(VK_SHIFT) { 2 } else { 1 }),
+            v if v == VK_RIGHT.0 as u32 => Some(1),
+            v if v == VK_LEFT.0 as u32 => Some(2),
+            v if v == VK_ESCAPE.0 as u32 => Some(3),
+            v if v == b'Q' as u32 => Some(4),
+            v if v == b'H' as u32 => Some(5),
+            v if v == VK_RETURN.0 as u32 => Some(0),
+            _ => None,
+        };
+        let Some(cmd) = cmd else { return false };
+        if down {
+            if cmd == 3 || cmd == 0 {
+                SWITCHING.with(|s| s.set(false));
+                USED.with(|u| u.set(true));
+            }
+            post(WM_SWITCH, cmd);
+        }
+        return true;
+    }
+    if held(VK_CONTROL) || held(VK_LWIN) || held(VK_RWIN) {
+        return false;
+    }
+    let fullscreen = || crate::bar::fullscreen_monitor(GetForegroundWindow()).is_some();
+    if vk == VK_TAB.0 as u32 && down && SWITCHER_ON.load(Ordering::Relaxed) && !fullscreen() {
+        SWITCHING.with(|s| s.set(true));
+        post(WM_SWITCH, if held(VK_SHIFT) { 2 } else { 1 });
+        return true;
+    }
+    if vk == VK_SPACE.0 as u32 && SPOTLIGHT_ON.load(Ordering::Relaxed) && !fullscreen() {
+        if down {
+            USED.with(|u| u.set(true));
+            post(WM_SPOTLIGHT, 0);
+        }
+        return true;
+    }
+    false
 }
 
 /// The island's music button: open the music app chosen in the menu.
