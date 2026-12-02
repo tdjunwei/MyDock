@@ -2425,7 +2425,8 @@ pub fn task_menu(owner: HWND, task: Option<HWND>, pin: &DockPin, pinned: bool, c
 /// The window's app as a dock pin (for "Keep in Dock").
 pub fn pin_for_window(task: HWND) -> Option<DockPin> {
     let id = jumplist::app_id(task)?;
-    let exe = tasks::exe_path(task);
+    // The app's own program, not a helper process that happens to own the window.
+    let exe = tasks::exe_path(task).and(tasks::launcher_path(task));
     let listed = jumplist::app_name(&id);
     let launch = match (&listed, &exe) {
         (Some(_), _) => format!("shell:AppsFolder\\{id}"),
@@ -2433,9 +2434,18 @@ pub fn pin_for_window(task: HWND) -> Option<DockPin> {
         (None, None) => return None,
     };
     let name = listed
-        .or_else(|| exe.as_deref().and_then(|p| std::path::Path::new(p).file_stem().map(|s| s.to_string_lossy().into_owned())))
+        .or_else(|| exe.as_deref().and_then(|p| std::path::Path::new(p).file_stem().map(|s| capitalized(&s.to_string_lossy()))))
         .unwrap_or_default();
     Some(DockPin { id, launch, name })
+}
+
+/// "steam" -> "Steam" (file names stand in for app names); mixed case is left alone.
+fn capitalized(name: &str) -> String {
+    if name.chars().any(|c| c.is_uppercase()) {
+        return name.to_string();
+    }
+    let mut chars = name.chars();
+    chars.next().map(|c| c.to_uppercase().chain(chars).collect()).unwrap_or_default()
 }
 
 /// What a fresh dock keeps: File Explorer, Edge and Settings (those that are installed).
@@ -2540,7 +2550,7 @@ fn window_menu(owner: HWND, task: HWND) {
 
 /// Start another instance of the app that owns `task` (its exe, or its AUMID for Store apps).
 fn launch_new(task: HWND) {
-    let target = match tasks::exe_path(task) {
+    let target = match tasks::exe_path(task).and(tasks::launcher_path(task)) {
         Some(p) if !p.to_ascii_lowercase().contains("\\windowsapps\\") => p,
         _ => match tasks::app_id(task) {
             Some(id) => format!("shell:AppsFolder\\{id}"),
@@ -2665,7 +2675,7 @@ pub fn app_key(hwnd: HWND) -> Option<String> {
 /// The app's display name for a window (Start's name, else the exe name, else the title).
 pub fn app_label(hwnd: HWND, key: &str) -> String {
     jumplist::app_name(key)
-        .or_else(|| tasks::exe_path(hwnd).and_then(|p| std::path::Path::new(&p).file_stem().map(|s| s.to_string_lossy().into_owned())))
+        .or_else(|| tasks::exe_path(hwnd).and(tasks::launcher_path(hwnd)).and_then(|p| std::path::Path::new(&p).file_stem().map(|s| capitalized(&s.to_string_lossy()))))
         .unwrap_or_else(|| unsafe {
             let mut buf = [0u16; 256];
             let n = GetWindowTextW(hwnd, &mut buf) as usize;

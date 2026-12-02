@@ -159,6 +159,66 @@ pub fn exe_path(hwnd: HWND) -> Option<String> {
     }
 }
 
+/// What starts the app a window belongs to. Some apps draw their windows from a helper
+/// process in a subfolder of their install (Steam's windows belong to
+/// `Steam\bin\cef\cef.win64\steamwebhelper.exe`, started by `Steam\steam.exe`); running
+/// that helper on its own opens nothing. So walk up the parent processes while the parent's
+/// program sits in a folder above the child's, and take the topmost one.
+pub fn launcher_path(hwnd: HWND) -> Option<String> {
+    use std::path::Path;
+    use windows::Win32::System::Diagnostics::ToolHelp::{CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS};
+    let mut pid = 0u32;
+    unsafe {
+        GetWindowThreadProcessId(hwnd, Some(&mut pid));
+    }
+    let mut path = process_path(pid)?;
+    // Each process's parent, from one snapshot.
+    let parents: Vec<(u32, u32)> = unsafe {
+        let mut out = Vec::new();
+        if let Ok(snap) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) {
+            let mut e = PROCESSENTRY32W { dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32, ..Default::default() };
+            if Process32FirstW(snap, &mut e).is_ok() {
+                loop {
+                    out.push((e.th32ProcessID, e.th32ParentProcessID));
+                    if Process32NextW(snap, &mut e).is_err() {
+                        break;
+                    }
+                }
+            }
+            let _ = CloseHandle(snap);
+        }
+        out
+    };
+    let windows_dir = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into()).to_lowercase();
+    for _ in 0..4 {
+        let Some(&(_, parent)) = parents.iter().find(|(p, _)| *p == pid) else { break };
+        let Some(up) = process_path(parent) else { break };
+        let (child_dir, up_dir) = (Path::new(&path).parent(), Path::new(&up).parent());
+        let (Some(child_dir), Some(up_dir)) = (child_dir, up_dir) else { break };
+        let (c, u) = (child_dir.to_string_lossy().to_lowercase(), up_dir.to_string_lossy().to_lowercase());
+        let below = c.len() > u.len() && c.starts_with(&u) && c[u.len()..].starts_with('\\');
+        if !below || u.starts_with(&windows_dir) {
+            break;
+        }
+        path = up;
+        pid = parent;
+    }
+    Some(path)
+}
+
+/// The program file of a process.
+fn process_path(pid: u32) -> Option<String> {
+    unsafe {
+        let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
+        let mut buf = [0u16; 1024];
+        let mut len = buf.len() as u32;
+        let ok = QueryFullProcessImageNameW(process, PROCESS_NAME_WIN32, PWSTR(buf.as_mut_ptr()), &mut len);
+        let _ = CloseHandle(process);
+        ok.ok()?;
+        Some(String::from_utf16_lossy(&buf[..len as usize]))
+    }
+}
+
 /// The window's AppUserModelID (how the shell groups and brands it); set for Store/UWP apps
 /// and many packaged desktop apps.
 pub fn app_id(hwnd: HWND) -> Option<String> {
