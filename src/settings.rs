@@ -20,6 +20,25 @@ use crate::util::log;
 
 const CLASS: PCWSTR = w!("MyDock.Settings");
 const PAGE: &str = include_str!("../assets/settings.html");
+/// The app's logo, shown in the page's sidebar and About.
+const LOGO: &[u8] = include_bytes!("../assets/mydock_256.png");
+
+/// Standard base64 (for the logo's data URL).
+fn base64(bytes: &[u8]) -> String {
+    const A: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let n = (chunk[0] as u32) << 16 | (*chunk.get(1).unwrap_or(&0) as u32) << 8 | *chunk.get(2).unwrap_or(&0) as u32;
+        for k in 0..4 {
+            if k <= chunk.len() {
+                out.push(A[(n >> (18 - 6 * k) & 63) as usize] as char);
+            } else {
+                out.push('=');
+            }
+        }
+    }
+    out
+}
 const W: f32 = 920.0;
 const H: f32 = 660.0;
 
@@ -173,7 +192,8 @@ fn create_webview(hwnd: HWND) {
                 let mut token = Default::default();
                 webview.add_WebMessageReceived(&received, &mut token)?;
                 // The page translates itself with the same table as the rest of the app.
-                webview.NavigateToString(&HSTRING::from(PAGE.replace("/*LANG_TABLE*/null", crate::i18n::table_json())))?;
+                let page = PAGE.replace("/*LANG_TABLE*/null", crate::i18n::table_json()).replace("__LOGO__", &format!("data:image/png;base64,{}", base64(LOGO)));
+                webview.NavigateToString(&HSTRING::from(page))?;
                 let _ = controller.MoveFocus(COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC);
             }
             CONTROLLER.with(|c| *c.borrow_mut() = Some(controller));
@@ -229,5 +249,17 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             LRESULT(0)
         }
         _ => DefWindowProcW(hwnd, msg, wp, lp),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn base64_matches_the_standard() {
+        assert_eq!(super::base64(b""), "");
+        assert_eq!(super::base64(b"f"), "Zg==");
+        assert_eq!(super::base64(b"fo"), "Zm8=");
+        assert_eq!(super::base64(b"foo"), "Zm9v");
+        assert_eq!(super::base64(b"foobar"), "Zm9vYmFy");
     }
 }
