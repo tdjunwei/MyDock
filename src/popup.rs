@@ -142,6 +142,26 @@ impl Popup {
         self.content.SetSize(v2(self.w, h))
     }
 
+    /// Move and resize in place (screen pixels), keeping the window: no flash, no new
+    /// entrance animation. Redraw afterwards.
+    pub fn set_bounds(&mut self, comp: &Comp, rect: RECT) -> Result<()> {
+        let (w, h) = (((rect.right - rect.left) as f32).max(1.0), ((rect.bottom - rect.top) as f32).max(1.0));
+        unsafe {
+            let _ = SetWindowPos(self.hwnd, HWND::default(), rect.left, rect.top, w as i32, h as i32, SWP_NOZORDER | SWP_NOACTIVATE);
+        }
+        if (w - self.w).abs() < 0.5 && (h - self.h).abs() < 0.5 {
+            return Ok(());
+        }
+        self.w = w;
+        self.h = h;
+        self.glass.set_size(comp, w, h)?;
+        self.surface = comp.surface(w, h)?;
+        let brush = comp.compositor.CreateSurfaceBrushWithSurface(&self.surface)?;
+        brush.SetStretch(CompositionStretch::None)?;
+        self.content.SetBrush(&brush)?;
+        self.content.SetSize(v2(w, h))
+    }
+
     pub fn redraw(&self, f: impl FnOnce(&ID2D1DeviceContext)) -> Result<()> {
         comp::draw(&self.surface, f)
     }

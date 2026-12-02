@@ -139,6 +139,12 @@ impl Config {
 pub struct DeskConfig {
     /// Show desktop items in boxes by type (desktop icons are hidden meanwhile).
     pub boxes: bool,
+    /// Hide the desktop icons for a clean desktop (not with `boxes`, which shows them).
+    pub hide_icons: bool,
+    /// The user's own boxes.
+    pub custom_boxes: Vec<CustomBox>,
+    /// Built-in boxes the user removed (their names, "文档"…); their items go to "其他".
+    pub removed_boxes: Vec<String>,
     /// Enabled widgets: "clock", "calendar", "system".
     pub widgets: Vec<String>,
     /// Card positions (screen pixels) by id ("box:文档", "clock"…).
@@ -155,8 +161,17 @@ pub struct DeskConfig {
 
 impl DeskConfig {
     pub fn any(&self) -> bool {
-        self.boxes || !self.widgets.is_empty()
+        self.boxes || self.hide_icons || !self.widgets.is_empty()
     }
+}
+
+/// A box the user made: its name and what was moved into it (desktop item keys).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CustomBox {
+    pub id: u32,
+    pub name: String,
+    pub items: Vec<String>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]

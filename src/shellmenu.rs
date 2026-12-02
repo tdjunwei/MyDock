@@ -101,12 +101,25 @@ pub enum Choice {
     Verb(String),
     /// Our own "Unpin from Start" (for a pin Windows does not know about).
     UnpinOwn,
+    /// One of the entries given to [`show_with_extra`].
+    Extra(u32),
 }
 
-/// Show the menu for `parsing_name` at `pt`, owned by `owner`. `nested`: shown from inside
-/// another menu. Returns true if a command was chosen.
-pub fn show(owner: HWND, parsing_name: &str, pt: POINT, nested: bool) -> bool {
-    !matches!(show_pins(owner, parsing_name, pt, nested, None), Choice::Nothing)
+/// Ids of [`show_with_extra`]'s entries (after the shell's own and ours).
+const EXTRA_BASE: u32 = LAST + 100;
+
+thread_local! {
+    /// A submenu to add on top for the next menu: (title, entries).
+    static EXTRA: RefCell<Option<(String, Vec<(u32, String)>)>> = const { RefCell::new(None) };
+}
+
+/// The shell's menu for `parsing_name` (see [`show_pins`]) with a submenu of our own on top (`title` ▸ `entries`): picking one of those
+/// returns `Choice::Extra(its id)`.
+pub fn show_with_extra(owner: HWND, parsing_name: &str, pt: POINT, title: &str, entries: &[(u32, String)]) -> Choice {
+    EXTRA.with(|e| *e.borrow_mut() = Some((title.to_string(), entries.to_vec())));
+    let choice = show_pins(owner, parsing_name, pt, false, None);
+    EXTRA.with(|e| *e.borrow_mut() = None);
+    choice
 }
 
 /// Canonical verb of a context-menu command (id offset already removed).
@@ -122,7 +135,8 @@ unsafe fn verb_of(cm: &IContextMenu, offset: u32) -> String {
     String::new()
 }
 
-/// Like [`show`], aware of the Start pins as MyDock shows them: `pinned` Some(true) hides the
+/// Show the shell's menu for `parsing_name` at `pt`, owned by `owner` (`nested`: shown from
+/// inside another menu), aware of the Start pins as MyDock shows them: `pinned` Some(true) hides the
 /// shell's "Pin to Start" and, if Windows has no "Unpin from Start" for it, adds ours.
 pub fn show_pins(owner: HWND, parsing_name: &str, pt: POINT, nested: bool, pinned: Option<bool>) -> Choice {
     unsafe {
@@ -154,6 +168,18 @@ pub fn show_pins(owner: HWND, parsing_name: &str, pt: POINT, nested: bool, pinne
             let _ = AppendMenuW(menu, MF_STRING, PROPERTIES as usize, &crate::i18n::h("属性"));
         }
 
+        // Our submenu on top.
+        if let Some((title, entries)) = EXTRA.with(|e| e.borrow().clone()) {
+            if let Ok(sub) = CreatePopupMenu() {
+                for (id, label) in &entries {
+                    let w = HSTRING::from(label.replace('&', "&&"));
+                    let _ = AppendMenuW(sub, MF_STRING, (EXTRA_BASE + id) as usize, &w);
+                }
+                let t = HSTRING::from(title);
+                let _ = InsertMenuW(menu, 0, MF_BYPOSITION | MF_POPUP, sub.0 as usize, &t);
+                let _ = InsertMenuW(menu, 1, MF_BYPOSITION | MF_SEPARATOR, 0, PCWSTR::null());
+            }
+        }
         ACTIVE.with(|a| *a.borrow_mut() = Some(cm.clone()));
         if !nested {
             let _ = SetForegroundWindow(owner);
@@ -171,6 +197,7 @@ pub fn show_pins(owner: HWND, parsing_name: &str, pt: POINT, nested: bool, pinne
         match cmd {
             0 => Choice::Nothing,
             UNPIN_OWN => Choice::UnpinOwn,
+            c if c >= EXTRA_BASE => Choice::Extra(c - EXTRA_BASE),
             PROPERTIES => {
                 if let Some(t) = target {
                     let path = shortcut_for(&t).unwrap_or(t);

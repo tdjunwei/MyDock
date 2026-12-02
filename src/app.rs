@@ -65,6 +65,8 @@ const ID_SWITCHER: usize = 94;
 const ID_SPOTLIGHT: usize = 95;
 const ID_MENUBAR: usize = 96;
 const ID_UPDATE: usize = 97;
+/// Hide the desktop icons (a clean desktop; turns the desk boxes off).
+const ID_HIDE_ICONS: usize = 98;
 /// Logo menu (menu bar).
 const ID_LOGO_ABOUT: usize = 180;
 const ID_LOGO_SETTINGS: usize = 181;
@@ -955,10 +957,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             LRESULT(0)
         }
         WM_WIFI_SCANNED => {
-            if let Some((owner, anchor)) = bar::net::scanned() {
-                bar::net::wifi_menu(owner, anchor, (hwnd.0 as isize, WM_WIFI_SCANNED));
-                with_app(|a| a.bars.top_menu_closed());
-            }
+            bar::net::scanned();
             LRESULT(0)
         }
         WM_AI => {
@@ -1124,6 +1123,7 @@ fn show_menu(hwnd: HWND) {
         let _ = AppendMenuW(menu, MF_STRING, ID_DND_SETTINGS, &crate::i18n::h("隐藏系统通知弹窗（开启「请勿打扰」）…"));
         let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
         let _ = AppendMenuW(menu, checked(desk.boxes), ID_DESK_BOXES, &crate::i18n::h("桌面收纳（按类型自动整理）"));
+        let _ = AppendMenuW(menu, checked(desk.hide_icons), ID_HIDE_ICONS, &crate::i18n::h("隐藏桌面图标"));
         if let Ok(wsub) = CreatePopupMenu() {
             for (i, (id, label)) in crate::desk::WIDGETS.iter().enumerate() {
                 let label = wide(crate::i18n::tr(label));
@@ -1246,7 +1246,7 @@ fn settings_state() -> Option<String> {
             "ids": {
                 "bar_toggle": ID_BAR_TOGGLE, "magnify": ID_MAGNIFY, "autohide": ID_AUTOHIDE, "menubar": ID_MENUBAR, "switcher": ID_SWITCHER, "spotlight": ID_SPOTLIGHT, "island": ID_ISLAND, "notifications": ID_NOTIFICATIONS,
                 "dnd": ID_DND_SETTINGS, "music": ID_MUSIC_SHOW_HIDE, "pick": ID_PICK, "library": ID_WE_LIBRARY,
-                "secondary": ID_SECONDARY_ANIM, "clear": ID_CLEAR, "boxes": ID_DESK_BOXES, "viz": ID_VIZ,
+                "secondary": ID_SECONDARY_ANIM, "clear": ID_CLEAR, "boxes": ID_DESK_BOXES, "hide_icons": ID_HIDE_ICONS, "viz": ID_VIZ,
                 "autostart": ID_AUTOSTART, "exit": ID_EXIT, "taskmgr": ID_TASKMGR, "taskbar_settings": ID_TASKBAR_SETTINGS,
                 "style_base": ID_STYLE_BASE, "transparency_base": ID_TRANSPARENCY_BASE,
                 "widget_base": ID_WIDGET_BASE, "desk_screen_base": ID_DESK_SCREEN_BASE,
@@ -1267,7 +1267,7 @@ fn settings_state() -> Option<String> {
                 "secondary": a.cfg.wallpaper_secondary_animated, "multi": labels.len() > 1,
             },
             "desk": {
-                "boxes": a.cfg.desk.boxes, "viz": !a.cfg.desk.visualizer_off, "widgets": widgets,
+                "boxes": a.cfg.desk.boxes, "hide_icons": a.cfg.desk.hide_icons, "viz": !a.cfg.desk.visualizer_off, "widgets": widgets,
                 "monitor": a.cfg.desk.monitor, "monitors": labels,
             },
             "autostart": autostart,
@@ -1445,6 +1445,21 @@ fn handle_command(hwnd: HWND, cmd: usize) {
         ID_DESK_BOXES => {
             with_app(|a| {
                 a.cfg.desk.boxes = !a.cfg.desk.boxes;
+                // The boxes show the desktop's items: not hidden as well.
+                if a.cfg.desk.boxes {
+                    a.cfg.desk.hide_icons = false;
+                }
+                a.cfg.save();
+                a.sync_desk();
+            });
+        }
+        ID_HIDE_ICONS => {
+            with_app(|a| {
+                a.cfg.desk.hide_icons = !a.cfg.desk.hide_icons;
+                // Can't go with the boxes (they show the very icons being hidden).
+                if a.cfg.desk.hide_icons {
+                    a.cfg.desk.boxes = false;
+                }
                 a.cfg.save();
                 a.sync_desk();
             });
@@ -2132,7 +2147,7 @@ fn show_app_menu(owner: HWND, entry: &crate::apps::AppEntry) {
     let pinned = with_app(|a| a.catalog.is_pinned(&name));
     use crate::shellmenu::Choice;
     let pin = match crate::shellmenu::show_pins(owner, &name, pt, false, pinned) {
-        Choice::Nothing => return,
+        Choice::Nothing | Choice::Extra(_) => return,
         Choice::UnpinOwn => Some(false),
         Choice::Verb(v) if v.eq_ignore_ascii_case("pintostartscreen") => Some(true),
         Choice::Verb(v) if v.eq_ignore_ascii_case("unpinfromstart") => Some(false),

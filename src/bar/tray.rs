@@ -73,6 +73,85 @@ pub struct TrayIcon {
     pub exe: String,
 }
 
+/// A black one-color icon (made for light taskbars, like Claude's) drawn white on our dark
+/// bars, as macOS does with template images. Icons with real color are left alone. Takes
+/// `icon` (a copy we own) and returns it or its white replacement.
+fn whiten_template(icon: HICON) -> HICON {
+    use windows::Win32::Graphics::Gdi::*;
+    unsafe {
+        let mut info = ICONINFO::default();
+        if GetIconInfo(icon, &mut info).is_err() {
+            return icon;
+        }
+        let cleanup = |info: &ICONINFO| {
+            let _ = DeleteObject(info.hbmColor);
+            let _ = DeleteObject(info.hbmMask);
+        };
+        if info.hbmColor.0.is_null() {
+            cleanup(&info);
+            return icon;
+        }
+        let mut bm = BITMAP::default();
+        GetObjectW(info.hbmColor, std::mem::size_of::<BITMAP>() as i32, Some(&mut bm as *mut _ as *mut _));
+        let (w, h) = (bm.bmWidth, bm.bmHeight);
+        if w <= 0 || h <= 0 || w > 256 || h > 256 {
+            cleanup(&info);
+            return icon;
+        }
+        let mut bmi = BITMAPINFO::default();
+        bmi.bmiHeader = BITMAPINFOHEADER { biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32, biWidth: w, biHeight: -h, biPlanes: 1, biBitCount: 32, biCompression: BI_RGB.0, ..Default::default() };
+        let mut px = vec![0u8; (w * h * 4) as usize];
+        let dc = GetDC(HWND::default());
+        let got = GetDIBits(dc, info.hbmColor, 0, h as u32, Some(px.as_mut_ptr() as *mut _), &mut bmi, DIB_RGB_COLORS);
+        ReleaseDC(HWND::default(), dc);
+        if got == 0 {
+            cleanup(&info);
+            return icon;
+        }
+        // Only icons with an alpha channel whose visible pixels are (nearly) all dark grey.
+        let (mut seen, mut dark) = (0u32, 0u32);
+        for p in px.chunks_exact(4) {
+            if p[3] < 40 {
+                continue;
+            }
+            seen += 1;
+            let (b, g, r) = (p[0] as i32, p[1] as i32, p[2] as i32);
+            let (hi, lo) = (b.max(g).max(r), b.min(g).min(r));
+            if hi < 80 && hi - lo < 24 {
+                dark += 1;
+            }
+        }
+        if seen < 8 || dark * 100 < seen * 95 {
+            cleanup(&info);
+            return icon;
+        }
+        for p in px.chunks_exact_mut(4) {
+            p[0] = 255;
+            p[1] = 255;
+            p[2] = 255;
+        }
+        let color = CreateBitmap(w, h, 1, 32, Some(px.as_ptr() as *const _));
+        let white = CreateIconIndirect(&ICONINFO { fIcon: TRUE, xHotspot: 0, yHotspot: 0, hbmMask: info.hbmMask, hbmColor: color });
+        let _ = DeleteObject(color);
+        cleanup(&info);
+        match white {
+            Ok(white) => {
+                let _ = DestroyIcon(icon);
+                white
+            }
+            Err(_) => icon,
+        }
+    }
+}
+
+impl TrayIcon {
+    /// Explorer's own volume / network / power icons (GUIDs 7820AE73-…, 7820AE74-…, …): they
+    /// ignore clicks we forward, and our bars have their own volume, network and battery.
+    pub fn is_shell_system(&self) -> bool {
+        self.exe.ends_with("\\explorer.exe") && self.guid.is_some_and(|g| (0x7820AE70..=0x7820AE7F).contains(&g.data1))
+    }
+}
+
 impl Drop for TrayIcon {
     fn drop(&mut self) {
         if !self.icon.0.is_null() {
@@ -393,7 +472,7 @@ fn apply(message: u32, nid: &NotifyIconData32) -> bool {
                                 let _ = DestroyIcon(icon.icon);
                             }
                             let h = HICON(src as *mut _);
-                            icon.icon = if h.0.is_null() { HICON::default() } else { CopyIcon(h).unwrap_or_default() };
+                            icon.icon = if h.0.is_null() { HICON::default() } else { CopyIcon(h).map(whiten_template).unwrap_or_default() };
                         }
                         icon.src = src;
                         visible_change = true;

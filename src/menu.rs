@@ -1,7 +1,7 @@
 //! MyDock's own menus, drawn like the rest of MyDock (frosted glass, a rounded highlight that
 //! glides from row to row) instead of Windows' classic menus.
 //!
-//! `track` works like `TrackPopupMenu(TPM_RETURNCMD)`: it runs a modal loop and returns the
+//! `track_live` works like `TrackPopupMenu(TPM_RETURNCMD)`: it runs a modal loop and returns the
 //! chosen id (0 = nothing). `track_hmenu` shows an existing HMENU the same way (one built with
 //! AppendMenuW, or a shell context menu). Without `init` (or if a popup can't be made) the
 //! classic menu is used.
@@ -142,9 +142,18 @@ struct Ctx {
 thread_local! {
     static CTX: RefCell<Option<Ctx>> = const { RefCell::new(None) };
     static OPEN: Cell<bool> = const { Cell::new(false) };
-    static CANCEL: Cell<bool> = const { Cell::new(false) };
-    /// The next menu appears without its entrance animation (it replaces one just closed).
-    static QUIET: Cell<bool> = const { Cell::new(false) };
+    /// New items for the open menu (see `replace`).
+    static PENDING: RefCell<Option<Vec<Item>>> = const { RefCell::new(None) };
+}
+
+/// Show new items in the open menu, in place (same window, resized; no flash).
+pub fn replace(items: Vec<Item>) {
+    if is_open() {
+        PENDING.with(|p| *p.borrow_mut() = Some(items));
+        unsafe {
+            let _ = PostMessageW(HWND::default(), WM_NULL, WPARAM(0), LPARAM(0));
+        }
+    }
 }
 
 /// Make MyDock's menus available (until then the classic menus are used).
@@ -166,28 +175,15 @@ pub fn is_open() -> bool {
     OPEN.with(|o| o.get())
 }
 
-/// Close the open menu (its `track` returns 0). For code that runs while a menu is open.
-pub fn cancel() {
-    if is_open() {
-        CANCEL.with(|c| c.set(true));
-        unsafe {
-            let _ = PostMessageW(HWND::default(), WM_NULL, WPARAM(0), LPARAM(0));
-        }
-    }
-}
-
-/// Show the next menu without the entrance animation (it takes the place of one just shown).
-pub fn quiet_next() {
-    QUIET.with(|q| q.set(true));
-}
-
-/// Show `items` at `at` (screen pixels) and wait for a choice: its id, or 0.
-pub fn track(owner: HWND, items: Vec<Item>, at: POINT, h: HAlign, v: VAlign) -> usize {
+/// Show `items` at `at` (screen pixels) and wait for a choice (its id, or 0). Choosing an
+/// item first asks `on_pick`: new items keep the menu open
+/// showing them (a switch that was flipped), None closes it and returns the id.
+pub fn track_live(owner: HWND, items: Vec<Item>, at: POINT, h: HAlign, v: VAlign, on_pick: &mut dyn FnMut(usize) -> Option<Vec<Item>>) -> usize {
     let ready = CTX.with(|c| c.borrow().is_some());
     if !ready || items.is_empty() {
         return 0;
     }
-    run(owner, items, at, h, v).unwrap_or(0)
+    run(owner, items, at, h, v, on_pick).unwrap_or(0)
 }
 
 /// Like `TrackPopupMenu(menu, flags | TPM_RETURNCMD, x, y, 0, owner, None)`, drawn by MyDock.
@@ -205,7 +201,7 @@ pub fn track_hmenu(menu: HMENU, flags: TRACK_POPUP_MENU_FLAGS, x: i32, y: i32, o
     if ready {
         let items = unsafe { read_hmenu(menu) };
         if !items.is_empty() {
-            if let Some(id) = run(owner, items, POINT { x, y }, h, v) {
+            if let Some(id) = run(owner, items, POINT { x, y }, h, v, &mut |_| None) {
                 return id;
             }
         }
@@ -345,6 +341,8 @@ struct Level {
     highlight: Option<SpriteVisual>,
     /// Row of the parent level this submenu belongs to.
     parent_row: Option<usize>,
+    /// A switch sliding over: (row, knob position 0 = off .. 1 = on).
+    switch_t: Option<(usize, f32)>,
 }
 
 impl Level {
@@ -404,9 +402,11 @@ fn text_left(items: &[Item]) -> f32 {
 }
 
 /// Show a level. `at`: the point (first menu) or the parent row's screen rectangle (submenu).
-fn open_level(ctx: &Ctx, items: Vec<Item>, at: POINT, row: Option<RECT>, h: HAlign, v: VAlign, parent_row: Option<usize>) -> Option<Level> {
+/// Where a level goes (screen pixels), its scale and the top of each row. `row`: the parent
+/// row's screen rectangle for a submenu.
+fn place(ctx: &Ctx, items: &[Item], at: POINT, row: Option<RECT>, h: HAlign, v: VAlign) -> (RECT, f32, Vec<f32>) {
     let s = scale_at(at);
-    let w = (width_for(&ctx.gfx, &items) * s).round() as i32;
+    let w = (width_for(&ctx.gfx, items) * s).round() as i32;
     let content: f32 = items.iter().map(|i| i.height()).sum::<f32>() + 2.0 * PAD;
     let hgt = (content * s).round() as i32;
     let work = work_area(at);
@@ -441,13 +441,18 @@ fn open_level(ctx: &Ctx, items: Vec<Item>, at: POINT, row: Option<RECT>, h: HAli
     left = left.min(work.right - w).max(work.left);
     top = top.min(work.bottom - hgt).max(work.top);
     let rect = RECT { left, top, right: left + w, bottom: top + hgt };
-    let popup = Popup::new_menu(&ctx.comp, ctx.hinstance, rect, s, ctx.look, RADIUS).ok()?;
     let mut tops = Vec::with_capacity(items.len());
     let mut y = PAD * s;
-    for it in &items {
+    for it in items {
         tops.push(y);
         y += it.height() * s;
     }
+    (rect, s, tops)
+}
+
+fn open_level(ctx: &Ctx, items: Vec<Item>, at: POINT, row: Option<RECT>, h: HAlign, v: VAlign, parent_row: Option<usize>) -> Option<Level> {
+    let (rect, s, tops) = place(ctx, &items, at, row, h, v);
+    let popup = Popup::new_menu(&ctx.comp, ctx.hinstance, rect, s, ctx.look, RADIUS).ok()?;
     // The highlight: a rounded tile that glides between rows.
     let highlight = (|| -> windows::core::Result<SpriteVisual> {
         let hl = ctx.comp.sprite_with_color(comp::color(46, 255, 255, 255))?;
@@ -458,10 +463,10 @@ fn open_level(ctx: &Ctx, items: Vec<Item>, at: POINT, row: Option<RECT>, h: HAli
         Ok(hl)
     })()
     .ok();
-    let level = Level { popup, items, tops, rect, hover: None, highlight, parent_row };
+    let level = Level { popup, items, tops, rect, hover: None, highlight, parent_row, switch_t: None };
     draw(ctx, &level);
     // Entrance: a quick fade and a short slide away from where it opened.
-    if !QUIET.with(|q| q.replace(false)) {
+    {
         if let Some(root) = level.popup.root_visual() {
             let dy = if row.is_none() && v == VAlign::Bottom { 6.0 } else { -6.0 } * s;
             let _ = animate(&ctx.comp, &root, dy);
@@ -533,12 +538,17 @@ fn draw(ctx: &Ctx, level: &Level) {
                     // The switch: a pill, accent-filled when on, with a white knob.
                     let (sw, sh) = (38.0 * s, 22.0 * s);
                     let r = D2D_RECT_F { left: w - 14.0 * s - sw, top: top + (h - sh) / 2.0, right: w - 14.0 * s, bottom: top + (h + sh) / 2.0 };
-                    if let Some(b) = brush(if *on { ACCENT } else { ink(0.22) }) {
+                    // Mid-slide: the knob between the ends, the color blending over.
+                    let t = level.switch_t.filter(|(row, _)| *row == k).map_or(if *on { 1.0 } else { 0.0 }, |(_, t)| t);
+                    let off = ink(0.22);
+                    let mix = |a: f32, b: f32| a + (b - a) * t;
+                    let fill = D2D1_COLOR_F { r: mix(off.r, ACCENT.r), g: mix(off.g, ACCENT.g), b: mix(off.b, ACCENT.b), a: mix(off.a, ACCENT.a) };
+                    if let Some(b) = brush(fill) {
                         dc.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: r, radiusX: sh / 2.0, radiusY: sh / 2.0 }, &b);
                     }
                     if let Some(b) = brush(ink(1.0)) {
                         let kr = sh / 2.0 - 2.0 * s;
-                        let cx = if *on { r.right - sh / 2.0 } else { r.left + sh / 2.0 };
+                        let cx = r.left + sh / 2.0 + (sw - sh) * t;
                         dc.FillEllipse(&D2D1_ELLIPSE { point: windows::Win32::Graphics::Direct2D::Common::D2D_POINT_2F { x: cx, y: top + h / 2.0 }, radiusX: kr, radiusY: kr }, &b);
                     }
                 }
@@ -626,17 +636,87 @@ fn row_rect(level: &Level, k: usize) -> RECT {
     RECT { left: level.rect.left, top, right: level.rect.right, bottom: top + (level.items[k].height() * level.popup.s) as i32 }
 }
 
-fn run(owner: HWND, items: Vec<Item>, at: POINT, h: HAlign, v: VAlign) -> Option<usize> {
+/// The first level shows `items` now, in place (submenus closed): the panel glides to its
+/// new size and a flipped switch slides over (≈170 ms).
+fn relayout(ctx: &Ctx, levels: &mut Vec<Level>, items: Vec<Item>, at: POINT, h: HAlign, v: VAlign) {
+    levels.truncate(1);
+    let level = &mut levels[0];
+    set_hover(level, None);
+    let (mut rect, _, tops) = place(ctx, &items, at, None, h, v);
+    // Grow and shrink downwards only: same left edge, never narrower (no sideways jumps).
+    let w = (rect.right - rect.left).max(level.rect.right - level.rect.left);
+    let right_limit = work_area(at).right;
+    rect.left = level.rect.left.min(right_limit - w);
+    rect.right = rect.left + w;
+    // A switch that changed sides.
+    let flip = items.iter().enumerate().find_map(|(k, it)| match it.kind {
+        Kind::Switch(on) => level.items.iter().find_map(|o| match o.kind {
+            Kind::Switch(was) if o.id == it.id && was != on => Some((k, on)),
+            _ => None,
+        }),
+        _ => None,
+    });
+    let from = level.rect;
+    level.items = items;
+    level.tops = tops;
+    if from != rect || flip.is_some() {
+        const FRAMES: u32 = 10;
+        let lerp = |a: i32, b: i32, t: f32| a + ((b - a) as f32 * t).round() as i32;
+        for f in 1..FRAMES {
+            let x = f as f32 / FRAMES as f32;
+            let t = 1.0 - (1.0 - x).powi(3);
+            let r = RECT { left: lerp(from.left, rect.left, t), top: lerp(from.top, rect.top, t), right: lerp(from.right, rect.right, t), bottom: lerp(from.bottom, rect.bottom, t) };
+            if level.popup.set_bounds(&ctx.comp, r).is_err() {
+                break;
+            }
+            level.rect = r;
+            level.switch_t = flip.map(|(k, on)| (k, if on { t } else { 1.0 - t }));
+            draw(ctx, level);
+            unsafe {
+                let _ = windows::Win32::Graphics::Dwm::DwmFlush();
+            }
+        }
+    }
+    level.switch_t = None;
+    if level.popup.set_bounds(&ctx.comp, rect).is_err() {
+        return;
+    }
+    level.rect = rect;
+    draw(ctx, level);
+}
+
+thread_local! {
+    /// Closed menus (and prompts) fading out, dropped by `reap`.
+    static DYING: RefCell<Vec<Box<dyn std::any::Any>>> = RefCell::new(Vec::new());
+}
+
+unsafe extern "system" fn reap(_: HWND, _: u32, id: usize, _: u32) {
+    let _ = KillTimer(HWND::default(), id);
+    DYING.with(|d| d.borrow_mut().clear());
+}
+
+/// Fade menus out (≈120 ms) instead of letting them vanish.
+fn fade_away(ctx: &Ctx, levels: Vec<Level>) {
+    for l in &levels {
+        l.popup.fade_out(&ctx.comp);
+    }
+    DYING.with(|d| d.borrow_mut().extend(levels.into_iter().map(|l| Box::new(l) as Box<dyn std::any::Any>)));
+    unsafe {
+        SetTimer(HWND::default(), 0, 160, Some(reap));
+    }
+}
+
+fn run(owner: HWND, items: Vec<Item>, at: POINT, h: HAlign, v: VAlign, on_pick: &mut dyn FnMut(usize) -> Option<Vec<Item>>) -> Option<usize> {
     let ctx = CTX.with(|c| c.borrow_mut().take())?;
     let result = (|| {
         let first = open_level(&ctx, items, at, None, h, v, None)?;
-        Some(modal(&ctx, owner, first))
+        Some(modal(&ctx, owner, first, (at, h, v), on_pick))
     })();
     CTX.with(|c| *c.borrow_mut() = Some(ctx));
     result
 }
 
-fn modal(ctx: &Ctx, owner: HWND, first: Level) -> usize {
+fn modal(ctx: &Ctx, owner: HWND, first: Level, (at, ha, va): (POINT, HAlign, VAlign), on_pick: &mut dyn FnMut(usize) -> Option<Vec<Item>>) -> usize {
     // A submenu's items: given, or read from its HMENU now (shell menus fill some, like
     // "Send to", only when asked with WM_INITMENUPOPUP).
     let children_of = |it: &Item| -> Vec<Item> {
@@ -652,7 +732,6 @@ fn modal(ctx: &Ctx, owner: HWND, first: Level) -> usize {
     let mut levels = vec![first];
     let opened = std::time::Instant::now();
     OPEN.with(|o| o.set(true));
-    CANCEL.with(|c| c.set(false));
     let capture = levels[0].popup.hwnd;
     const TICK: usize = 0x4D4E;
     unsafe {
@@ -703,8 +782,12 @@ fn modal(ctx: &Ctx, owner: HWND, first: Level) -> usize {
     let mut result = 0usize;
     let mut msg = MSG::default();
     loop {
-        if CANCEL.with(|c| c.replace(false)) {
-            break;
+        // New items for the menu (the Wi-Fi scan finished, ...): show them in place.
+        if let Some(new) = PENDING.with(|p| p.borrow_mut().take()) {
+            relayout(ctx, &mut levels, new, at, ha, va);
+            if let Some((l, k)) = hit(&levels, cursor()) {
+                hover(&mut levels, l, k);
+            }
         }
         // Another app came to the front, or something took the mouse: close.
         unsafe {
@@ -762,8 +845,21 @@ fn modal(ctx: &Ctx, owner: HWND, first: Level) -> usize {
                         if opened.elapsed().as_millis() < 250 {
                             continue;
                         }
-                        result = levels[l].items[k].id;
-                        break;
+                        let id = levels[l].items[k].id;
+                        match on_pick(id) {
+                            // Stays open, showing the new state.
+                            Some(new) => {
+                                relayout(ctx, &mut levels, new, at, ha, va);
+                                if let Some((l, k)) = hit(&levels, cursor()) {
+                                    hover(&mut levels, l, k);
+                                }
+                                continue;
+                            }
+                            None => {
+                                result = id;
+                                break;
+                            }
+                        }
                     }
                     _ => continue,
                 }
@@ -817,8 +913,21 @@ fn modal(ctx: &Ctx, owner: HWND, first: Level) -> usize {
                             if matches!(levels[l].items[k].kind, Kind::Sub(_)) {
                                 open_sub(&mut levels, l, k);
                             } else {
-                                result = levels[l].items[k].id;
-                                break;
+                                let id = levels[l].items[k].id;
+                                match on_pick(id) {
+                                    // Stays open, showing the new state.
+                                    Some(new) => {
+                                        relayout(ctx, &mut levels, new, at, ha, va);
+                                        if let Some((l, k)) = hit(&levels, cursor()) {
+                                            hover(&mut levels, l, k);
+                                        }
+                                        continue;
+                                    }
+                                    None => {
+                                        result = id;
+                                        break;
+                                    }
+                                }
                             }
                         }
                     }
@@ -839,8 +948,282 @@ fn modal(ctx: &Ctx, owner: HWND, first: Level) -> usize {
         let _ = ReleaseCapture();
     }
     OPEN.with(|o| o.set(false));
-    drop(levels);
+    fade_away(ctx, levels);
     result
+}
+
+/// A small glass box asking for a short text (a name): `title`, a field starting with
+/// `initial` (selected), Cancel / OK. Enter confirms; Esc, Cancel or switching away cancels.
+/// Input methods compose at the caret. None = cancelled (or nothing typed).
+pub fn prompt(title: &str, initial: &str) -> Option<String> {
+    let ctx = CTX.with(|c| c.borrow_mut().take())?;
+    let result = ask(&ctx, title, initial);
+    CTX.with(|c| *c.borrow_mut() = Some(ctx));
+    result.map(|t| t.trim().to_string()).filter(|t| !t.is_empty())
+}
+
+fn ask(ctx: &Ctx, title: &str, initial: &str) -> Option<String> {
+    use windows::Win32::Graphics::Direct2D::Common::D2D_POINT_2F;
+    let mut cur = POINT::default();
+    unsafe {
+        let _ = GetCursorPos(&mut cur);
+    }
+    let s = scale_at(cur);
+    let work = work_area(cur);
+    let (w, h) = ((340.0 * s).round() as i32, (138.0 * s).round() as i32);
+    let left = (work.left + work.right - w) / 2;
+    let top = work.top + (work.bottom - work.top) / 3 - h / 2;
+    let rect = RECT { left, top, right: left + w, bottom: top + h };
+    let popup = Popup::new(&ctx.comp, ctx.hinstance, rect, s, ctx.look, 14.0).ok()?;
+    let (wf, hf) = (w as f32, h as f32);
+    let field = D2D_RECT_F { left: 16.0 * s, top: 44.0 * s, right: wf - 16.0 * s, bottom: 78.0 * s };
+    let ok_r = D2D_RECT_F { left: wf - 16.0 * s - 84.0 * s, top: hf - 16.0 * s - 30.0 * s, right: wf - 16.0 * s, bottom: hf - 16.0 * s };
+    let cancel_r = D2D_RECT_F { left: ok_r.left - 8.0 * s - 84.0 * s, right: ok_r.left - 8.0 * s, ..ok_r };
+    let inside = |r: &D2D_RECT_F, x: f32, y: f32| x >= r.left && x < r.right && y >= r.top && y < r.bottom;
+
+    let mut text: Vec<char> = initial.chars().collect();
+    let mut caret = text.len();
+    let mut all = !text.is_empty();
+    let gfx = &ctx.gfx;
+    let fmt = |size: f32, weight: DWRITE_FONT_WEIGHT, align: DWRITE_TEXT_ALIGNMENT| gfx.text_format(FONT, size * s, weight, align, false);
+    let title_f = fmt(14.0, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_LEADING);
+    let body_f = fmt(13.5, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_LEADING);
+    let button_f = fmt(13.0, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_CENTER);
+    // Width of the first `n` characters (where the caret goes).
+    let width_of = |t: &[char]| -> f32 {
+        let Some(f) = &body_f else { return 0.0 };
+        let t: Vec<u16> = t.iter().collect::<String>().encode_utf16().collect();
+        unsafe {
+            let Ok(layout) = gfx.dwrite.CreateTextLayout(&t, f, 4000.0, 100.0) else { return 0.0 };
+            let mut m = DWRITE_TEXT_METRICS::default();
+            if layout.GetMetrics(&mut m).is_ok() {
+                m.widthIncludingTrailingWhitespace
+            } else {
+                0.0
+            }
+        }
+    };
+    let text_x = field.left + 10.0 * s;
+    let draw_box = |text: &[char], caret: usize, all: bool| {
+        let shown: String = text.iter().collect();
+        let caret_x = text_x + width_of(&text[..caret]);
+        let full_w = width_of(text);
+        let _ = popup.redraw(|dc| unsafe {
+            dc.Clear(None);
+            let brush = |c: D2D1_COLOR_F| dc.CreateSolidColorBrush(&c, None).ok();
+            let ink = |a: f32| D2D1_COLOR_F { r: 1.0, g: 1.0, b: 1.0, a };
+            let put = |t: &str, f: &Option<IDWriteTextFormat>, r: D2D_RECT_F, c: D2D1_COLOR_F| {
+                if let (Some(f), Some(b)) = (f, brush(c)) {
+                    let t: Vec<u16> = t.encode_utf16().collect();
+                    dc.DrawText(&t, f, &r, &b, D2D1_DRAW_TEXT_OPTIONS_CLIP, DWRITE_MEASURING_MODE_NATURAL);
+                }
+            };
+            put(title, &title_f, D2D_RECT_F { left: 18.0 * s, top: 10.0 * s, right: wf - 18.0 * s, bottom: 38.0 * s }, ink(0.95));
+            if let Some(b) = brush(ink(0.1)) {
+                dc.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: field, radiusX: 8.0 * s, radiusY: 8.0 * s }, &b);
+            }
+            if let Some(b) = brush(D2D1_COLOR_F { a: 0.9, ..ACCENT }) {
+                dc.DrawRoundedRectangle(&D2D1_ROUNDED_RECT { rect: field, radiusX: 8.0 * s, radiusY: 8.0 * s }, &b, 1.5 * s, None);
+            }
+            // Everything selected: the text on an accent tint, typing replaces it.
+            if all && !text.is_empty() {
+                if let Some(b) = brush(D2D1_COLOR_F { a: 0.45, ..ACCENT }) {
+                    dc.FillRectangle(&D2D_RECT_F { left: text_x - 1.0 * s, top: field.top + 7.0 * s, right: text_x + full_w + 1.0 * s, bottom: field.bottom - 7.0 * s }, &b);
+                }
+            }
+            put(&shown, &body_f, D2D_RECT_F { left: text_x, right: field.right - 8.0 * s, ..field }, ink(0.95));
+            if !all {
+                if let Some(b) = brush(ink(0.95)) {
+                    dc.DrawLine(D2D_POINT_2F { x: caret_x, y: field.top + 8.0 * s }, D2D_POINT_2F { x: caret_x, y: field.bottom - 8.0 * s }, &b, 1.4 * s, None);
+                }
+            }
+            for (r, label, fill) in [(cancel_r, crate::i18n::tr("取消"), ink(0.14)), (ok_r, crate::i18n::tr("好"), ACCENT)] {
+                if let Some(b) = brush(fill) {
+                    dc.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: r, radiusX: 8.0 * s, radiusY: 8.0 * s }, &b);
+                }
+                put(label, &button_f, r, ink(0.97));
+            }
+        });
+        // Input methods compose at the caret.
+        unsafe {
+            use windows::Win32::UI::Input::Ime::*;
+            let himc = ImmGetContext(popup.hwnd);
+            if !himc.is_invalid() {
+                let at = |y: f32| POINT { x: caret_x as i32, y: y as i32 };
+                let comp = COMPOSITIONFORM { dwStyle: CFS_POINT, ptCurrentPos: at(field.top + 7.0 * s), ..Default::default() };
+                let _ = ImmSetCompositionWindow(himc, &comp);
+                let cand = CANDIDATEFORM { dwIndex: 0, dwStyle: CFS_CANDIDATEPOS, ptCurrentPos: at(field.bottom + 2.0 * s), ..Default::default() };
+                let _ = ImmSetCandidateWindow(himc, &cand);
+                let _ = ImmReleaseContext(popup.hwnd, himc);
+            }
+        }
+    };
+    draw_box(&text, caret, all);
+
+    const TICK: usize = 0x4D50;
+    let front = popup.hwnd;
+    unsafe {
+        SetTimer(popup.hwnd, TICK, 150, None);
+    }
+    let mut result = None;
+    let mut msg = MSG::default();
+    let shown = std::time::Instant::now();
+    loop {
+        let got = unsafe { GetMessageW(&mut msg, HWND::default(), 0, 0) };
+        if got.0 <= 0 {
+            unsafe { PostQuitMessage(msg.wParam.0 as i32) };
+            break;
+        }
+        let mine = msg.hwnd == popup.hwnd;
+        match msg.message {
+            // Another window came to the front (a click elsewhere): cancel. Not in the first
+            // moments, while our own activation settles.
+            WM_TIMER if mine && msg.wParam.0 == TICK => {
+                let fg = unsafe { GetForegroundWindow() };
+                let mut pid = 0u32;
+                unsafe { GetWindowThreadProcessId(fg, Some(&mut pid)) };
+                if shown.elapsed().as_millis() > 400 && fg != front && pid != std::process::id() && !fg.0.is_null() {
+                    break;
+                }
+                continue;
+            }
+            WM_KEYDOWN if mine => {
+                let key = VIRTUAL_KEY(msg.wParam.0 as u16);
+                let ctrl = unsafe { GetKeyState(VK_CONTROL.0 as i32) } < 0;
+                let mut handled = true;
+                match key {
+                    VK_RETURN => {
+                        result = Some(text.iter().collect::<String>());
+                        break;
+                    }
+                    VK_ESCAPE => break,
+                    VK_BACK => {
+                        if all {
+                            text.clear();
+                            caret = 0;
+                        } else if caret > 0 {
+                            caret -= 1;
+                            text.remove(caret);
+                        }
+                        all = false;
+                    }
+                    VK_DELETE => {
+                        if all {
+                            text.clear();
+                            caret = 0;
+                        } else if caret < text.len() {
+                            text.remove(caret);
+                        }
+                        all = false;
+                    }
+                    VK_LEFT => {
+                        caret = if all { 0 } else { caret.saturating_sub(1) };
+                        all = false;
+                    }
+                    VK_RIGHT => {
+                        caret = if all { text.len() } else { (caret + 1).min(text.len()) };
+                        all = false;
+                    }
+                    VK_HOME => {
+                        caret = 0;
+                        all = false;
+                    }
+                    VK_END => {
+                        caret = text.len();
+                        all = false;
+                    }
+                    _ if ctrl && key == VIRTUAL_KEY(b'A' as u16) => all = true,
+                    _ if ctrl && key == VIRTUAL_KEY(b'V' as u16) => {
+                        if let Some(paste) = clipboard_text() {
+                            if all {
+                                text.clear();
+                                caret = 0;
+                                all = false;
+                            }
+                            for c in paste.chars().filter(|c| !c.is_control()) {
+                                if text.len() < 60 {
+                                    text.insert(caret, c);
+                                    caret += 1;
+                                }
+                            }
+                        }
+                    }
+                    _ => handled = false,
+                }
+                if handled {
+                    draw_box(&text, caret, all);
+                    continue;
+                }
+            }
+            WM_CHAR if mine => {
+                if let Some(c) = char::from_u32(msg.wParam.0 as u32).filter(|c| !c.is_control()) {
+                    if all {
+                        text.clear();
+                        caret = 0;
+                        all = false;
+                    }
+                    if text.len() < 60 {
+                        text.insert(caret, c);
+                        caret += 1;
+                    }
+                    draw_box(&text, caret, all);
+                }
+                continue;
+            }
+            WM_LBUTTONUP if mine => {
+                let (x, y) = ((msg.lParam.0 & 0xFFFF) as i16 as f32, ((msg.lParam.0 >> 16) & 0xFFFF) as i16 as f32);
+                if inside(&ok_r, x, y) {
+                    result = Some(text.iter().collect::<String>());
+                    break;
+                }
+                if inside(&cancel_r, x, y) {
+                    break;
+                }
+                continue;
+            }
+            WM_LBUTTONDOWN | WM_LBUTTONDBLCLK | WM_MOUSEMOVE if mine => continue,
+            _ => {}
+        }
+        unsafe {
+            let _ = TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+    }
+    unsafe {
+        let _ = KillTimer(popup.hwnd, TICK);
+    }
+    popup.fade_out(&ctx.comp);
+    DYING.with(|d| d.borrow_mut().push(Box::new(popup)));
+    unsafe {
+        SetTimer(HWND::default(), 0, 160, Some(reap));
+    }
+    result
+}
+
+/// Text on the clipboard, if any.
+fn clipboard_text() -> Option<String> {
+    use windows::Win32::System::DataExchange::{CloseClipboard, GetClipboardData, OpenClipboard};
+    use windows::Win32::System::Memory::{GlobalLock, GlobalUnlock};
+    const CF_UNICODETEXT: u32 = 13;
+    unsafe {
+        OpenClipboard(HWND::default()).ok()?;
+        let out = (|| {
+            let h = GetClipboardData(CF_UNICODETEXT).ok()?;
+            let p = GlobalLock(windows::Win32::Foundation::HGLOBAL(h.0)) as *const u16;
+            if p.is_null() {
+                return None;
+            }
+            let mut n = 0;
+            while *p.add(n) != 0 && n < 4096 {
+                n += 1;
+            }
+            let s = String::from_utf16_lossy(std::slice::from_raw_parts(p, n));
+            let _ = GlobalUnlock(windows::Win32::Foundation::HGLOBAL(h.0));
+            Some(s)
+        })();
+        let _ = CloseClipboard();
+        out
+    }
 }
 
 #[cfg(test)]

@@ -262,5 +262,17 @@
   "已连接": ["Connected", "已連線"],
   "已知网络": ["Known Networks", "已知網路"],
   "其他网络": ["Other Networks", "其他網路"],
-  "其他…": ["Other…", "其他…"]
+  "其他…": ["Other…", "其他…"],
+  "隐藏桌面图标": ["Hide Desktop Icons", "隱藏桌面圖示"],
+  "把桌面上的图标都藏起来，让桌面保持干净（会关闭桌面收纳）": ["Hide every icon on the desktop for a clean look (turns desktop boxes off)", "把桌面上的圖示都藏起來，讓桌面保持乾淨（會關閉桌面收納）"],
+  "收纳盒 {}": ["Box {}", "收納盒 {}"],
+  "新收纳盒的名称": ["Name for the new box", "新收納盒的名稱"],
+  "新建收纳盒…": ["New Box…", "新增收納盒…"],
+  "移到": ["Move To", "移到"],
+  "重命名…": ["Rename…", "重新命名…"],
+  "重命名收纳盒": ["Rename Box", "重新命名收納盒"],
+  "删除此收纳盒": ["Remove This Box", "刪除此收納盒"],
+  "恢复默认收纳盒": ["Restore Default Boxes", "還原預設收納盒"],
+  "取消": ["Cancel", "取消"],
+  "好": ["OK", "好"]
 }

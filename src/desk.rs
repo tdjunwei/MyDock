@@ -134,9 +134,16 @@ impl Cat {
     }
 }
 
+/// A box: one of the built-in ones (by type) or one the user made.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum BoxId {
+    Cat(Cat),
+    Custom(u32),
+}
+
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Kind {
-    Box(Cat),
+    Box(BoxId),
     Clock,
     Calendar,
     System,
@@ -145,7 +152,8 @@ enum Kind {
 impl Kind {
     fn id(self) -> String {
         match self {
-            Kind::Box(c) => format!("box:{}", c.name()),
+            Kind::Box(BoxId::Cat(c)) => format!("box:{}", c.name()),
+            Kind::Box(BoxId::Custom(n)) => format!("custom:{n}"),
             Kind::Clock => "clock".into(),
             Kind::Calendar => "calendar".into(),
             Kind::System => "system".into(),
@@ -600,20 +608,23 @@ impl Desk {
         let s = self.s;
         let mut cards = Vec::new();
         if self.cfg.boxes {
-            for cat in Cat::ALL {
-                let items: Vec<usize> = self
-                    .items
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, it)| it.cat == cat)
-                    .map(|(i, _)| i)
-                    .collect();
-                if items.is_empty() {
-                    continue;
+            let homes: Vec<BoxId> = (0..self.items.len()).map(|i| self.home_of(i)).collect();
+            let collapsed_ids = self.cfg.collapsed.clone();
+            let mut push = |b: BoxId, keep_empty: bool| {
+                let items: Vec<usize> = (0..homes.len()).filter(|&i| homes[i] == b).collect();
+                if items.is_empty() && !keep_empty {
+                    return;
                 }
-                let kind = Kind::Box(cat);
-                let collapsed = self.cfg.collapsed.contains(&kind.id());
+                let kind = Kind::Box(b);
+                let collapsed = collapsed_ids.contains(&kind.id());
                 cards.push(Card { kind, x: i32::MIN, y: 0, w: 0, h: 0, scroll: 0.0, collapsed, items, view: None });
+            };
+            for cat in Cat::ALL {
+                push(BoxId::Cat(cat), false);
+            }
+            // The user's boxes show even when empty (so things can be moved in).
+            for b in self.cfg.custom_boxes.clone() {
+                push(BoxId::Custom(b.id), true);
             }
         }
         for (id, _) in WIDGETS {
@@ -676,7 +687,86 @@ impl Desk {
         self.hover = None;
         self.selected = None;
         self.request_icons();
-        self.show_desktop_icons(!self.cfg.boxes);
+        self.show_desktop_icons(!(self.cfg.boxes || self.cfg.hide_icons));
+    }
+
+    /// The box item `i` goes in: a user's box it was moved to, else its type's box (or
+    /// "其他" when that box was removed).
+    fn home_of(&self, i: usize) -> BoxId {
+        let it = &self.items[i];
+        if let Some(b) = self.cfg.custom_boxes.iter().find(|b| b.items.iter().any(|k| *k == it.key)) {
+            return BoxId::Custom(b.id);
+        }
+        if it.cat != Cat::Other && self.cfg.removed_boxes.iter().any(|r| r == it.cat.name()) {
+            return BoxId::Cat(Cat::Other);
+        }
+        BoxId::Cat(it.cat)
+    }
+
+    /// A box's title.
+    fn box_title(&self, b: BoxId) -> String {
+        match b {
+            BoxId::Cat(c) => crate::i18n::tr(c.name()).to_string(),
+            BoxId::Custom(n) => self.cfg.custom_boxes.iter().find(|c| c.id == n).map(|c| c.name.clone()).unwrap_or_default(),
+        }
+    }
+
+    /// Put desktop item `key` in box `to` (a user's box, or back to its own type's box).
+    fn move_item(&mut self, key: &str, to: BoxId) {
+        for b in &mut self.cfg.custom_boxes {
+            b.items.retain(|k| k != key);
+        }
+        if let BoxId::Custom(n) = to {
+            if let Some(b) = self.cfg.custom_boxes.iter_mut().find(|b| b.id == n) {
+                b.items.push(key.to_string());
+            }
+        }
+        self.dirty = true;
+        self.build_cards();
+        self.refresh_all();
+    }
+
+    /// Make a box (asking for its name); its id.
+    fn new_box(&mut self) -> Option<u32> {
+        let n = self.cfg.custom_boxes.len() + 1;
+        let initial = crate::i18n::fill(crate::i18n::tr("收纳盒 {}"), &[&n]);
+        let name = crate::menu::prompt(crate::i18n::tr("新收纳盒的名称"), &initial)?;
+        let id = self.cfg.custom_boxes.iter().map(|b| b.id).max().unwrap_or(0) + 1;
+        self.cfg.custom_boxes.push(crate::config::CustomBox { id, name, items: Vec::new() });
+        self.dirty = true;
+        Some(id)
+    }
+
+    /// Right-click on item `n` of box `i`: the shell's menu with "Move to" our boxes on top.
+    fn item_menu(&mut self, i: usize, n: usize, pt: POINT) {
+        const NEW: u32 = 0;
+        let item = self.cards[i].items[n];
+        let key = self.items[item].key.clone();
+        let path = self.items[item].path.to_string_lossy().into_owned();
+        let here = match self.cards[i].kind {
+            Kind::Box(b) => Some(b),
+            _ => None,
+        };
+        let own = BoxId::Cat(if self.cfg.removed_boxes.iter().any(|r| r == self.items[item].cat.name()) { Cat::Other } else { self.items[item].cat });
+        // Other boxes it can go to: the user's boxes, and back to its own type's box.
+        let mut targets: Vec<(BoxId, String)> = self.cfg.custom_boxes.iter().map(|b| (BoxId::Custom(b.id), b.name.clone())).collect();
+        targets.insert(0, (own, self.box_title(own)));
+        targets.retain(|(b, _)| Some(*b) != here);
+        let mut entries: Vec<(u32, String)> = targets.iter().enumerate().map(|(k, (_, name))| (k as u32 + 1, name.clone())).collect();
+        entries.push((NEW, crate::i18n::tr("新建收纳盒…").to_string()));
+        match crate::shellmenu::show_with_extra(self.host, &path, pt, crate::i18n::tr("移到"), &entries) {
+            crate::shellmenu::Choice::Extra(NEW) => {
+                if let Some(id) = self.new_box() {
+                    self.move_item(&key, BoxId::Custom(id));
+                }
+            }
+            crate::shellmenu::Choice::Extra(k) => {
+                if let Some((b, _)) = targets.get(k as usize - 1) {
+                    self.move_item(&key, *b);
+                }
+            }
+            _ => {}
+        }
     }
 
     /// Place cards without a saved position: boxes in columns from the primary monitor's
@@ -1225,7 +1315,7 @@ impl Desk {
             }
         }
         match card.kind {
-            Kind::Box(cat) => self.paint_box(&p, i, cat, w, h),
+            Kind::Box(b) => self.paint_box(&p, i, &self.box_title(b), w, h),
             Kind::Clock => {
                 let st = GetLocalTime();
                 p.text(&format!("{:02}:{:02}", st.wHour, st.wMinute), "Segoe UI Variable Display", 58.0, DWRITE_FONT_WEIGHT_SEMI_LIGHT, DWRITE_TEXT_ALIGNMENT_CENTER, rect(0.0, 10.0 * s, w, 92.0 * s), 0.97);
@@ -1236,11 +1326,11 @@ impl Desk {
         }
     }
 
-    unsafe fn paint_box(&self, p: &Painter, i: usize, cat: Cat, w: f32, h: f32) {
+    unsafe fn paint_box(&self, p: &Painter, i: usize, title: &str, w: f32, h: f32) {
         let s = self.s;
         let card = &self.cards[i];
         let header = HEADER * s;
-        p.text(crate::i18n::tr(cat.name()), "Segoe UI Variable Text", 13.5, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_LEADING, rect(16.0 * s, 0.0, w - 70.0 * s, header), 0.97);
+        p.text(title, "Segoe UI Variable Text", 13.5, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_LEADING, rect(16.0 * s, 0.0, w - 70.0 * s, header), 0.97);
         p.text(&format!("{}", card.items.len()), "Segoe UI Variable Text", 12.0, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_TRAILING, rect(w - 90.0 * s, 0.0, w - 40.0 * s, header), 0.6);
         p.text(if card.collapsed { "\u{E70D}" } else { "\u{E70E}" }, "Segoe Fluent Icons", 11.0, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_CENTER, rect(w - 36.0 * s, 0.0, w - 10.0 * s, header), 0.8);
         if card.collapsed {
@@ -1507,8 +1597,7 @@ impl Desk {
                 CAPTURE.store(false, Ordering::Relaxed);
                 let Some(i) = self.card_at(pt) else { return };
                 if let Some(n) = self.item_at(i, pt) {
-                    let path = self.items[self.cards[i].items[n]].path.to_string_lossy().into_owned();
-                    crate::shellmenu::show(self.host, &path, pt, false);
+                    self.item_menu(i, n, pt);
                 } else {
                     self.card_menu(i, pt);
                 }
@@ -1703,12 +1792,28 @@ impl Desk {
         const FOLD: usize = 1;
         const CLOSE_BOXES: usize = 2;
         const CLOSE_WIDGET: usize = 3;
+        const NEW_BOX: usize = 4;
+        const RENAME: usize = 5;
+        const DELETE: usize = 6;
+        const RESTORE: usize = 7;
         const DRIVE_BASE: usize = 100;
         let kind = self.cards[i].kind;
         let cmd = unsafe {
             let Ok(menu) = CreatePopupMenu() else { return };
-            if let Kind::Box(_) = kind {
+            if let Kind::Box(b) = kind {
                 let _ = AppendMenuW(menu, MF_STRING, FOLD, &crate::i18n::h(if self.cards[i].collapsed { "展开" } else { "折叠" }));
+                let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
+                let _ = AppendMenuW(menu, MF_STRING, NEW_BOX, &crate::i18n::h("新建收纳盒…"));
+                if matches!(b, BoxId::Custom(_)) {
+                    let _ = AppendMenuW(menu, MF_STRING, RENAME, &crate::i18n::h("重命名…"));
+                }
+                // "其他" stays: it takes what removed boxes held.
+                if b != BoxId::Cat(Cat::Other) {
+                    let _ = AppendMenuW(menu, MF_STRING, DELETE, &crate::i18n::h("删除此收纳盒"));
+                }
+                if !self.cfg.removed_boxes.is_empty() {
+                    let _ = AppendMenuW(menu, MF_STRING, RESTORE, &crate::i18n::h("恢复默认收纳盒"));
+                }
                 let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
                 let _ = AppendMenuW(menu, MF_STRING, CLOSE_BOXES, &crate::i18n::h("关闭桌面收纳"));
             } else {
@@ -1733,6 +1838,44 @@ impl Desk {
         };
         match cmd {
             FOLD => self.toggle_fold(i),
+            NEW_BOX => {
+                if self.new_box().is_some() {
+                    self.build_cards();
+                    self.refresh_all();
+                }
+            }
+            RENAME => {
+                if let Kind::Box(BoxId::Custom(n)) = kind {
+                    let old = self.box_title(BoxId::Custom(n));
+                    if let Some(name) = crate::menu::prompt(crate::i18n::tr("重命名收纳盒"), &old) {
+                        if let Some(b) = self.cfg.custom_boxes.iter_mut().find(|b| b.id == n) {
+                            b.name = name;
+                        }
+                        self.dirty = true;
+                        self.draw(i);
+                        self.commit();
+                    }
+                }
+            }
+            DELETE => {
+                match kind {
+                    // Its items go back to their own boxes.
+                    Kind::Box(BoxId::Custom(n)) => self.cfg.custom_boxes.retain(|b| b.id != n),
+                    // Its items go to "其他".
+                    Kind::Box(BoxId::Cat(c)) => self.cfg.removed_boxes.push(c.name().to_string()),
+                    _ => {}
+                }
+                self.cfg.positions.remove(&kind.id());
+                self.dirty = true;
+                self.build_cards();
+                self.refresh_all();
+            }
+            RESTORE => {
+                self.cfg.removed_boxes.clear();
+                self.dirty = true;
+                self.build_cards();
+                self.refresh_all();
+            }
             CLOSE_BOXES => {
                 let mut cfg = self.cfg.clone();
                 cfg.boxes = false;

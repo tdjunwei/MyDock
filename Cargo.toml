@@ -50,6 +50,7 @@ features = [
     "Win32_System_Shutdown",
     "Win32_System_Power",
     "Win32_System_DataExchange",
+    "Win32_System_Memory",
     "Win32_Globalization",
     "Win32_UI_Input_Ime",
     "Win32_UI_Input_KeyboardAndMouse",

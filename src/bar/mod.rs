@@ -2407,7 +2407,7 @@ pub fn tray_partition() -> (Vec<usize>, Vec<usize>) {
     let promoted = tray::promoted_exes();
     let is_promoted = |exe: &str| promoted.iter().find(|(p, _)| p == exe).map(|(_, on)| *on).unwrap_or(true);
     tray::with_icons(|icons| {
-        let visible: Vec<usize> = (0..icons.len()).filter(|&i| !icons[i].hidden && !icons[i].icon.0.is_null()).collect();
+        let visible: Vec<usize> = (0..icons.len()).filter(|&i| !icons[i].hidden && !icons[i].icon.0.is_null() && !icons[i].is_shell_system()).collect();
         visible.into_iter().partition(|&i| is_promoted(&icons[i].exe))
     })
 }
