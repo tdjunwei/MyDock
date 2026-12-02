@@ -5,6 +5,8 @@
 
 mod ime;
 mod jumplist;
+pub mod menubar;
+pub mod net;
 mod panel;
 pub mod stacks;
 mod system;
@@ -104,6 +106,20 @@ pub enum BarResult {
     DownloadsMenu,
     /// Right-click on the Trash.
     TrashMenu,
+    /// A menu of the menu bar (logo, app, File…) at this screen point, for the app window in
+    /// front (and its name).
+    TopMenu(menubar::TopHit, POINT, HWND, String),
+    /// The menu bar's magnifier.
+    Spotlight,
+    /// The menu bar's Wi-Fi / battery icon: its menu at this screen point.
+    WifiMenu(POINT),
+    BatteryMenu(POINT),
+    /// The menu bar clock: the calendar below this point (DPI scale).
+    Calendar(POINT, f32),
+    /// The menu bar's switches icon: Control Center below this point (DPI scale).
+    ControlCenter(POINT, f32),
+    /// The menu bar's AI usage item: its flyout below this point (DPI scale).
+    AiUsage(POINT, f32),
 }
 
 /// What the user chose in a dock item's menu that the app has to apply.
@@ -113,6 +129,9 @@ pub enum MenuChoice {
     Keep,
     /// Remove from Dock.
     Remove,
+    /// Pick a custom icon for the app (its id) / go back to its own.
+    ChangeIcon(String),
+    ResetIcon(String),
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -122,6 +141,8 @@ pub struct Settings {
     pub magnify_scale: f32,
     pub transparency: f32,
     pub autohide: bool,
+    /// The macOS-style menu bar on top (it takes the tray and clock; the dock floats).
+    pub menubar: bool,
 }
 
 impl Settings {
@@ -138,6 +159,7 @@ impl From<&BarConfig> for Settings {
             magnify_scale: c.magnify_scale.clamp(1.0, 3.0),
             transparency: c.transparency.clamp(0.0, 1.0),
             autohide: c.autohide,
+            menubar: c.menubar,
         }
     }
 }
@@ -195,6 +217,23 @@ pub struct Bars {
     system_anim: Option<bool>,
     /// When the last genie action happened (the system animation comes back after that).
     genie_last: Option<std::time::Instant>,
+    /// Menu bars on top of each screen (when on).
+    tops: Vec<menubar::MenuBar>,
+    /// Hovered menu bar item: (bar window, item).
+    top_hover: Option<(HWND, menubar::TopHit)>,
+    /// The app the menu bar names, and its window the menus act on.
+    top_app: (HWND, String),
+    /// Custom icons: app id (lowercase) -> image file.
+    icons: HashMap<String, String>,
+    /// A newer MyDock is out (the menu bar shows a dot).
+    update: bool,
+    /// AI usage for the menu bar (see `menubar::Status::ai`).
+    ai: Option<(f32, Option<f32>)>,
+    /// Unread counts shown on window icons (from their titles), as last shown.
+    badges: Vec<(Hit, u32)>,
+    /// Wi-Fi state for the menu bar (see `net::wifi_status`), and when it was read.
+    wifi: Option<Option<u8>>,
+    wifi_checked: Option<std::time::Instant>,
 }
 
 impl Bars {
@@ -246,6 +285,15 @@ impl Bars {
                 pending_restore: None,
                 system_anim: None,
                 genie_last: None,
+                tops: Vec::new(),
+                top_hover: None,
+                top_app: (HWND::default(), String::new()),
+                wifi: None,
+                wifi_checked: None,
+                icons: HashMap::new(),
+                badges: Vec::new(),
+                update: false,
+                ai: None,
             })
         }
     }
@@ -266,6 +314,12 @@ impl Bars {
                 let _ = GetDpiForMonitor(hmon, MDT_EFFECTIVE_DPI, &mut dx, &mut dy);
                 dx as f32 / 96.0
             };
+            if self.settings.menubar {
+                match menubar::MenuBar::new(&self.comp, self.hinstance, CLASS, mon, scale) {
+                    Ok(top) => self.tops.push(top),
+                    Err(e) => log!("menu bar failed: {e}"),
+                }
+            }
             let panel = Panel::new(&self.comp, &self.gfx, self.hinstance, CLASS, mon, scale, &self.settings)?;
             stacks::register(panel.hwnd);
             self.panels.push(panel);
@@ -304,6 +358,10 @@ impl Bars {
         if let Some(was) = self.system_anim.take() {
             crate::genie::set_system_animation(was);
         }
+        for mut t in self.tops.drain(..) {
+            t.destroy();
+        }
+        self.top_hover = None;
         for mut p in self.panels.drain(..) {
             unsafe {
                 let _ = DeregisterShellHookWindow(p.hwnd);
@@ -318,7 +376,7 @@ impl Bars {
     pub fn update_settings(&mut self, settings: Settings) {
         // Only a new magnification size needs new windows (their headroom); switching it on or
         // off just re-lays out the icons in place.
-        let rebuild = settings.magnify_scale != self.settings.magnify_scale || settings.autohide != self.settings.autohide;
+        let rebuild = settings.magnify_scale != self.settings.magnify_scale || settings.autohide != self.settings.autohide || settings.menubar != self.settings.menubar;
         let magnify_changed = settings.magnify != self.settings.magnify;
         self.settings = settings;
         if !self.is_enabled() {
@@ -375,6 +433,20 @@ impl Bars {
 
     /// Lay out and draw the notification area on every bar.
     fn draw_trays(&mut self) {
+        if !self.tops.is_empty() {
+            // The menu bar holds the tray and clock; the dock below just floats.
+            for p in self.panels.iter_mut() {
+                p.set_floating(true);
+            }
+            self.draw_tops(true);
+            for i in 0..self.panels.len() {
+                self.layout(i);
+            }
+            return;
+        }
+        for p in self.panels.iter_mut() {
+            p.set_floating(false);
+        }
         let (inline, overflow) = tray_partition();
         let ime = self.ime.clone();
         let Bars { comp, gfx, panels, .. } = self;
@@ -485,6 +557,199 @@ impl Bars {
         }
     }
 
+    /// What the menu bars show right now.
+    fn top_status(&self) -> menubar::Status {
+        let (inline, overflow) = tray_partition();
+        let st = unsafe { GetLocalTime() };
+        menubar::Status {
+            app: self.top_app.1.clone(),
+            ime: self.ime.clone(),
+            clock: crate::i18n::menubar_clock(st.wMonth, st.wDay, st.wDayOfWeek, st.wHour, st.wMinute),
+            tray: inline,
+            more: !overflow.is_empty(),
+            battery: battery_status(),
+            wifi: self.wifi,
+            update: self.update,
+            ai: self.ai,
+        }
+    }
+
+    /// Redraw the menu bars (only what changed, unless `force`), and tell apps where their tray
+    /// icons are (on the primary screen's bar).
+    fn draw_tops(&mut self, force: bool) {
+        if self.tops.is_empty() {
+            return;
+        }
+        // The Wi-Fi signal every few seconds.
+        if self.wifi_checked.map_or(true, |t| t.elapsed().as_secs() >= 5) {
+            self.wifi_checked = Some(std::time::Instant::now());
+            self.wifi = net::wifi_status();
+        }
+        let status = self.top_status();
+        let Bars { gfx, tops, .. } = self;
+        for t in tops.iter_mut() {
+            t.update(gfx, status.clone(), force);
+        }
+        if let Some(t) = self.tops.iter().find(|t| t.screen_rect().left == 0 && t.screen_rect().top == 0).or(self.tops.first()) {
+            let o = t.screen_rect();
+            let screen = |r: &D2D_RECT_F| RECT { left: o.left + r.left as i32, top: o.top + r.top as i32, right: o.left + r.right as i32, bottom: o.top + r.bottom as i32 };
+            let icons: Vec<(usize, RECT)> = t.slots.iter().filter_map(|(r, h)| if let menubar::TopHit::TrayIcon(i) = h { Some((*i, screen(r))) } else { None }).collect();
+            let fallback = t.slot_rect(menubar::TopHit::TrayMore).or_else(|| t.slot_rect(menubar::TopHit::Clock)).map(|r| screen(&r)).unwrap_or_default();
+            tray::set_rects(icons, fallback);
+        }
+    }
+
+    /// The app in front changed: name it in the menu bar (our own windows don't count; the
+    /// desktop is named as such).
+    fn update_top_app(&mut self) {
+        if self.tops.is_empty() {
+            return;
+        }
+        unsafe {
+            let fg = GetForegroundWindow();
+            if fg.0.is_null() {
+                return;
+            }
+            let mut pid = 0u32;
+            GetWindowThreadProcessId(fg, Some(&mut pid));
+            if pid == windows::Win32::System::Threading::GetCurrentProcessId() {
+                return;
+            }
+            let mut class = [0u16; 64];
+            let n = GetClassNameW(fg, &mut class) as usize;
+            let class = String::from_utf16_lossy(&class[..n]);
+            let app = if class == "Progman" || class == "WorkerW" || class == "Shell_TrayWnd" {
+                (fg, crate::i18n::tr("桌面").to_string())
+            } else {
+                let t = foreground_task(&self.tasks);
+                let key = app_key(t).unwrap_or_default();
+                (t, app_label(t, &key))
+            };
+            if app != self.top_app {
+                self.top_app = app;
+                self.draw_tops(false);
+            }
+        }
+    }
+
+    /// New AI usage numbers for the menu bar.
+    pub fn set_ai(&mut self, ai: Option<(f32, Option<f32>)>) {
+        if self.ai != ai {
+            self.ai = ai;
+            self.draw_tops(false);
+        }
+    }
+
+    /// A newer MyDock is out (or not): the dot on the menu bar's logo.
+    pub fn set_update(&mut self, available: bool) {
+        if self.update != available {
+            self.update = available;
+            self.draw_tops(true);
+        }
+    }
+
+    /// The menu of a menu bar item closed: drop its highlight.
+    pub fn top_menu_closed(&mut self) {
+        self.top_hover = None;
+        for t in &self.tops {
+            t.set_hover(None, false);
+        }
+    }
+
+    /// Mouse and shell messages for a menu bar.
+    fn handle_top(&mut self, k: usize, hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> BarResult {
+        use menubar::TopHit;
+        let (x, y) = ((lp.0 & 0xFFFF) as i16 as f32, ((lp.0 >> 16) & 0xFFFF) as i16 as f32);
+        unsafe {
+            match msg {
+                WM_MOUSEMOVE => {
+                    let t = &mut self.tops[k];
+                    if !t.tracking {
+                        let mut tme = TRACKMOUSEEVENT { cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32, dwFlags: TME_LEAVE, hwndTrack: hwnd, dwHoverTime: 0 };
+                        let _ = TrackMouseEvent(&mut tme);
+                        t.tracking = true;
+                    }
+                    let hit = t.hit(x, y);
+                    let hover = hit.map(|h| (hwnd, h));
+                    if hover != self.top_hover {
+                        self.top_hover = hover;
+                        t.set_hover(hit, false);
+                    }
+                    BarResult::Handled
+                }
+                WM_MOUSELEAVE => {
+                    let t = &mut self.tops[k];
+                    t.tracking = false;
+                    self.top_hover = None;
+                    t.set_hover(None, false);
+                    BarResult::Handled
+                }
+                WM_LBUTTONDOWN => {
+                    let t = &self.tops[k];
+                    let Some(hit) = t.hit(x, y) else { return BarResult::Handled };
+                    t.set_hover(Some(hit), true);
+                    if hit.is_menu() {
+                        // Menus open on press, like macOS.
+                        self.update_top_app();
+                        let t = &self.tops[k];
+                        return BarResult::TopMenu(hit, t.menu_anchor(hit), self.top_app.0, self.top_app.1.clone());
+                    }
+                    BarResult::Handled
+                }
+                WM_LBUTTONUP => {
+                    let t = &self.tops[k];
+                    let Some(hit) = t.hit(x, y) else { return BarResult::Handled };
+                    t.set_hover(Some(hit), false);
+                    let anchor = t.flyout_anchor(hit);
+                    match hit {
+                        TopHit::TrayIcon(idx) => tray::click(hwnd, idx, tray::Button::Left, anchor),
+                        TopHit::TrayMore => return BarResult::TrayOverflow(anchor, t.s),
+                        TopHit::Ime => {
+                            send_keys(&[VK_SHIFT]);
+                            if let Some(p) = self.panels.first() {
+                                SetTimer(p.hwnd, TIMER_IME, 120, None);
+                            }
+                        }
+                        TopHit::Battery => return BarResult::BatteryMenu(anchor),
+                        TopHit::Wifi => {
+                            self.wifi_checked = None;
+                            return BarResult::WifiMenu(anchor);
+                        }
+                        TopHit::Spotlight => return BarResult::Spotlight,
+                        TopHit::Ai => return BarResult::AiUsage(anchor, t.s),
+                        TopHit::Control => return BarResult::ControlCenter(anchor, t.s),
+                        TopHit::Clock => return BarResult::Calendar(anchor, t.s),
+                        _ => {}
+                    }
+                    BarResult::Handled
+                }
+                WM_RBUTTONUP => {
+                    let t = &self.tops[k];
+                    match t.hit(x, y) {
+                        Some(TopHit::TrayIcon(idx)) => {
+                            tray::click(hwnd, idx, tray::Button::Right, t.flyout_anchor(TopHit::TrayIcon(idx)));
+                            BarResult::Handled
+                        }
+                        Some(TopHit::Ime) => {
+                            send_keys(&[VK_LWIN, VK_SPACE]);
+                            if let Some(p) = self.panels.first() {
+                                SetTimer(p.hwnd, TIMER_IME, 400, None);
+                            }
+                            BarResult::Handled
+                        }
+                        Some(h) if h.is_menu() => BarResult::Handled,
+                        _ => BarResult::ShowMenu,
+                    }
+                }
+                WM_APPBAR => {
+                    self.on_appbar(hwnd, wp, lp);
+                    BarResult::Handled
+                }
+                _ => BarResult::Unhandled,
+            }
+        }
+    }
+
     /// Re-scan windows (keeping existing button order); update visuals only on change.
     pub fn refresh(&mut self, force: bool) {
         if !self.is_enabled() {
@@ -502,9 +767,12 @@ impl Bars {
         // Shell notifications fire constantly (title changes, flashing); only update when
         // something we actually show has changed.
         let iconic: Vec<bool> = list.iter().map(|&h| unsafe { IsIconic(h).as_bool() }).collect();
-        if !force && list == self.tasks && foreground == self.last_foreground && iconic == self.last_iconic && !self.bin_due() {
+        let badges: Vec<(Hit, u32)> = list.iter().filter_map(|&h| unread_count(h).map(|n| (Hit::Task(h), n))).collect();
+        if !force && list == self.tasks && foreground == self.last_foreground && iconic == self.last_iconic && !self.bin_due() && badges == self.badges {
             return;
         }
+        let badges_changed = badges != self.badges;
+        self.badges = badges;
         self.last_iconic = iconic;
         if list != self.tasks {
             self.note_quits(&list);
@@ -515,6 +783,7 @@ impl Bars {
         }
         let bin_changed = self.check_bin();
         self.last_foreground = foreground;
+        self.update_top_app();
 
         let dock = self.dock_hits();
         let extras = self.extra_hits();
@@ -527,11 +796,15 @@ impl Bars {
         let known: Vec<DockPin> = self.pins.iter().chain(self.recents.iter()).cloned().collect();
         for i in 0..self.panels.len() {
             if changed || force {
-                let Bars { comp, gfx, surfaces, start_surface, pin_surfaces, panels, .. } = self;
-                let mut surface_for = |hit: Hit| icon_surface(comp, gfx, surfaces, start_surface, pin_surfaces, &known, hit);
+                let Bars { comp, gfx, surfaces, start_surface, pin_surfaces, panels, icons, .. } = self;
+                let mut surface_for = |hit: Hit| icon_surface(comp, gfx, surfaces, start_surface, pin_surfaces, &known, icons, hit);
                 if let Err(e) = panels[i].set_items(comp, &hits, &mut surface_for) {
                     log!("set_items failed: {e}");
                 }
+            }
+            if changed || force || badges_changed {
+                let Bars { comp, gfx, panels, badges, .. } = self;
+                panels[i].set_badges(comp, gfx, badges);
             }
             self.layout(i);
         }
@@ -641,6 +914,17 @@ impl Bars {
                 let _ = KillTimer(hwnd, TIMER_GENIE);
             }
         }
+    }
+
+    /// Custom dock icons changed (app id -> image file): render the icons again.
+    pub fn set_icons(&mut self, icons: HashMap<String, String>) {
+        self.icons = icons;
+        self.surfaces.clear();
+        self.pin_surfaces.clear();
+        for p in self.panels.iter_mut() {
+            p.clear_items(&self.comp);
+        }
+        self.refresh(true);
     }
 
     /// Recently quit apps (from the config at start).
@@ -1005,6 +1289,38 @@ impl Bars {
         }
     }
 
+    /// The shell says a fullscreen app opened / closed on this bar's monitor. Trust a
+    /// "fullscreen" (exclusive-mode games may not fill the monitor geometrically); for
+    /// "closed", let our own check decide. Our own genie overlay can fill the screen for a
+    /// moment (a big window pouring into its icon): that is not a fullscreen app.
+    fn on_appbar(&mut self, hwnd: HWND, wp: WPARAM, lp: LPARAM) {
+        if wp.0 as u32 != ABN_FULLSCREENAPP {
+            return;
+        }
+        let genie = !self.genies.is_empty() || self.genie_last.is_some_and(|t| t.elapsed().as_millis() < 1000);
+        if lp.0 != 0 && !genie && !self.revealed {
+            // Both bars of that monitor go.
+            let mon = unsafe { windows::Win32::Graphics::Gdi::MonitorFromWindow(hwnd, windows::Win32::Graphics::Gdi::MONITOR_DEFAULTTONEAREST) };
+            for h in self.bar_windows() {
+                if unsafe { windows::Win32::Graphics::Gdi::MonitorFromWindow(h, windows::Win32::Graphics::Gdi::MONITOR_DEFAULTTONEAREST) } == mon {
+                    if !self.fullscreen_hidden.contains(&h) {
+                        self.fullscreen_hidden.push(h);
+                    }
+                    unsafe {
+                        let _ = ShowWindow(h, SW_HIDE);
+                    }
+                }
+            }
+        } else if lp.0 == 0 {
+            self.check_fullscreen();
+        }
+    }
+
+    /// Every bar window: the docks and the menu bars.
+    fn bar_windows(&self) -> Vec<HWND> {
+        self.panels.iter().map(|p| p.hwnd).chain(self.tops.iter().map(|t| t.hwnd)).collect()
+    }
+
     /// Hide the bar on a monitor whose foreground window fills it (fullscreen or borderless
     /// fullscreen game / video), show it again otherwise. Runs on foreground changes and once
     /// a second (a window can go fullscreen without a focus change). The shell's own
@@ -1022,18 +1338,18 @@ impl Bars {
                 return;
             }
             let full = fullscreen_monitor(fg);
-            for p in &self.panels {
-                let monitor = windows::Win32::Graphics::Gdi::MonitorFromWindow(p.hwnd, windows::Win32::Graphics::Gdi::MONITOR_DEFAULTTONEAREST);
+            for h in self.bar_windows() {
+                let monitor = windows::Win32::Graphics::Gdi::MonitorFromWindow(h, windows::Win32::Graphics::Gdi::MONITOR_DEFAULTTONEAREST);
                 let cover = full.is_some_and(|m| m == monitor);
-                let hidden = self.fullscreen_hidden.contains(&p.hwnd);
+                let hidden = self.fullscreen_hidden.contains(&h);
                 if cover && (!hidden || self.revealed) {
-                    let _ = ShowWindow(p.hwnd, SW_HIDE);
+                    let _ = ShowWindow(h, SW_HIDE);
                     if !hidden {
-                        self.fullscreen_hidden.push(p.hwnd);
+                        self.fullscreen_hidden.push(h);
                     }
                 } else if !cover && hidden {
-                    let _ = ShowWindow(p.hwnd, SW_SHOWNA);
-                    self.fullscreen_hidden.retain(|h| *h != p.hwnd);
+                    let _ = ShowWindow(h, SW_SHOWNA);
+                    self.fullscreen_hidden.retain(|x| *x != h);
                 }
             }
             self.revealed = false;
@@ -1042,6 +1358,9 @@ impl Bars {
 
     /// Handle a message for one of our bar windows.
     pub fn handle(&mut self, hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> BarResult {
+        if let Some(k) = self.tops.iter().position(|t| t.hwnd == hwnd) {
+            return self.handle_top(k, hwnd, msg, wp, lp);
+        }
         let Some(i) = self.panels.iter().position(|p| p.hwnd == hwnd) else {
             return BarResult::Unhandled;
         };
@@ -1300,6 +1619,7 @@ impl Bars {
                     // Cheap fallback for input-method changes we don't get events for.
                     self.update_ime();
                     self.check_fullscreen();
+                    self.draw_tops(false);
                     if self.bin_due() {
                         self.refresh(false);
                     }
@@ -1346,24 +1666,7 @@ impl Bars {
                     BarResult::Handled
                 }
                 WM_APPBAR => {
-                    if wp.0 as u32 == ABN_FULLSCREENAPP {
-                        // The shell says a fullscreen app opened/closed on this monitor. Trust a
-                        // "fullscreen" (exclusive-mode games may not fill the monitor
-                        // geometrically); for "closed", let our own check decide.
-                        // Our own genie overlay can fill the screen for a moment (a big window
-                        // pouring into its icon): that is not a fullscreen app.
-                        let genie = !self.genies.is_empty() || self.genie_last.is_some_and(|t| t.elapsed().as_millis() < 1000);
-                        if lp.0 != 0 && genie {
-                            // Ignored.
-                        } else if lp.0 != 0 && !self.revealed {
-                            if !self.fullscreen_hidden.contains(&hwnd) {
-                                self.fullscreen_hidden.push(hwnd);
-                            }
-                            let _ = ShowWindow(hwnd, SW_HIDE);
-                        } else if lp.0 == 0 {
-                            self.check_fullscreen();
-                        }
-                    }
+                    self.on_appbar(hwnd, wp, lp);
                     BarResult::Handled
                 }
                 m if m == self.shell_msg && m != 0 => {
@@ -1398,8 +1701,34 @@ fn icon_surface(
     start_surface: &mut Option<CompositionDrawingSurface>,
     pin_surfaces: &mut HashMap<u64, Option<CompositionDrawingSurface>>,
     pins: &[DockPin],
+    icons: &HashMap<String, String>,
     hit: Hit,
 ) -> Option<CompositionDrawingSurface> {
+    // A custom icon the user picked for the app.
+    let custom = match hit {
+        Hit::Task(h) => jumplist::app_id(h).and_then(|id| icons.get(&id.to_lowercase()).cloned()).map(|p| (h.0 as isize as u64, p, true)),
+        Hit::Pin(k) | Hit::Recent(k) => pins.iter().find(|p| pin_key(&p.id) == k).and_then(|p| icons.get(&p.id.to_lowercase()).cloned()).map(|p| (k, p, false)),
+        _ => None,
+    };
+    if let Some((key, path, task)) = custom {
+        let render = || -> Option<CompositionDrawingSurface> {
+            let surface = comp.surface(ICON_PX, ICON_PX).ok()?;
+            comp::draw(&surface, |dc| unsafe {
+                if let Some(bmp) = gfx.file_image(dc, std::path::Path::new(&path)) {
+                    let size = bmp.GetSize();
+                    let m = ICON_PX * 0.04;
+                    let room = ICON_PX - 2.0 * m;
+                    let k = (room / size.width.max(1.0)).min(room / size.height.max(1.0));
+                    let (w, h) = (size.width * k, size.height * k);
+                    let r = D2D_RECT_F { left: (ICON_PX - w) / 2.0, top: (ICON_PX - h) / 2.0, right: (ICON_PX + w) / 2.0, bottom: (ICON_PX + h) / 2.0 };
+                    dc.DrawBitmap(&bmp, Some(&r), 1.0, D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC, None, None);
+                }
+            })
+            .ok()?;
+            Some(surface)
+        };
+        return if task { surfaces.entry(key as isize).or_insert_with(render).clone() } else { pin_surfaces.entry(key).or_insert_with(render).clone() };
+    }
     match hit {
         Hit::Downloads | Hit::Trash(_) => {
             // Shell icons, cached among the pins' under fixed keys (the Trash full / empty).
@@ -1573,7 +1902,7 @@ fn foreground_task(tasks: &[HWND]) -> HWND {
 /// Dock" / "Remove from Dock", "Show in Explorer", "关闭窗口" and closing all of the app's windows. Shift+right-click on a window gives the window
 /// menu (restore / minimize / maximize), as on Windows. WM_SYSCOMMAND is used because it also
 /// reaches windows of elevated apps. `task` is None for a kept app that is not running.
-pub fn task_menu(owner: HWND, task: Option<HWND>, pin: &DockPin, pinned: bool) -> MenuChoice {
+pub fn task_menu(owner: HWND, task: Option<HWND>, pin: &DockPin, pinned: bool, custom_icon: bool) -> MenuChoice {
     if let Some(t) = task {
         if unsafe { GetKeyState(VK_SHIFT.0 as i32) } < 0 {
             window_menu(owner, t);
@@ -1585,6 +1914,8 @@ pub fn task_menu(owner: HWND, task: Option<HWND>, pin: &DockPin, pinned: bool) -
     const KEEP: usize = 3;
     const SHOW: usize = 4;
     const CLOSE_ALL: usize = 5;
+    const CHANGE_ICON: usize = 6;
+    const RESET_ICON: usize = 7;
     const ENTRY_BASE: usize = 100;
     let app_id = task.and_then(jumplist::app_id).or_else(|| (!pin.id.is_empty()).then(|| pin.id.clone()));
     let sections = app_id.as_deref().map(jumplist::load).unwrap_or_default();
@@ -1661,6 +1992,12 @@ pub fn task_menu(owner: HWND, task: Option<HWND>, pin: &DockPin, pinned: bool) -
         if file.is_some() {
             let _ = AppendMenuW(menu, MF_STRING, SHOW, &crate::i18n::h("在资源管理器中显示"));
         }
+        if app_id.is_some() {
+            let _ = AppendMenuW(menu, MF_STRING, CHANGE_ICON, &crate::i18n::h("更换图标…"));
+            if custom_icon {
+                let _ = AppendMenuW(menu, MF_STRING, RESET_ICON, &crate::i18n::h("恢复默认图标"));
+            }
+        }
         if task.is_some() {
             let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
             let _ = AppendMenuW(menu, MF_STRING, CLOSE, &crate::i18n::h("关闭窗口"));
@@ -1702,6 +2039,8 @@ pub fn task_menu(owner: HWND, task: Option<HWND>, pin: &DockPin, pinned: bool) -
                     let _ = PostMessageW(h, WM_SYSCOMMAND, WPARAM(SC_CLOSE as usize), LPARAM(0));
                 }
             }
+            CHANGE_ICON => choice = MenuChoice::ChangeIcon(app_id.clone().unwrap_or_default()),
+            RESET_ICON => choice = MenuChoice::ResetIcon(app_id.clone().unwrap_or_default()),
             KEEP => choice = if pinned { MenuChoice::Remove } else { MenuChoice::Keep },
             c if c >= ENTRY_BASE => {
                 if let Some(t) = targets.get(c - ENTRY_BASE) {
@@ -1854,6 +2193,67 @@ pub fn launch_target(target: &str) {
     }
 }
 
+/// An unread count in a window's title: "(3) Discord", "[12] Inbox – Mail"…
+fn unread_count(hwnd: HWND) -> Option<u32> {
+    let mut buf = [0u16; 128];
+    let n = unsafe { GetWindowTextW(hwnd, &mut buf) } as usize;
+    parse_unread(&String::from_utf16_lossy(&buf[..n]))
+}
+
+fn parse_unread(title: &str) -> Option<u32> {
+    let t = title.trim_start();
+    let close = match t.chars().next()? {
+        '(' => ')',
+        '[' => ']',
+        _ => return None,
+    };
+    let end = t.find(close)?;
+    let digits = t[1..end].trim().trim_end_matches('+');
+    if digits.is_empty() || digits.len() > 5 || !digits.chars().all(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    digits.parse().ok().filter(|&n| n > 0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_unread;
+
+    #[test]
+    fn unread() {
+        assert_eq!(parse_unread("(3) Discord"), Some(3));
+        assert_eq!(parse_unread("[12] Inbox"), Some(12));
+        assert_eq!(parse_unread("(99+) Gmail"), Some(99));
+        assert_eq!(parse_unread("(0) Chat"), None);
+        assert_eq!(parse_unread("(beta) App"), None);
+        assert_eq!(parse_unread("Notepad"), None);
+    }
+}
+
+/// Windows' quick settings (Win+A).
+pub fn open_quick_settings() {
+    send_keys(&[VK_LWIN, VIRTUAL_KEY(b'A' as u16)]);
+}
+
+/// Windows' notification center (Win+N).
+pub fn open_notification_center() {
+    send_keys(&[VK_LWIN, VIRTUAL_KEY(b'N' as u16)]);
+}
+
+/// Battery charge and whether it is charging; None without a battery (desktops).
+fn battery_status() -> Option<(u8, bool)> {
+    use windows::Win32::System::Power::{GetSystemPowerStatus, SYSTEM_POWER_STATUS};
+    let mut st = SYSTEM_POWER_STATUS::default();
+    unsafe {
+        GetSystemPowerStatus(&mut st).ok()?;
+    }
+    // 128 = no system battery, 255 = unknown.
+    if st.BatteryFlag & 128 != 0 || st.BatteryFlag == 255 || st.BatteryLifePercent > 100 {
+        return None;
+    }
+    Some((st.BatteryLifePercent, st.ACLineStatus == 1 && st.BatteryLifePercent < 100))
+}
+
 /// The monitor `hwnd` completely fills (a fullscreen / borderless game or video), if any.
 /// The desktop and minimized windows don't count.
 pub fn fullscreen_monitor(hwnd: HWND) -> Option<windows::Win32::Graphics::Gdi::HMONITOR> {
@@ -1921,8 +2321,8 @@ impl Bars {
     }
 
     pub fn icon_for(&mut self, hwnd: HWND) -> Option<CompositionDrawingSurface> {
-        let Bars { comp, gfx, surfaces, start_surface, pin_surfaces, pins, .. } = self;
-        icon_surface(comp, gfx, surfaces, start_surface, pin_surfaces, pins, Hit::Task(hwnd))
+        let Bars { comp, gfx, surfaces, start_surface, pin_surfaces, pins, icons, .. } = self;
+        icon_surface(comp, gfx, surfaces, start_surface, pin_surfaces, pins, icons, Hit::Task(hwnd))
     }
 }
 

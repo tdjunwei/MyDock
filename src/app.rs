@@ -63,6 +63,17 @@ const ID_EXIT: usize = 99;
 const ID_AUTOHIDE: usize = 93;
 const ID_SWITCHER: usize = 94;
 const ID_SPOTLIGHT: usize = 95;
+const ID_MENUBAR: usize = 96;
+const ID_UPDATE: usize = 97;
+/// Logo menu (menu bar).
+const ID_LOGO_ABOUT: usize = 180;
+const ID_LOGO_SETTINGS: usize = 181;
+const ID_LOGO_STORE: usize = 182;
+const ID_LOGO_LOCK: usize = 183;
+const ID_LOGO_SLEEP: usize = 184;
+const ID_LOGO_RESTART: usize = 185;
+const ID_LOGO_SHUTDOWN: usize = 186;
+const ID_LOGO_SIGNOUT: usize = 187;
 const ID_STYLE_BASE: usize = 10;
 const ID_TRANSPARENCY_BASE: usize = 30;
 
@@ -81,6 +92,19 @@ const WM_START_PIN: u32 = WM_APP + 35;
 const WM_SWITCH: u32 = WM_APP + 37;
 /// From the keyboard hook: Alt+Space.
 const WM_SPOTLIGHT: u32 = WM_APP + 38;
+/// An update check finished (wParam 1 = asked for in the menu: always answer).
+const WM_UPDATE: u32 = WM_APP + 43;
+/// The update was downloaded and swapped in (wParam 1) or failed (0).
+const WM_UPDATE_READY: u32 = WM_APP + 44;
+/// New AI usage numbers (from the log watcher).
+const WM_AI: u32 = WM_APP + 45;
+thread_local! {
+    /// Claude Code / Codex usage from their local logs (for the menu bar).
+    static AI: std::cell::RefCell<Option<crate::aiusage::AiUsage>> = const { std::cell::RefCell::new(None) };
+}
+/// The last update check: Some(release) or None (could not reach GitHub).
+static UPDATE: std::sync::Mutex<Option<Option<crate::update::Release>>> = std::sync::Mutex::new(None);
+static UPDATE_ERROR: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
 /// macOS-style Alt+Tab / Alt+Space are on (read by the keyboard hook thread).
 static SWITCHER_ON: AtomicBool = AtomicBool::new(true);
 static SPOTLIGHT_ON: AtomicBool = AtomicBool::new(true);
@@ -128,6 +152,9 @@ enum ActivePopup {
     Overflow(Overflow),
     Library(crate::walllib::WallLib),
     Spotlight(crate::spotlight::Spotlight),
+    Calendar(crate::calendar::Calendar),
+    Control(crate::control::ControlCenter),
+    Ai(crate::aiusage::panel::AiPanel),
 }
 
 impl ActivePopup {
@@ -137,6 +164,9 @@ impl ActivePopup {
             ActivePopup::Overflow(o) => &o.popup,
             ActivePopup::Library(l) => &l.popup,
             ActivePopup::Spotlight(s) => &s.popup,
+            ActivePopup::Calendar(c) => &c.popup,
+            ActivePopup::Control(c) => &c.popup,
+            ActivePopup::Ai(p) => &p.popup,
         }
     }
 
@@ -185,6 +215,7 @@ impl App {
         }
         self.bars.set_pins(self.cfg.bar.pinned.clone());
         self.bars.set_recents(self.cfg.bar.recent.clone());
+        self.bars.set_icons(self.cfg.bar.icons.clone().into_iter().collect());
         if let Err(e) = self.bars.enable(bar::Settings::from(&self.cfg.bar)) {
             log!("bar failed: {e}");
             self.disable_bar();
@@ -294,6 +325,23 @@ impl App {
         if self.switcher.as_ref().is_some_and(|s| s.is_empty()) {
             self.switcher = None;
         }
+    }
+
+    /// Give an app a custom dock icon (an image file), or its own back.
+    fn set_custom_icon(&mut self, id: &str, path: Option<String>) {
+        if id.is_empty() {
+            return;
+        }
+        match path {
+            Some(p) => {
+                self.cfg.bar.icons.insert(id.to_lowercase(), p);
+            }
+            None => {
+                self.cfg.bar.icons.remove(&id.to_lowercase());
+            }
+        }
+        self.cfg.save();
+        self.bars.set_icons(self.cfg.bar.icons.clone().into_iter().collect());
     }
 
     /// Keep an app in the dock, or remove it.
@@ -417,9 +465,22 @@ impl App {
         }
         let (monitor, scale) = primary_monitor();
         let look = bar::Settings::from(&self.cfg.bar).look();
+        crate::island::NOTCH.store(self.notch(), Ordering::Relaxed);
         match Island::new(&self.comp, self.hinstance, monitor, scale, look, self.analyzer.latest.clone(), self.cfg.island.notifications) {
             Ok(i) => self.island = Some(i),
             Err(e) => log!("island failed: {e}"),
+        }
+    }
+
+    /// The island sits in the menu bar (when the bar and its menu bar are on).
+    fn notch(&self) -> bool {
+        self.cfg.bar.enabled && self.cfg.bar.menubar
+    }
+
+    /// The menu bar came or went: rebuild the island at its new height.
+    fn refit_island(&mut self) {
+        if self.island.is_some() && crate::island::NOTCH.load(Ordering::Relaxed) != self.notch() {
+            self.set_island(true);
         }
     }
 
@@ -474,15 +535,59 @@ pub fn bar_event(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT
             Some(LRESULT(0))
         }
         BarResult::ItemMenu(task, pin, pinned) => {
-            match crate::bar::task_menu(hwnd, task, &pin, pinned) {
+            let custom = with_app(|a| a.cfg.bar.icons.contains_key(&pin.id.to_lowercase())).unwrap_or(false);
+            match crate::bar::task_menu(hwnd, task, &pin, pinned, custom) {
                 bar::MenuChoice::Keep => with_app(|a| a.dock_pin(pin, true)),
                 bar::MenuChoice::Remove => with_app(|a| a.dock_pin(pin, false)),
+                bar::MenuChoice::ChangeIcon(id) => {
+                    if let Some(path) = pick_icon(hwnd) {
+                        with_app(|a| a.set_custom_icon(&id, Some(path.to_string_lossy().into_owned())));
+                    }
+                    None
+                }
+                bar::MenuChoice::ResetIcon(id) => with_app(|a| a.set_custom_icon(&id, None)),
                 bar::MenuChoice::Nothing => None,
             };
             Some(LRESULT(0))
         }
         BarResult::DownloadsMenu => {
             bar::stacks::downloads_menu(hwnd);
+            Some(LRESULT(0))
+        }
+        BarResult::TopMenu(hit, anchor, target, name) => {
+            match hit {
+                bar::menubar::TopHit::Logo => logo_menu(hwnd, anchor),
+                bar::menubar::TopHit::App => bar::menubar::run_menu(hwnd, None, anchor, target, &name),
+                bar::menubar::TopHit::Menu(k) => bar::menubar::run_menu(hwnd, Some(k), anchor, target, &name),
+                _ => {}
+            }
+            with_app(|a| a.bars.top_menu_closed());
+            Some(LRESULT(0))
+        }
+        BarResult::Spotlight => {
+            open_spotlight();
+            Some(LRESULT(0))
+        }
+        BarResult::WifiMenu(anchor) => {
+            bar::net::wifi_menu(hwnd, anchor);
+            with_app(|a| a.bars.top_menu_closed());
+            Some(LRESULT(0))
+        }
+        BarResult::BatteryMenu(anchor) => {
+            bar::net::battery_menu(hwnd, anchor);
+            with_app(|a| a.bars.top_menu_closed());
+            Some(LRESULT(0))
+        }
+        BarResult::Calendar(anchor, scale) => {
+            open_calendar(anchor, scale);
+            Some(LRESULT(0))
+        }
+        BarResult::ControlCenter(anchor, scale) => {
+            open_control(anchor, scale);
+            Some(LRESULT(0))
+        }
+        BarResult::AiUsage(anchor, scale) => {
+            open_ai(anchor, scale);
             Some(LRESULT(0))
         }
         BarResult::TrashMenu => {
@@ -612,6 +717,14 @@ pub fn run() -> Result<()> {
 
         // On its own thread: a busy UI thread would get the hook removed by Windows.
         HOST_FOR_HOOKS.store(hwnd.0 as isize, Ordering::Relaxed);
+        schedule_update_checks(hwnd);
+        {
+            let host = hwnd.0 as isize;
+            let watcher = crate::aiusage::AiUsage::start(move || {
+                let _ = PostMessageW(HWND(host as *mut _), WM_AI, WPARAM(0), LPARAM(0));
+            });
+            AI.with(|a| *a.borrow_mut() = Some(watcher));
+        }
         let keys = crate::util::HookThread::start(WH_KEYBOARD_LL, Some(keyboard_hook));
 
         let mut msg = MSG::default();
@@ -823,6 +936,33 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             SetTimer(hwnd, TIMER_REBUILD, 500, None);
             LRESULT(0)
         }
+        WM_UPDATE => {
+            on_update_checked(hwnd, wp.0 == 1);
+            LRESULT(0)
+        }
+        WM_AI => {
+            if let Some(summary) = AI.with(|a| a.borrow().as_ref().map(|w| w.latest())) {
+                with_app(|a| {
+                    a.bars.set_ai(summary.present.then(|| (summary.rate5, summary.tightest())));
+                    if let Some(ActivePopup::Ai(p)) = &mut a.popup {
+                        p.set_summary(summary.clone());
+                        p.draw(&a.gfx);
+                    }
+                });
+            }
+            LRESULT(0)
+        }
+        WM_UPDATE_READY => {
+            if wp.0 == 1 && crate::update::relaunch() {
+                // The new exe waits for us to exit, then takes over.
+                let _ = DestroyWindow(hwnd);
+            } else {
+                let err = UPDATE_ERROR.lock().map(|e| e.clone()).unwrap_or_default();
+                let t = crate::util::wide(crate::i18n::fill(crate::i18n::tr("更新失败：{}"), &[&err]));
+                MessageBoxW(hwnd, PCWSTR(t.as_ptr()), w!("MyDock"), MB_OK | MB_ICONWARNING);
+            }
+            LRESULT(0)
+        }
         WM_DESTROY => {
             remove_tray(hwnd);
             if let Some(mut app) = APP.with(|c| c.try_borrow_mut().ok().and_then(|mut g| g.take())) {
@@ -953,7 +1093,8 @@ fn show_menu(hwnd: HWND) {
             let _ = AppendMenuW(menu, MF_POPUP, tsub.0 as usize, &crate::i18n::h("玻璃透明度"));
         }
         let _ = AppendMenuW(menu, checked(magnify), ID_MAGNIFY, &crate::i18n::h("图标悬停放大"));
-        let (autohide, switcher, spotlight) = with_app(|a| (a.cfg.bar.autohide, a.cfg.bar.app_switcher, a.cfg.bar.spotlight)).unwrap_or((false, true, true));
+        let (autohide, switcher, spotlight, menubar) = with_app(|a| (a.cfg.bar.autohide, a.cfg.bar.app_switcher, a.cfg.bar.spotlight, a.cfg.bar.menubar)).unwrap_or((false, true, true, true));
+        let _ = AppendMenuW(menu, checked(menubar), ID_MENUBAR, &crate::i18n::h("顶部菜单栏"));
         let _ = AppendMenuW(menu, checked(autohide), ID_AUTOHIDE, &crate::i18n::h("自动隐藏程序坞"));
         let _ = AppendMenuW(menu, checked(switcher), ID_SWITCHER, &crate::i18n::h("macOS 式 Alt+Tab"));
         let _ = AppendMenuW(menu, checked(spotlight), ID_SPOTLIGHT, &crate::i18n::h("Spotlight 搜索（Alt+空格）"));
@@ -984,6 +1125,8 @@ fn show_menu(hwnd: HWND) {
         let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
         let _ = AppendMenuW(menu, checked(crate::autostart::is_enabled()), ID_AUTOSTART, &crate::i18n::h("开机自动启动"));
         let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
+        let update = crate::util::wide(update_label());
+        let _ = AppendMenuW(menu, MF_STRING, ID_UPDATE, PCWSTR(update.as_ptr()));
         let _ = AppendMenuW(menu, MF_STRING, ID_EXIT, &crate::i18n::h("退出 MyDock"));
 
         let mut pt = POINT::default();
@@ -1080,7 +1223,7 @@ fn settings_state() -> Option<String> {
         serde_json::json!({
             "version": env!("CARGO_PKG_VERSION"),
             "ids": {
-                "bar_toggle": ID_BAR_TOGGLE, "magnify": ID_MAGNIFY, "autohide": ID_AUTOHIDE, "switcher": ID_SWITCHER, "spotlight": ID_SPOTLIGHT, "island": ID_ISLAND, "notifications": ID_NOTIFICATIONS,
+                "bar_toggle": ID_BAR_TOGGLE, "magnify": ID_MAGNIFY, "autohide": ID_AUTOHIDE, "menubar": ID_MENUBAR, "switcher": ID_SWITCHER, "spotlight": ID_SPOTLIGHT, "island": ID_ISLAND, "notifications": ID_NOTIFICATIONS,
                 "dnd": ID_DND_SETTINGS, "music": ID_MUSIC_SHOW_HIDE, "pick": ID_PICK, "library": ID_WE_LIBRARY,
                 "secondary": ID_SECONDARY_ANIM, "clear": ID_CLEAR, "boxes": ID_DESK_BOXES, "viz": ID_VIZ,
                 "autostart": ID_AUTOSTART, "exit": ID_EXIT, "taskmgr": ID_TASKMGR, "taskbar_settings": ID_TASKBAR_SETTINGS,
@@ -1088,7 +1231,7 @@ fn settings_state() -> Option<String> {
                 "widget_base": ID_WIDGET_BASE, "desk_screen_base": ID_DESK_SCREEN_BASE,
             },
             "bar": {
-                "enabled": a.cfg.bar.enabled, "magnify": a.cfg.bar.magnify, "autohide": a.cfg.bar.autohide,
+                "enabled": a.cfg.bar.enabled, "magnify": a.cfg.bar.magnify, "autohide": a.cfg.bar.autohide, "menubar": a.cfg.bar.menubar,
                 "switcher": a.cfg.bar.app_switcher, "spotlight": a.cfg.bar.spotlight,
                 "styles": styles, "style": style,
                 "levels": TRANSPARENCY_LEVELS.iter().map(|(_, l)| crate::i18n::tr(l)).collect::<Vec<_>>(), "transparency": transparency,
@@ -1197,6 +1340,7 @@ fn handle_command(hwnd: HWND, cmd: usize) {
                 } else {
                     a.disable_bar();
                 }
+                a.refit_island();
             });
         }
         ID_MAGNIFY => {
@@ -1211,6 +1355,15 @@ fn handle_command(hwnd: HWND, cmd: usize) {
                 a.cfg.bar.autohide = !a.cfg.bar.autohide;
                 a.cfg.save();
                 a.bars.update_settings(bar::Settings::from(&a.cfg.bar));
+            });
+        }
+        ID_UPDATE => check_update(hwnd, true),
+        ID_MENUBAR => {
+            with_app(|a| {
+                a.cfg.bar.menubar = !a.cfg.bar.menubar;
+                a.cfg.save();
+                a.bars.update_settings(bar::Settings::from(&a.cfg.bar));
+                a.refit_island();
             });
         }
         ID_SWITCHER => {
@@ -1319,6 +1472,32 @@ fn handle_command(hwnd: HWND, cmd: usize) {
     }
 }
 
+/// Pick an image for a dock icon.
+fn pick_icon(owner: HWND) -> Option<PathBuf> {
+    use crate::i18n::tr;
+    const IMAGES: &str = "*.png;*.ico;*.jpg;*.jpeg;*.bmp;*.gif;*.webp;*.tif;*.tiff";
+    let filter: Vec<u16> = format!("{}\0{IMAGES}\0{}\0*.*\0\0", tr("图片"), tr("所有文件")).encode_utf16().collect();
+    let title = crate::i18n::h("选择图标图片");
+    let mut buf = vec![0u16; 4096];
+    let mut ofn = OPENFILENAMEW {
+        lStructSize: std::mem::size_of::<OPENFILENAMEW>() as u32,
+        hwndOwner: owner,
+        lpstrFilter: PCWSTR(filter.as_ptr()),
+        lpstrFile: PWSTR(buf.as_mut_ptr()),
+        nMaxFile: buf.len() as u32,
+        lpstrTitle: PCWSTR(title.as_ptr()),
+        Flags: OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_EXPLORER | OFN_NOCHANGEDIR,
+        ..Default::default()
+    };
+    unsafe {
+        if !GetOpenFileNameW(&mut ofn).as_bool() {
+            return None;
+        }
+    }
+    let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+    Some(PathBuf::from(OsString::from_wide(&buf[..len])))
+}
+
 fn pick_image(owner: HWND) -> Option<PathBuf> {
     // Filter is a sequence of null-separated pairs, terminated by a double null.
     use crate::i18n::tr;
@@ -1375,6 +1554,149 @@ fn open_start_menu(bar: RECT, scale: f32) {
 }
 
 /// Spotlight (Alt+Space): open it on the primary monitor, or close it if it is open.
+/// The logo menu at the far left of the menu bar: about this PC, settings, the Store, power,
+/// then MyDock's own settings and quit.
+fn logo_menu(owner: HWND, anchor: POINT) {
+    let cmd = unsafe {
+        let Ok(menu) = CreatePopupMenu() else { return };
+        let item = |id: usize, label: &'static str| {
+            let _ = AppendMenuW(menu, MF_STRING, id, &crate::i18n::h(label));
+        };
+        let sep = || {
+            let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
+        };
+        item(ID_LOGO_ABOUT, "关于本机");
+        sep();
+        item(ID_LOGO_SETTINGS, "系统设置…");
+        item(ID_LOGO_STORE, "Microsoft Store…");
+        sep();
+        item(ID_TASKMGR, "强制退出…");
+        sep();
+        item(ID_LOGO_SLEEP, "睡眠");
+        item(ID_LOGO_RESTART, "重新启动…");
+        item(ID_LOGO_SHUTDOWN, "关机…");
+        sep();
+        item(ID_LOGO_LOCK, "锁定屏幕");
+        item(ID_LOGO_SIGNOUT, "退出登录");
+        sep();
+        item(ID_SETTINGS, "MyDock 设置…");
+        let update = crate::util::wide(update_label());
+        let _ = AppendMenuW(menu, MF_STRING, ID_UPDATE, PCWSTR(update.as_ptr()));
+        item(ID_EXIT, "退出 MyDock");
+        let _ = SetForegroundWindow(owner);
+        let cmd = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_TOPALIGN | TPM_LEFTALIGN, anchor.x, anchor.y, 0, owner, None);
+        let _ = PostMessageW(owner, WM_NULL, WPARAM(0), LPARAM(0));
+        let _ = DestroyMenu(menu);
+        cmd.0 as usize
+    };
+    let run = |args: &[&str]| {
+        let _ = std::process::Command::new("shutdown.exe").args(args).spawn();
+    };
+    unsafe {
+        match cmd {
+            0 => {}
+            ID_LOGO_ABOUT => bar::launch_target("ms-settings:about"),
+            ID_LOGO_SETTINGS => bar::launch_target("ms-settings:"),
+            ID_LOGO_STORE => bar::launch_target("ms-windows-store:"),
+            ID_LOGO_LOCK => {
+                let _ = windows::Win32::System::Shutdown::LockWorkStation();
+            }
+            ID_LOGO_SLEEP => {
+                let _ = windows::Win32::System::Power::SetSuspendState(false, false, false);
+            }
+            ID_LOGO_SIGNOUT => run(&["/l"]),
+            ID_LOGO_RESTART => run(&["/r", "/t", "0"]),
+            ID_LOGO_SHUTDOWN => run(&["/s", "/t", "0"]),
+            c => handle_command(HOST.with(|h| h.get()), c),
+        }
+    }
+}
+
+/// "Check for Updates…", or "Update Available (v…)…" once one is known.
+fn update_label() -> String {
+    match UPDATE.lock().ok().and_then(|u| u.clone()).flatten() {
+        Some(r) if crate::update::is_newer(&r.tag) => crate::i18n::fill(crate::i18n::tr("更新可用（{}）…"), &[&r.tag]),
+        _ => crate::i18n::tr("检查 MyDock 更新…").to_string(),
+    }
+}
+
+/// Ask GitHub for the latest release in the background; the answer comes as WM_UPDATE.
+fn check_update(host: HWND, asked: bool) {
+    let host = host.0 as isize;
+    std::thread::spawn(move || {
+        let r = crate::update::latest();
+        if let Ok(mut u) = UPDATE.lock() {
+            *u = Some(r);
+        }
+        unsafe {
+            let _ = PostMessageW(HWND(host as *mut _), WM_UPDATE, WPARAM(asked as usize), LPARAM(0));
+        }
+    });
+}
+
+/// Check at start (after a while) and every 6 hours.
+fn schedule_update_checks(host: HWND) {
+    let host = host.0 as isize;
+    std::thread::spawn(move || loop {
+        std::thread::sleep(std::time::Duration::from_secs(30));
+        check_update(HWND(host as *mut _), false);
+        std::thread::sleep(std::time::Duration::from_secs(6 * 3600 - 30));
+    });
+}
+
+/// An update check finished: show the dot, and when asked, offer to install.
+fn on_update_checked(host: HWND, asked: bool) {
+    use crate::i18n::{fill, tr};
+    let latest = UPDATE.lock().ok().and_then(|u| u.clone()).flatten();
+    let newer = latest.as_ref().filter(|r| crate::update::is_newer(&r.tag)).cloned();
+    with_app(|a| a.bars.set_update(newer.is_some()));
+    if !asked {
+        return;
+    }
+    let current = env!("CARGO_PKG_VERSION");
+    let msg = |text: String, flags: MESSAGEBOX_STYLE| unsafe {
+        let t = crate::util::wide(text);
+        MessageBoxW(host, PCWSTR(t.as_ptr()), w!("MyDock"), flags)
+    };
+    match (latest, newer) {
+        (None, _) => {
+            msg(tr("无法连接 GitHub 检查更新。").to_string(), MB_OK | MB_ICONWARNING);
+        }
+        (Some(_), None) => {
+            msg(fill(tr("MyDock 已是最新版本（{}）。"), &[&current]), MB_OK | MB_ICONINFORMATION);
+        }
+        (Some(_), Some(r)) => {
+            if r.exe.is_none() || r.sha256.is_none() {
+                if msg(fill(tr("MyDock {} 已发布（当前 {}）。要打开下载页面吗？"), &[&r.tag, &current]), MB_YESNO | MB_ICONINFORMATION) == IDYES {
+                    bar::launch_target(&r.page);
+                }
+                return;
+            }
+            let text = format!("{}\n\n{}\n{}", fill(tr("MyDock {} 已发布（当前 {}）。"), &[&r.tag, &current]), tr("现在下载并更新吗？更新后 MyDock 会自动重新启动。"), tr("选「否」打开发布页面。"));
+            let answer = msg(text, MB_YESNOCANCEL | MB_ICONINFORMATION);
+            if answer == IDYES {
+                let host = host.0 as isize;
+                std::thread::spawn(move || {
+                    let ok = match crate::update::install(&r) {
+                        Ok(()) => true,
+                        Err(e) => {
+                            if let Ok(mut err) = UPDATE_ERROR.lock() {
+                                *err = e;
+                            }
+                            false
+                        }
+                    };
+                    unsafe {
+                        let _ = PostMessageW(HWND(host as *mut _), WM_UPDATE_READY, WPARAM(ok as usize), LPARAM(0));
+                    }
+                });
+            } else if answer == IDNO {
+                bar::launch_target(&r.page);
+            }
+        }
+    }
+}
+
 fn open_spotlight() {
     with_app(|a| {
         if matches!(a.popup, Some(ActivePopup::Spotlight(_))) {
@@ -1458,6 +1780,69 @@ fn open_wallpaper_library() {
     });
 }
 
+/// The menu bar clock's calendar (a second click closes it).
+fn open_calendar(anchor: POINT, scale: f32) {
+    with_app(|a| {
+        if matches!(a.popup, Some(ActivePopup::Calendar(_))) {
+            a.popup = None;
+            return;
+        }
+        a.popup = None;
+        let rect = crate::calendar::rect_for(anchor, scale);
+        match Popup::new(&a.comp, a.hinstance, rect, scale, a.bars.look(), 14.0) {
+            Ok(popup) => {
+                let c = crate::calendar::Calendar::new(popup);
+                c.draw(&a.gfx);
+                a.popup = Some(ActivePopup::Calendar(c));
+            }
+            Err(e) => log!("calendar failed: {e}"),
+        }
+    });
+}
+
+/// The AI usage flyout below the menu bar (a second click closes it).
+fn open_ai(anchor: POINT, scale: f32) {
+    let summary = AI.with(|a| a.borrow().as_ref().map(|w| w.latest())).unwrap_or_default();
+    with_app(|a| {
+        if matches!(a.popup, Some(ActivePopup::Ai(_))) {
+            a.popup = None;
+            return;
+        }
+        a.popup = None;
+        let rect = crate::aiusage::panel::rect_for(anchor, scale, &summary);
+        match Popup::new(&a.comp, a.hinstance, rect, scale, a.bars.look(), 16.0) {
+            Ok(popup) => {
+                let p = crate::aiusage::panel::AiPanel::new(popup, summary);
+                p.draw(&a.gfx);
+                a.popup = Some(ActivePopup::Ai(p));
+            }
+            Err(e) => log!("ai usage failed: {e}"),
+        }
+    });
+}
+
+/// Control Center below the menu bar (a second click closes it).
+fn open_control(anchor: POINT, scale: f32) {
+    let Some((open, media)) = with_app(|a| (matches!(a.popup, Some(ActivePopup::Control(_))), a.island.as_ref().map(|i| i.media()))) else { return };
+    if open {
+        with_app(|a| a.popup = None);
+        return;
+    }
+    // Radios and brightness are read before borrowing the app (they take a moment).
+    let (rect, prepared) = crate::control::prepare(anchor, scale, media);
+    with_app(|a| {
+        a.popup = None;
+        match Popup::new(&a.comp, a.hinstance, rect, scale, a.bars.look(), 16.0) {
+            Ok(popup) => {
+                let c = crate::control::ControlCenter::new(popup, prepared);
+                c.draw(&a.gfx);
+                a.popup = Some(ActivePopup::Control(c));
+            }
+            Err(e) => log!("control center failed: {e}"),
+        }
+    });
+}
+
 fn open_tray_overflow(anchor: POINT, scale: f32) {
     with_app(|a| {
         if matches!(a.popup, Some(ActivePopup::Overflow(_))) {
@@ -1527,12 +1912,12 @@ pub fn popup_event(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESU
             }
             Some(LRESULT(1))
         }
-        WM_MOUSEMOVE | WM_LBUTTONUP | WM_RBUTTONUP | WM_MOUSEWHEEL | WM_CHAR | WM_KEYDOWN | WM_TIMER => {
+        WM_MOUSEMOVE | WM_LBUTTONDOWN | WM_LBUTTONUP | WM_RBUTTONUP | WM_MOUSEWHEEL | WM_CHAR | WM_KEYDOWN | WM_TIMER => {
             let mut power = false;
             let mut app_menu: Option<crate::apps::AppEntry> = None;
             let mut picked: Option<PathBuf> = None;
             let handled = with_app(|a| {
-                let App { popup, gfx, catalog, .. } = a;
+                let App { popup, gfx, catalog, island, .. } = a;
                 let Some(p) = popup.as_mut() else { return };
                 if p.hwnd() != hwnd {
                     return;
@@ -1567,6 +1952,67 @@ pub fn popup_event(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESU
                             startmenu::Action::PowerMenu => power = true,
                             startmenu::Action::AppMenu(e) => app_menu = Some(e),
                             startmenu::Action::Nothing => {}
+                        }
+                    }
+                    ActivePopup::Ai(_) => {
+                        if msg == WM_KEYDOWN && wp.0 as u16 == 0x1B {
+                            post_close_popup();
+                        }
+                    }
+                    ActivePopup::Control(c) => {
+                        use crate::control::Action;
+                        let action = match msg {
+                            WM_LBUTTONDOWN => {
+                                let (x, y) = pos();
+                                c.on_mouse_down(hwnd, x, y)
+                            }
+                            WM_MOUSEMOVE => {
+                                let (x, y) = pos();
+                                c.on_mouse_move(x, y)
+                            }
+                            WM_LBUTTONUP => {
+                                let (x, y) = pos();
+                                c.on_click(x, y)
+                            }
+                            WM_MOUSEWHEEL => c.on_wheel((wp.0 >> 16) as u16 as i16),
+                            WM_KEYDOWN if wp.0 as u16 == 0x1B => Action::Close,
+                            _ => Action::Nothing,
+                        };
+                        match action {
+                            Action::Redraw => c.draw(gfx),
+                            Action::Close => post_close_popup(),
+                            Action::Media(cmd) => {
+                                if let Some(i) = island.as_ref() {
+                                    i.media_cmd(cmd);
+                                }
+                                c.draw(gfx);
+                            }
+                            Action::Nothing => {}
+                        }
+                    }
+                    ActivePopup::Calendar(c) => {
+                        use crate::calendar::Action;
+                        let action = match msg {
+                            WM_MOUSEMOVE => {
+                                let (x, y) = pos();
+                                if c.on_mouse_move(x, y) {
+                                    Action::Redraw
+                                } else {
+                                    Action::Nothing
+                                }
+                            }
+                            WM_LBUTTONUP => {
+                                let (x, y) = pos();
+                                c.on_click(x, y)
+                            }
+                            WM_MOUSEWHEEL => c.on_wheel((wp.0 >> 16) as u16 as i16),
+                            WM_KEYDOWN if wp.0 as u16 == 0x1B => Action::Close,
+                            _ => Action::Nothing,
+                        };
+                        match action {
+                            Action::Redraw => c.draw(gfx),
+                            Action::Close => post_close_popup(),
+                            Action::Nothing => {}
                         }
                     }
                     ActivePopup::Library(l) => {

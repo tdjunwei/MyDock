@@ -72,6 +72,8 @@ pub struct Item {
     placed: bool,
     /// Current magnification (a bounce hops the same height at any size).
     scale: f32,
+    /// Red unread badge: the count it shows and its sprite.
+    badge: Option<(u32, SpriteVisual)>,
 }
 
 pub struct Panel {
@@ -121,6 +123,9 @@ pub struct Panel {
     /// Item indices with a divider before them (recent apps, then Downloads / Trash).
     breaks: Vec<usize>,
     dividers: Vec<SpriteVisual>,
+    /// The menu bar holds the tray and clock: only the dock capsule is left down here.
+    pub floating: bool,
+    look: crate::comp::Look,
 }
 
 fn appbar_data(hwnd: HWND) -> APPBARDATA {
@@ -300,6 +305,8 @@ impl Panel {
                 fit: 1.0,
                 breaks: Vec::new(),
                 dividers: Vec::new(),
+                floating: false,
+                look: settings.look(),
             };
             if panel.tucked {
                 panel.root.SetOffset(v3(0.0, total_h as f32, 0.0))?;
@@ -320,12 +327,16 @@ impl Panel {
     }
 
     pub fn apply_look(&mut self, look: crate::comp::Look) -> Result<()> {
+        self.look = look;
         self.dock_glass.set_look(look)?;
         self.tray_glass.set_look(look)?;
         // Gradient style: no capsules, the bottom band instead (strength from transparency).
-        let gradient = look.style == crate::config::BarStyle::Gradient;
+        // A floating dock (menu bar on) is always just its capsule.
+        let gradient = look.style == crate::config::BarStyle::Gradient && !self.floating;
         self.dock_glass.root.SetIsVisible(!gradient)?;
-        self.tray_glass.root.SetIsVisible(!gradient)?;
+        self.tray_glass.root.SetIsVisible(!gradient && !self.floating)?;
+        self._clock.SetIsVisible(!self.floating)?;
+        self.tray.SetIsVisible(!self.floating)?;
         self.band_blur.SetIsVisible(gradient)?;
         self.band_tint.SetIsVisible(gradient)?;
         let strength = 0.35 + 0.5 * (1.0 - look.transparency).clamp(0.0, 1.0);
@@ -373,6 +384,20 @@ impl Panel {
         let _ = self.hover.SetOpacity(1.0);
     }
 
+    /// Floating dock: the tray and clock live in the menu bar; only the dock capsule stays.
+    pub fn set_floating(&mut self, on: bool) {
+        if self.floating == on {
+            return;
+        }
+        self.floating = on;
+        if on {
+            self.tray_slots.clear();
+        }
+        let _ = self.apply_look(self.look);
+        let expanded = self.expanded;
+        self.set_expanded(expanded);
+    }
+
     /// Place the tray/clock capsule from window-x `left` to the right edge of the clock.
     pub fn set_tray_capsule(&mut self, comp: &Comp, left: f32) -> Result<()> {
         let (cap_top, cap_h) = capsule_band(self.extra, self.bar_h, self.s);
@@ -390,7 +415,15 @@ impl Panel {
             let bottom = (self.extra + self.bar_h) as i32;
             // Tucked away (autohide): just a strip on the screen edge for the mouse to touch.
             let top = if self.tucked { bottom - 2 } else if expanded || self.extra == 0.0 { 0 } else { self.extra as i32 };
-            let rgn = CreateRectRgn(0, top, self.w as i32, bottom);
+            // A floating dock leaves the rest of the strip to the windows behind it.
+            let (left, right) = if self.floating && !expanded && !self.tucked {
+                let margin = 12.0 * self.s;
+                let l = self.base_left() - margin;
+                ((l.max(0.0)) as i32, (l + self.row_width() + 2.0 * margin).min(self.w) as i32)
+            } else {
+                (0, self.w as i32)
+            };
+            let rgn = CreateRectRgn(left, top, right, bottom);
             SetWindowRgn(self.hwnd, rgn, true);
         }
     }
@@ -485,11 +518,14 @@ impl Panel {
             dot.SetIsVisible(false)?;
             children.InsertAtTop(&visual)?;
             children.InsertAtTop(&dot)?;
-            self.items.push(Item { hit: *hit, visual, dot, placed: false, scale: 1.0 });
+            self.items.push(Item { hit: *hit, visual, dot, placed: false, scale: 1.0, badge: None });
         }
         for gone in old {
             let _ = children.Remove(&gone.visual);
             let _ = children.Remove(&gone.dot);
+            if let Some((_, b)) = gone.badge {
+                let _ = children.Remove(&b);
+            }
         }
         // Dividers: before the recent apps, and before the Downloads / Trash.
         let side = |h: &Hit| matches!(h, Hit::Recent(_) | Hit::Downloads | Hit::Trash(_));
@@ -509,13 +545,65 @@ impl Panel {
         self.place_capsule(comp)
     }
 
+    /// Drop every item (their icons are rendered again on the next `set_items`).
+    pub fn clear_items(&mut self, _comp: &Comp) {
+        if let Ok(children) = self.root.Children() {
+            for it in self.items.drain(..) {
+                let _ = children.Remove(&it.visual);
+                let _ = children.Remove(&it.dot);
+                if let Some((_, b)) = it.badge {
+                    let _ = children.Remove(&b);
+                }
+            }
+        }
+    }
+
+    /// Red unread badges on the items in `counts` (others lose theirs).
+    pub fn set_badges(&mut self, comp: &Comp, gfx: &Gfx, counts: &[(Hit, u32)]) {
+        let s = self.s;
+        let Ok(children) = self.root.Children() else { return };
+        for it in self.items.iter_mut() {
+            let n = counts.iter().find(|(h, _)| *h == it.hit).map(|(_, n)| *n);
+            if it.badge.as_ref().map(|(c, _)| *c) == n {
+                continue;
+            }
+            if let Some((_, old)) = it.badge.take() {
+                let _ = children.Remove(&old);
+            }
+            let Some(n) = n else { continue };
+            let label = if n > 99 { "99+".to_string() } else { n.to_string() };
+            let bh = (18.0 * s).round();
+            let bw = (bh + (label.len().saturating_sub(1)) as f32 * 7.0 * s).round();
+            let Ok(surface) = comp.surface(bw, bh) else { continue };
+            let font = text_format(gfx, 11.0 * s, DWRITE_FONT_WEIGHT_BOLD);
+            let _ = comp::draw(&surface, |dc| unsafe {
+                dc.Clear(None);
+                if let Ok(red) = dc.CreateSolidColorBrush(&D2D1_COLOR_F { r: 1.0, g: 0.23, b: 0.19, a: 1.0 }, None) {
+                    let rr = D2D1_ROUNDED_RECT { rect: D2D_RECT_F { left: 0.0, top: 0.0, right: bw, bottom: bh }, radiusX: bh / 2.0, radiusY: bh / 2.0 };
+                    dc.FillRoundedRectangle(&rr, &red);
+                }
+                if let (Some(f), Ok(white)) = (&font, dc.CreateSolidColorBrush(&D2D1_COLOR_F { r: 1.0, g: 1.0, b: 1.0, a: 1.0 }, None)) {
+                    let _ = f.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
+                    let _ = f.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+                    let t: Vec<u16> = label.encode_utf16().collect();
+                    dc.DrawText(&t, f, &D2D_RECT_F { left: 0.0, top: -0.5 * s, right: bw, bottom: bh }, &white, D2D1_DRAW_TEXT_OPTIONS_NONE, DWRITE_MEASURING_MODE_NATURAL);
+                }
+            });
+            let Ok(sprite) = comp.sprite_with_surface(&surface) else { continue };
+            let _ = sprite.SetSize(v2(bw, bh));
+            let _ = children.InsertAtTop(&sprite);
+            it.badge = Some((n, sprite));
+            // Placed (and from then on animated along with the icon) by the next layout.
+        }
+    }
+
     /// Room between the left edge and the tray / clock, for a centered dock: icons shrink
     /// (down to half) once a full-size row would not fit.
     fn fit_now(&self) -> f32 {
         let s = self.s;
         let full = self.items.len() as f32 * ((ICON * s).round() + SPACING * s) + self.breaks.len() as f32 * GAP * s + 12.0 * s;
         let tray_w = self.tray.Size().map(|z| z.X).unwrap_or(0.0);
-        let right = self.tray_right() - tray_w - 16.0 * s;
+        let right = if self.floating { self.w - 16.0 * s } else { self.tray_right() - tray_w - 16.0 * s };
         let half = (self.w / 2.0 - 8.0 * s).min(right - self.w / 2.0);
         if full <= 0.0 || 2.0 * half >= full {
             1.0
@@ -555,6 +643,11 @@ impl Panel {
         let width = self.row_width() + 12.0 * self.s;
         self.dock_glass.set_size(comp, width, cap_h)?;
         self.dock_glass.root.SetOffset(v3(((self.w - width) / 2.0).round(), cap_top, 0.0))?;
+        if self.floating {
+            // The window region hugs the capsule.
+            let expanded = self.expanded;
+            self.set_expanded(expanded);
+        }
         Ok(())
     }
 
@@ -669,6 +762,17 @@ impl Panel {
             item.visual.SetOffset(v3(center - icon / 2.0, icon_bottom - icon - lift, 0.0))?;
             item.visual.SetScale(v3(sc * react * fit, sc * react * fit, 1.0))?;
             item.scale = sc * react * fit;
+            if let Some((_, badge)) = &item.badge {
+                let shown = icon * item.scale;
+                let size = badge.Size().unwrap_or_default();
+                let (bx, by) = (center + shown / 2.0 - size.X * 0.7, icon_bottom - lift - shown - size.Y * 0.25);
+                // A new badge appears in place; afterwards it glides with the icon.
+                if badge.Offset().map(|o| o.X == 0.0 && o.Y == 0.0).unwrap_or(true) {
+                    badge.SetOffset(v3(bx, by, 0.0))?;
+                    badge.SetImplicitAnimations(&comp.implicit_ease(&["Offset"], ANIM_MS)?)?;
+                }
+                badge.SetOffset(v3(bx, by, 0.0))?;
+            }
 
             let d = (4.0 * s).round();
             let (open, is_active) = match item.hit {
@@ -698,7 +802,9 @@ impl Panel {
             line.SetOffset(v3((dx - lw / 2.0).round(), (icon_bottom - icon * fit / 2.0 - lh / 2.0).round(), 0.0))?;
         }
         let (cx, clock_w) = self.clock_rect();
-        slots.push((D2D_RECT_F { left: cx, top: self.extra, right: cx + clock_w, bottom: self.extra + self.bar_h }, Hit::Clock));
+        if !self.floating {
+            slots.push((D2D_RECT_F { left: cx, top: self.extra, right: cx + clock_w, bottom: self.extra + self.bar_h }, Hit::Clock));
+        }
         slots.extend_from_slice(&self.tray_slots);
         self.slots = slots;
         Ok(())

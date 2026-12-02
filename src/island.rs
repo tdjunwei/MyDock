@@ -72,7 +72,17 @@ const EXPANDED: (f32, f32, f32) = (404.0, 192.0, 42.0);
 const VOLUME: (f32, f32, f32) = (252.0, 40.0, 20.0);
 const NOTICE: (f32, f32, f32) = (380.0, 76.0, 38.0);
 const MARGIN: f32 = 28.0; // room for the shadow inside the window
-const TOP: f32 = 8.0;
+/// Gap above the island; none when the menu bar is on (it sits in the bar like a notch).
+fn top() -> f32 {
+    if NOTCH.load(Ordering::Relaxed) {
+        0.0
+    } else {
+        8.0
+    }
+}
+
+/// The menu bar is on: the island hangs from the top edge, in the middle of the bar.
+pub static NOTCH: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 // Level bars.
 const BARS: usize = 5;
 const BAR_W: f32 = 3.0;
@@ -258,7 +268,7 @@ impl Island {
             let wc = WNDCLASSW { lpfnWndProc: Some(wndproc), hInstance: hinstance, lpszClassName: CLASS, ..Default::default() };
             RegisterClassW(&wc);
             let win_w = ((EXPANDED.0 + 2.0 * MARGIN) * s).round();
-            let win_h = ((EXPANDED.1 + TOP + MARGIN) * s).round();
+            let win_h = ((EXPANDED.1 + top() + MARGIN) * s).round();
             let left = monitor.left + ((monitor.right - monitor.left) as f32 - win_w) as i32 / 2;
             let hwnd = CreateWindowExW(
                 WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_NOREDIRECTIONBITMAP,
@@ -290,7 +300,7 @@ impl Island {
             props.InsertVector2(h!("Size"), v2(HIDDEN.0 * s, HIDDEN.1 * s))?;
             props.InsertScalar(h!("Radius"), HIDDEN.2 * s)?;
             props.InsertScalar(h!("W"), win_w)?;
-            props.InsertScalar(h!("Top"), (TOP * s).round())?;
+            props.InsertScalar(h!("Top"), (top() * s).round())?;
 
             // Soft shadow in the capsule's shape. The mask is the capsule itself rendered live
             // into a visual surface, so the shadow follows the morph. (A LayerVisual shadow
@@ -530,6 +540,16 @@ impl Island {
     }
 
     /// Follow the dock's material (style + transparency).
+    /// The media session the island shows (for Control Center).
+    pub fn media(&self) -> crate::media::MediaInfo {
+        self.media.clone()
+    }
+
+    /// Play / pause / skip the island's media session.
+    pub fn media_cmd(&self, cmd: crate::media::Cmd) {
+        self.worker.send(cmd);
+    }
+
     pub fn set_look(&self, look: Look) {
         self.look.set(look);
         let m = comp::Material::of(look);
@@ -557,7 +577,7 @@ impl Island {
         let (_, h, _) = self.mode.shape();
         let band = (h * self.s) as i32;
         let side = (140.0 * self.s) as i32;
-        let top = r.top + (TOP * self.s) as i32;
+        let top = r.top + (top() * self.s) as i32;
         let left = comp::screen_luminance(RECT { left: r.left - side, top, right: r.left, bottom: top + band });
         let right = comp::screen_luminance(RECT { left: r.right, top, right: r.right + side, bottom: top + band });
         let dim = comp::dim_for(left.max(right));
@@ -689,7 +709,7 @@ impl Island {
 
     /// How far up the island goes when tucked away (fully behind the top edge, shadow too).
     fn tuck(&self) -> f32 {
-        ((TOP + HIDDEN.1 + 24.0) * self.s).round()
+        ((top() + HIDDEN.1 + 24.0) * self.s).round()
     }
 
     /// Move the whole island vertically (0 = in place, negative = up behind the edge).
@@ -745,7 +765,7 @@ impl Island {
         let s = self.s;
         let (pw, ph) = (w * s, h * s);
         let x = ((self.win_w - pw) / 2.0).round();
-        let y = (TOP * s).round();
+        let y = (top() * s).round();
         // Room for the shadow (it is cut off outside the region).
         let side = (12.0 * s) as i32;
         let below = (22.0 * s) as i32;
@@ -758,7 +778,7 @@ impl Island {
 
     fn pill_origin(&self) -> (f32, f32) {
         let (w, _, _) = self.mode.shape();
-        (((self.win_w - w * self.s) / 2.0).round(), (TOP * self.s).round())
+        (((self.win_w - w * self.s) / 2.0).round(), (top() * self.s).round())
     }
 
     /// 30×/s while playing: bars follow the live spectrum bands, the glow follows the bass.

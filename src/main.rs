@@ -23,6 +23,10 @@ mod settings;
 mod shellmenu;
 mod spotlight;
 mod genie;
+mod calendar;
+mod control;
+mod update;
+mod aiusage;
 mod startmenu;
 mod switcher;
 mod util;
@@ -50,6 +54,8 @@ fn main() -> Result<()> {
         return Ok(());
     }
 
+    // Replacing an older MyDock (update): let it exit first.
+    update::on_start();
     unsafe {
         // Single instance.
         let _mutex = CreateMutexW(None, true, w!("Local\\MyDock.SingleInstance"))?;

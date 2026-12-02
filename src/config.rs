@@ -48,6 +48,10 @@ pub struct BarConfig {
     pub app_switcher: bool,
     /// Alt+Space opens the Spotlight search.
     pub spotlight: bool,
+    /// The macOS-style menu bar on top (it takes the tray and clock; the dock floats).
+    pub menubar: bool,
+    /// Custom dock icons: app id (lowercase) -> image file.
+    pub icons: std::collections::BTreeMap<String, String>,
 }
 
 /// An app kept in the dock.
@@ -78,6 +82,8 @@ impl Default for BarConfig {
             pins_seeded: false,
             recent: Vec::new(),
             autohide: false,
+            menubar: true,
+            icons: std::collections::BTreeMap::new(),
             app_switcher: true,
             spotlight: true,
         }

@@ -25,6 +25,16 @@ pub fn rect_for(anchor: POINT, n: usize, s: f32) -> RECT {
     let w = ((cols as f32 * CELL + 2.0 * PAD) * s).round() as i32;
     let h = ((rows as f32 * CELL + 2.0 * PAD) * s).round() as i32;
     let left = anchor.x - w / 2;
+    // Opened from the menu bar (upper half of the screen): hang below it instead.
+    let below = unsafe {
+        use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MonitorFromPoint, MONITORINFO, MONITOR_DEFAULTTONEAREST};
+        let mut mi = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
+        GetMonitorInfoW(MonitorFromPoint(anchor, MONITOR_DEFAULTTONEAREST), &mut mi).as_bool() && anchor.y < (mi.rcMonitor.top + mi.rcMonitor.bottom) / 2
+    };
+    if below {
+        let top = anchor.y + (6.0 * s) as i32;
+        return RECT { left, top, right: left + w, bottom: top + h };
+    }
     let bottom = anchor.y - (32.0 * s) as i32;
     RECT { left, top: bottom - h, right: left + w, bottom }
 }

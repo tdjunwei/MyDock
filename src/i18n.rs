@@ -143,6 +143,19 @@ pub fn clock_date(month: u16, day: u16, dow: u16) -> String {
     }
 }
 
+/// The menu bar clock: "12月2日 周三 12:45" / "Wed Dec 2  12:45". `dow` 0 = Sunday.
+pub fn menubar_clock(month: u16, day: u16, dow: u16, hour: u16, minute: u16) -> String {
+    const HANS: [&str; 7] = ["周日", "周一", "周二", "周三", "周四", "周五", "周六"];
+    const HANT: [&str; 7] = ["週日", "週一", "週二", "週三", "週四", "週五", "週六"];
+    const EN: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+    let d = dow as usize % 7;
+    match current() {
+        Lang::En => format!("{} {} {}  {hour}:{minute:02}", EN[d], month_name(month, true), day),
+        Lang::Hans => format!("{month}月{day}日 {}  {hour}:{minute:02}", HANS[d]),
+        Lang::Hant => format!("{month}月{day}日 {}  {hour}:{minute:02}", HANT[d]),
+    }
+}
+
 /// "2026年12月" / "December 2026" for the calendar header.
 pub fn month_title(year: u16, month: u16) -> String {
     match current() {
