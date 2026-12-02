@@ -314,7 +314,8 @@ impl Panel {
                 minimized: Default::default(),
             };
             if panel.tucked {
-                panel.root.SetOffset(v3(0.0, total_h as f32, 0.0))?;
+                let y = panel.hidden_offset();
+                panel.root.SetOffset(v3(0.0, y, 0.0))?;
             }
             panel.draw_clock(gfx)?;
             panel.set_expanded(false);
@@ -506,9 +507,12 @@ impl Panel {
             return;
         }
         self.tucked = hide;
-        let y = if hide { self.extra + self.bar_h } else { 0.0 };
+        // Only as far as the capsule (and its shadow) needs to clear the screen edge: the
+        // headroom above it is empty, and sliding through it only delays what is seen.
+        let y = if hide { self.hidden_offset() } else { 0.0 };
         let c = &comp.compositor;
-        let (ease, ms) = if hide { (c.CreateCubicBezierEasingFunction(v2(0.4, 0.0), v2(0.7, 0.2)), 260) } else { (c.CreateCubicBezierEasingFunction(v2(0.2, 0.9), v2(0.3, 1.0)), 300) };
+        // Hiding speeds up then settles out of sight; showing starts fast and eases in softly.
+        let (ease, ms) = if hide { (c.CreateCubicBezierEasingFunction(v2(0.4, 0.0), v2(0.2, 1.0)), 240) } else { (c.CreateCubicBezierEasingFunction(v2(0.16, 1.0), v2(0.3, 1.0)), 280) };
         if let (Ok(a), Ok(ease)) = (c.CreateScalarKeyFrameAnimation(), ease) {
             let _ = a.InsertKeyFrameWithEasingFunction(1.0, y, &ease);
             let _ = a.SetDuration(windows::Foundation::TimeSpan::from(std::time::Duration::from_millis(ms)));
@@ -517,6 +521,12 @@ impl Panel {
         if !hide {
             self.set_expanded(false);
         }
+    }
+
+    /// How far down the dock slides to be out of sight (autohide).
+    fn hidden_offset(&self) -> f32 {
+        let (cap_top, _) = capsule_band(self.extra, self.bar_h, self.s);
+        (self.extra + self.bar_h - cap_top + 28.0 * self.s).ceil()
     }
 
     /// Bounce item `idx` `times` times (launching / wants attention). Returns how long it

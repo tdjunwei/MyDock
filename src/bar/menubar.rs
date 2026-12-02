@@ -474,7 +474,7 @@ unsafe fn draw_alert(dc: &ID2D1DeviceContext, r: D2D_RECT_F, h: f32, s: f32) {
     let Ok(ink) = dc.CreateSolidColorBrush(&D2D1_COLOR_F { r: 1.0, g: 1.0, b: 1.0, a: 0.95 }, None) else { return };
     let props = D2D1_STROKE_STYLE_PROPERTIES { startCap: D2D1_CAP_STYLE_ROUND, endCap: D2D1_CAP_STYLE_ROUND, ..Default::default() };
     let Ok(round) = factory.CreateStrokeStyle(&props, None) else { return };
-    let x = ((r.left + r.right) / 2.0 + 10.0 * s).round() + 0.5;
+    let x = ((r.left + r.right) / 2.0 + 12.5 * s).round() + 0.5;
     let base = (h / 2.0 + 6.0 * s).round();
     dc.DrawLine(D2D_POINT_2F { x, y: base - 9.0 * s }, D2D_POINT_2F { x, y: base - 3.6 * s }, &ink, 1.7 * s, &round);
     let dot = D2D1_ELLIPSE { point: D2D_POINT_2F { x, y: base - 0.6 * s }, radiusX: 1.1 * s, radiusY: 1.1 * s };

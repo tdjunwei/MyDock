@@ -68,9 +68,8 @@ impl Snapshot {
     }
 }
 
-/// Snapshot a (visible) window, with its frame in screen pixels.
-pub fn capture(comp: &Comp, gfx: &Gfx, hwnd: HWND) -> Option<(Snapshot, RECT)> {
-    let (mut px, cw, ch, frame) = capture_pixels(hwnd)?;
+/// A snapshot from pixels [`capture_pixels`] took of `hwnd`.
+pub fn snapshot(comp: &Comp, gfx: &Gfx, hwnd: HWND, mut px: Vec<u8>, cw: i32, ch: i32) -> Option<Snapshot> {
     unsafe {
         if !IsZoomed(hwnd).as_bool() {
             let dpi = windows::Win32::UI::HiDpi::GetDpiForWindow(hwnd).max(96) as f32 / 96.0;
@@ -85,7 +84,7 @@ pub fn capture(comp: &Comp, gfx: &Gfx, hwnd: HWND) -> Option<(Snapshot, RECT)> {
         dc.DrawBitmap(&bmp, Some(&D2D_RECT_F { left: 0.0, top: 0.0, right: fw, bottom: fh }), 1.0, D2D1_INTERPOLATION_MODE_LINEAR, None, None);
     })
     .ok()?;
-    Some((Snapshot { surface, w: fw, h: fh }, frame))
+    Some(Snapshot { surface, w: fw, h: fh })
 }
 
 /// A (visible) window's picture: opaque BGRA pixels of its visible frame, their size, and the

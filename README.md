@@ -19,7 +19,7 @@ Requirements: Windows 10/11, 64-bit. The built-in YouTube Music panel, the setti
 cargo build --release
 .\target\release\mydock.exe
 ```
-- Config file: `%APPDATA%\MyDock\config.json`
+- Config file: `%APPDATA%\MyDock\config.json` (written safely: a crash while saving can't leave it half written, and the previous copy is kept as `config.json.bak`)
 
 ## Features
 - **Settings window**: Taskbar & look / Dynamic Island / Wallpaper / Desktop / General, always in sync with the right-click menu (WebView2; it only uses resources while open).
@@ -29,8 +29,10 @@ cargo build --release
 - **Dock taskbar** (replaces the Windows taskbar, reserves its space as an AppBar; the dock and island hide on a screen while a fullscreen or borderless-fullscreen app is in front)
   - Liquid Glass material: DWM blur + adjustable transparency + double highlight edge + shadow. Styles: Liquid Glass / Gradient (borderless) / Dark acrylic / Blur / Transparent
   - macOS-style magnification on hover (anchored at the cursor, eased, can be turned off, scale set by `bar.magnify_scale`); with it off, icons still react to hover and press
-  - Window state: open = dot, foreground = short bar, minimized = faded icon
-  - Right-click a task = the Windows jump list (the app's own categories, recent / frequent, tasks, with icons) + the app name (new window; right-click it for the system menu: pin to Start, properties…) + Keep in Dock / Remove from Dock + Show in Explorer + close window (and close all of the app's windows). Shift+right-click = restore / minimize / maximize. Windows running as administrator can be switched too. Right-click the Start button = the Win+X menu
+  - **One icon per app**, as on macOS: an app's windows share its icon, a click minimizes or restores all of them together (each with its own genie, cascading), and unread counts add up (Settings → One icon per app turns it off)
+  - **Window fan**: rest the pointer on an app with several windows and pictures of them fan out above its icon like a hand of cards; hovering a card lifts it and shows its title, clicking it brings that window up (Settings → Fan out windows on hover)
+  - Window state: open = dot, foreground = short bar, minimized = faded icon; the dots turn dark over light glass (a white window behind the dock) so they stay visible
+  - Right-click a task = the Windows jump list (the app's own categories, recent / frequent, tasks, with icons) + the app name (new window; right-click it for the system menu: pin to Start, properties…) + Keep in Dock / Remove from Dock + Show in Explorer + close window (and close all of the app's windows); an app with several windows lists each of them, a click brings it up. Shift+right-click = restore / minimize / maximize. Windows running as administrator can be switched too. Right-click the Start button = the Win+X menu
   - **Kept apps**: apps stay in the dock when closed (File Explorer, Edge and Settings at first); drag icons to reorder, drag one up off the dock to remove it, right-click → Keep in Dock / Remove from Dock
   - **Genie**: clicking the window in front minimizes it into its icon like macOS, and clicking its icon pours it back out (the window is snapshotted and animated as thin strips on the GPU; Windows' own animation is paused just for that moment)
   - Launch **bounce**, and an attention bounce when an app flashes for you
@@ -45,7 +47,7 @@ cargo build --release
 - **Start menu**: a Liquid Glass popup laid out like Windows 11: "Pinned" (read from your Windows Start menu pins, `Export-StartLayout`) ↔ "All apps" (`shell:AppsFolder`, including Store apps). Instant search (I-beam pointer, blinking caret, focus / hover styles, Ctrl+Backspace clears), smooth scrolling (compositor animation + icons loaded on a background thread), right-click = the native system menu (pin to Start, open file location, run as administrator, uninstall, properties), power menu. A single Win key press opens it (Win+key shortcuts are unaffected)
 - **Alt+Tab, the macOS way**: one icon per app, most recently used first, on a frosted panel with the app's name under the selection. A quick tap switches to the previous app without showing the panel; Shift+Tab / arrows go back, Esc cancels, Q quits the selected app, H minimizes it, the mouse picks on hover / click. Not taken over while a fullscreen app is in front; can be turned off
 - **Spotlight** (Alt+Space): a glass search bar that grows into results as you type, apps first, then a web search; Up / Down pick, Enter opens, Esc closes. Input methods (Chinese, Japanese…) compose at the caret
-- **Menu bar** (on by default; menu or Settings → Menu bar on top): a frosted macOS-style bar on top of every screen, reserving its strip like the dock. On the left: the logo menu (About This PC, System Settings, Force Quit, sleep / restart / shut down, lock, log out, MyDock settings, updates, quit), the app in front in bold and its File / Edit / View / Window / Help menus, whose items send that app the usual shortcuts (Ctrl+S, Ctrl+Z…) or minimize, zoom, hide, quit it. On the right: the tray icons, the input method, battery (laptops) and Wi‑Fi (lists nearby networks, joins known ones), AI usage, Spotlight, Control Center and the clock, which opens a month calendar. The Dynamic Island sits in the middle like a notch, and the dock below floats as a capsule
+- **Menu bar** (on by default; menu or Settings → Menu bar on top): a frosted macOS-style bar on top of every screen, reserving its strip like the dock. On the left: the logo menu (About This PC, System Settings, Force Quit, sleep / restart / shut down, lock, log out, MyDock settings, updates, quit), the app in front in bold and its File / Edit / View / Window / Help menus, whose items send that app the usual shortcuts (Ctrl+S, Ctrl+Z…) or minimize, zoom, hide, quit it. On the right: the tray icons, the input method, battery (laptops) and Wi‑Fi (lists nearby networks, joins known ones; a "!" when the network has no internet), AI usage, Spotlight, Control Center and the clock, which opens a month calendar. The Dynamic Island sits in the middle like a notch, and the dock below floats as a capsule
 - **Control Center**: Wi‑Fi, Bluetooth, dark mode and power mode tiles, display brightness (DDC/CI monitors) and volume sliders, and the music that is playing with its controls
 - **AI usage**: how fast Claude Code and Codex burn tokens (5 / 30 minutes, the last day per hour), Codex's own limits, and the sessions active in the last 30 minutes, read from their local logs (`~/.claude/projects`, `~/.codex/sessions`); nothing is sent anywhere
 - **Updates**: MyDock asks GitHub for the latest release at start and every 6 hours (only `api.github.com`); a blue dot on the logo means a new one is out. Installing downloads `mydock.exe`, checks its SHA-256, swaps it in and restarts
@@ -60,7 +62,7 @@ cargo build --release
 - `src/app.rs`: host window, menu, popup routing, Win key hook, message loop
 - `src/gfx.rs` / `src/comp.rs`: GPU objects, composition helpers, the shared `Glass` material
 - `src/bar/`: the dock (`panel.rs` visuals and layout, `tasks.rs` windows and icons, `tray.rs` tray, `system.rs` Windows taskbar)
-- `src/bar/stacks.rs`: Downloads stack, Trash and files dropped on the dock; `src/genie.rs`: the genie effect
+- `src/bar/stacks.rs`: Downloads stack, Trash and files dropped on the dock; `src/genie.rs`: the genie effect; `src/bar/fan.rs`: the window fan
 - `src/switcher.rs`: Alt+Tab switcher; `src/spotlight.rs`: Spotlight search
 - `src/bar/menubar.rs`: menu bar; `src/bar/net.rs`: Wi‑Fi and battery; `src/calendar.rs`, `src/control.rs`: calendar and Control Center
 - `src/aiusage.rs`: AI usage; `src/update.rs`: updates
@@ -75,5 +77,5 @@ cargo build --release
 - `assets/`: app icon (`mydock.ico` is generated by `make_icon.py` and embedded in the exe at build time) and MyDock's own wallpaper (`wallpaper.jpg`, built in: used on the first run, and from the menu → MyDock Wallpaper)
 
 ## To do
-- Desktop boxes: drag files in and out, user-made boxes
+- Desktop boxes: drag files in and out
 - More widgets (weather needs location and a web service, not done yet)

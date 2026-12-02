@@ -220,8 +220,10 @@ pub struct Bars {
     bin_checked: Option<std::time::Instant>,
     /// The items after the apps, as last shown.
     last_extras: Vec<Hit>,
-    /// Snapshots of windows minimized from the dock (to genie them back out).
+    /// Snapshots of windows minimized from the dock (to genie them back out), and small
+    /// sharp pictures of them for the window fan.
     snaps: HashMap<isize, crate::genie::Snapshot>,
+    previews: HashMap<isize, (CompositionDrawingSurface, f32, f32)>,
     /// Running genie effects and when each ends.
     genies: Vec<(crate::genie::Genie, std::time::Instant)>,
     /// Windows to restore once their genie has poured them back out (several cascade).
@@ -306,6 +308,7 @@ impl Bars {
                 bin_checked: None,
                 last_extras: Vec::new(),
                 snaps: HashMap::new(),
+                previews: HashMap::new(),
                 genies: Vec::new(),
                 pending_restore: Vec::new(),
                 groups: HashMap::new(),
@@ -820,6 +823,7 @@ impl Bars {
             self.note_quits(&list);
             self.surfaces.retain(|k, _| list.iter().any(|h| h.0 as isize == *k));
             self.snaps.retain(|k, _| list.iter().any(|h| h.0 as isize == *k));
+            self.previews.retain(|k, _| list.iter().any(|h| h.0 as isize == *k));
             self.flashed.retain(|k, _| list.iter().any(|h| h.0 as isize == *k));
             self.tasks = list;
         }
@@ -905,8 +909,26 @@ impl Bars {
         let now = std::time::Instant::now();
         let icon = self.panels[i].icon_screen_rect(Hit::Task(lead));
         // Pictures first, while every window is still on screen.
-        let shots: Vec<(HWND, Option<(crate::genie::Snapshot, RECT)>)> =
-            windows.iter().map(|&h| (h, icon.and_then(|_| crate::genie::capture(&self.comp, &self.gfx, h)))).collect();
+        let s = self.panels[i].s;
+        let mut shots: Vec<(HWND, Option<(crate::genie::Snapshot, RECT)>)> = Vec::with_capacity(windows.len());
+        for &h in windows {
+            let Some((px, pw, ph, frame)) = icon.and_then(|_| crate::genie::capture_pixels(h)) else {
+                shots.push((h, None));
+                continue;
+            };
+            // The fan's card for it while it is minimized, scaled down now while the pixels
+            // are at hand (sharper than shrinking the full snapshot later).
+            let (cw, ch) = fan::card_size(pw as f32, ph as f32, s);
+            match fan::picture(&self.comp, &self.gfx, &px, pw, ph, cw, ch) {
+                Some(p) => {
+                    self.previews.insert(h.0 as isize, (p, cw, ch));
+                }
+                None => {
+                    self.previews.remove(&(h.0 as isize));
+                }
+            }
+            shots.push((h, crate::genie::snapshot(&self.comp, &self.gfx, h, px, pw, ph).map(|snap| (snap, frame))));
+        }
         if shots.iter().any(|(_, s)| s.is_some()) {
             self.system_animation_off();
         }
@@ -922,6 +944,7 @@ impl Bars {
                 let drop_key = self.snaps.keys().copied().find(|&k| !windows.iter().any(|w| w.0 as isize == k));
                 if let Some(k) = drop_key {
                     self.snaps.remove(&k);
+                    self.previews.remove(&k);
                 }
             }
             self.snaps.insert(h.0 as isize, snap);
@@ -1008,9 +1031,11 @@ impl Bars {
         for &h in &windows {
             let picture = if unsafe { IsIconic(h).as_bool() } {
                 // Minimized: the picture saved when it went into the dock.
-                self.snaps.get(&(h.0 as isize)).map(|snap| {
-                    let (surface, w, hh) = snap.surface();
-                    (surface.clone(), w, hh)
+                self.previews.get(&(h.0 as isize)).cloned().or_else(|| {
+                    self.snaps.get(&(h.0 as isize)).map(|snap| {
+                        let (surface, w, hh) = snap.surface();
+                        (surface.clone(), w, hh)
+                    })
                 })
             } else {
                 crate::genie::capture_pixels(h).and_then(|(px, pw, ph, _)| {
@@ -2239,6 +2264,8 @@ pub fn task_menu(owner: HWND, task: Option<HWND>, pin: &DockPin, pinned: bool, c
     const CLOSE_ALL: usize = 5;
     const CHANGE_ICON: usize = 6;
     const RESET_ICON: usize = 7;
+    /// The app's open windows (one item each, the front one ticked).
+    const WINDOW_BASE: usize = 50;
     const ENTRY_BASE: usize = 100;
     let app_id = task.and_then(jumplist::app_id).or_else(|| (!pin.id.is_empty()).then(|| pin.id.clone()));
     let sections = app_id.as_deref().map(jumplist::load).unwrap_or_default();
@@ -2295,6 +2322,20 @@ pub fn task_menu(owner: HWND, task: Option<HWND>, pin: &DockPin, pinned: bool, c
                         targets.push(target);
                     }
                 }
+            }
+            let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
+        }
+        // Several windows: one item each to bring it up, as macOS lists an app's windows.
+        if siblings.len() > 1 {
+            let front = GetForegroundWindow();
+            for (k, &h) in siblings.iter().take(ENTRY_BASE - WINDOW_BASE).enumerate() {
+                let mut title = window_title(h);
+                if title.is_empty() {
+                    title = name.clone();
+                }
+                let label = crate::util::wide(title.replace('&', "&&"));
+                let flags = if h == front { MF_STRING | MF_CHECKED } else { MF_STRING };
+                let _ = AppendMenuW(menu, flags, WINDOW_BASE + k, PCWSTR(label.as_ptr()));
             }
             let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
         }
@@ -2365,6 +2406,11 @@ pub fn task_menu(owner: HWND, task: Option<HWND>, pin: &DockPin, pinned: bool, c
             CHANGE_ICON => choice = MenuChoice::ChangeIcon(app_id.clone().unwrap_or_default()),
             RESET_ICON => choice = MenuChoice::ResetIcon(app_id.clone().unwrap_or_default()),
             KEEP => choice = if pinned { MenuChoice::Remove } else { MenuChoice::Keep },
+            c if (WINDOW_BASE..ENTRY_BASE).contains(&c) => {
+                if let Some(&h) = siblings.get(c - WINDOW_BASE) {
+                    bring_to_front(h);
+                }
+            }
             c if c >= ENTRY_BASE => {
                 if let Some(t) = targets.get(c - ENTRY_BASE) {
                     jumplist::invoke(t);
