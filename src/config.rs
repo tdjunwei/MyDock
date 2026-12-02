@@ -115,11 +115,14 @@ impl Config {
         std::env::var_os("APPDATA").map(|p| PathBuf::from(p).join("MyDock").join("config.json"))
     }
 
+    /// The saved settings. On the very first run (no settings yet) MyDock starts with its own
+    /// wallpaper.
     pub fn load() -> Self {
-        Self::path()
-            .and_then(|p| std::fs::read(p).ok())
-            .and_then(|b| serde_json::from_slice(&b).ok())
-            .unwrap_or_default()
+        let Some(path) = Self::path() else { return Self::default() };
+        match std::fs::read(&path) {
+            Ok(bytes) => serde_json::from_slice(&bytes).unwrap_or_default(),
+            Err(_) => Self { wallpaper: default_wallpaper(), ..Self::default() },
+        }
     }
 
     pub fn save(&self) {
@@ -131,6 +134,19 @@ impl Config {
             let _ = std::fs::write(path, bytes);
         }
     }
+}
+
+/// MyDock's own wallpaper (built in), written next to the settings so it can be shown like
+/// any picture; its path, or None if it can't be written.
+pub fn default_wallpaper() -> Option<PathBuf> {
+    const IMAGE: &[u8] = include_bytes!("../assets/wallpaper.jpg");
+    let path = PathBuf::from(std::env::var_os("APPDATA")?).join("MyDock").join("wallpaper.jpg");
+    let current = std::fs::metadata(&path).map(|m| m.len() == IMAGE.len() as u64).unwrap_or(false);
+    if !current {
+        std::fs::create_dir_all(path.parent()?).ok()?;
+        std::fs::write(&path, IMAGE).ok()?;
+    }
+    Some(path)
 }
 
 /// Desktop boxes (auto-sorted by type) and widgets.

@@ -147,7 +147,7 @@ impl MenuBar {
             hover.SetBrush(&hover_brush)?;
             hover.SetOpacity(0.0)?;
             comp.round_clip(&hover.cast()?, 5.0 * s)?;
-            hover.SetImplicitAnimations(&comp.implicit_ease(&["Offset"], 110)?)?;
+            hover.SetImplicitAnimations(&comp.implicit_ease(&["Offset", "Opacity"], 110)?)?;
             children.InsertAtTop(&hover)?;
 
             let surface = comp.surface(w, h)?;

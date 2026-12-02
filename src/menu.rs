@@ -343,6 +343,8 @@ struct Level {
     parent_row: Option<usize>,
     /// A switch sliding over: (row, knob position 0 = off .. 1 = on).
     switch_t: Option<(usize, f32)>,
+    /// Gliding to a new size: (start, from, to, flipped switch (row, now on)).
+    anim: Option<(std::time::Instant, RECT, RECT, Option<(usize, bool)>)>,
 }
 
 impl Level {
@@ -457,13 +459,13 @@ fn open_level(ctx: &Ctx, items: Vec<Item>, at: POINT, row: Option<RECT>, h: HAli
     let highlight = (|| -> windows::core::Result<SpriteVisual> {
         let hl = ctx.comp.sprite_with_color(comp::color(46, 255, 255, 255))?;
         ctx.comp.round_clip(&windows::core::Interface::cast(&hl)?, 6.0 * s)?;
-        hl.SetIsVisible(false)?;
+        hl.SetOpacity(0.0)?;
         popup.add(&windows::core::Interface::cast(&hl)?)?;
-        hl.SetImplicitAnimations(&ctx.comp.implicit_ease(&["Offset"], 90)?)?;
+        hl.SetImplicitAnimations(&ctx.comp.implicit_ease(&["Offset", "Opacity"], 90)?)?;
         Ok(hl)
     })()
     .ok();
-    let level = Level { popup, items, tops, rect, hover: None, highlight, parent_row, switch_t: None };
+    let level = Level { popup, items, tops, rect, hover: None, highlight, parent_row, switch_t: None, anim: None };
     draw(ctx, &level);
     // Entrance: a quick fade and a short slide away from where it opened.
     {
@@ -605,19 +607,16 @@ fn set_hover(level: &mut Level, k: Option<usize>) {
             let size = v2(level.popup.w - 2.0 * PAD * s, h);
             let off = v3(PAD * s, level.tops[k], 0.0);
             {
-                // Appearing: jump there (no glide in from the old spot).
-                if !hl.IsVisible().unwrap_or(false) {
+                // Appearing: jump there (no glide in from the old spot), then fade in.
+                if hl.Opacity().unwrap_or(0.0) < 0.01 {
+                    let anims = hl.ImplicitAnimations().ok();
                     let _ = hl.SetImplicitAnimations(None);
                     let _ = hl.SetOffset(off);
                     let _ = hl.SetSize(size);
-                    let _ = hl.SetIsVisible(true);
-                    CTX.with(|c| {
-                        if let Some(ctx) = c.borrow().as_ref() {
-                            if let Ok(anim) = ctx.comp.implicit_ease(&["Offset"], 90) {
-                                let _ = hl.SetImplicitAnimations(&anim);
-                            }
-                        }
-                    });
+                    if let Some(a) = anims {
+                        let _ = hl.SetImplicitAnimations(&a);
+                    }
+                    let _ = hl.SetOpacity(1.0);
                 } else {
                     let _ = hl.SetSize(size);
                     let _ = hl.SetOffset(off);
@@ -625,7 +624,7 @@ fn set_hover(level: &mut Level, k: Option<usize>) {
             }
         }
         None => {
-            let _ = hl.SetIsVisible(false);
+            let _ = hl.SetOpacity(0.0);
         }
     }
 }
@@ -637,8 +636,9 @@ fn row_rect(level: &Level, k: usize) -> RECT {
 }
 
 /// The first level shows `items` now, in place (submenus closed): the panel glides to its
-/// new size and a flipped switch slides over (≈170 ms).
-fn relayout(ctx: &Ctx, levels: &mut Vec<Level>, items: Vec<Item>, at: POINT, h: HAlign, v: VAlign) {
+/// new size and a flipped switch slides over (≈170 ms). True while that runs: step it with
+/// `anim_step` every frame (a timer in the menu loop, so each frame reaches the screen).
+fn relayout(ctx: &Ctx, levels: &mut Vec<Level>, items: Vec<Item>, at: POINT, h: HAlign, v: VAlign) -> bool {
     levels.truncate(1);
     let level = &mut levels[0];
     set_hover(level, None);
@@ -659,30 +659,33 @@ fn relayout(ctx: &Ctx, levels: &mut Vec<Level>, items: Vec<Item>, at: POINT, h: 
     let from = level.rect;
     level.items = items;
     level.tops = tops;
-    if from != rect || flip.is_some() {
-        const FRAMES: u32 = 10;
-        let lerp = |a: i32, b: i32, t: f32| a + ((b - a) as f32 * t).round() as i32;
-        for f in 1..FRAMES {
-            let x = f as f32 / FRAMES as f32;
-            let t = 1.0 - (1.0 - x).powi(3);
-            let r = RECT { left: lerp(from.left, rect.left, t), top: lerp(from.top, rect.top, t), right: lerp(from.right, rect.right, t), bottom: lerp(from.bottom, rect.bottom, t) };
-            if level.popup.set_bounds(&ctx.comp, r).is_err() {
-                break;
-            }
-            level.rect = r;
-            level.switch_t = flip.map(|(k, on)| (k, if on { t } else { 1.0 - t }));
-            draw(ctx, level);
-            unsafe {
-                let _ = windows::Win32::Graphics::Dwm::DwmFlush();
-            }
-        }
+    if from == rect && flip.is_none() {
+        level.anim = None;
+        level.switch_t = None;
+        draw(ctx, level);
+        return false;
     }
-    level.switch_t = None;
-    if level.popup.set_bounds(&ctx.comp, rect).is_err() {
-        return;
+    level.anim = Some((std::time::Instant::now(), from, rect, flip));
+    anim_step(ctx, level)
+}
+
+/// One frame of a level's glide; false when it is over.
+fn anim_step(ctx: &Ctx, level: &mut Level) -> bool {
+    let Some((start, from, to, flip)) = level.anim else { return false };
+    let x = start.elapsed().as_secs_f32() / 0.17;
+    let t = crate::util::ease_out(x);
+    let lerp = |a: i32, b: i32| a + ((b - a) as f32 * t).round() as i32;
+    let r = RECT { left: lerp(from.left, to.left), top: lerp(from.top, to.top), right: lerp(from.right, to.right), bottom: lerp(from.bottom, to.bottom) };
+    if level.popup.set_bounds(&ctx.comp, r).is_ok() {
+        level.rect = r;
     }
-    level.rect = rect;
+    level.switch_t = flip.map(|(k, on)| (k, if on { t } else { 1.0 - t }));
+    if x >= 1.0 {
+        level.anim = None;
+        level.switch_t = None;
+    }
     draw(ctx, level);
+    level.anim.is_some()
 }
 
 thread_local! {
@@ -734,6 +737,8 @@ fn modal(ctx: &Ctx, owner: HWND, first: Level, (at, ha, va): (POINT, HAlign, VAl
     OPEN.with(|o| o.set(true));
     let capture = levels[0].popup.hwnd;
     const TICK: usize = 0x4D4E;
+    // Frames of a glide (see `relayout`).
+    const ANIM: usize = 0x4D4F;
     unsafe {
         let _ = SetCapture(capture);
         SetTimer(capture, TICK, 100, None);
@@ -784,7 +789,11 @@ fn modal(ctx: &Ctx, owner: HWND, first: Level, (at, ha, va): (POINT, HAlign, VAl
     loop {
         // New items for the menu (the Wi-Fi scan finished, ...): show them in place.
         if let Some(new) = PENDING.with(|p| p.borrow_mut().take()) {
-            relayout(ctx, &mut levels, new, at, ha, va);
+            if relayout(ctx, &mut levels, new, at, ha, va) {
+                unsafe {
+                    SetTimer(capture, ANIM, 15, None);
+                }
+            }
             if let Some((l, k)) = hit(&levels, cursor()) {
                 hover(&mut levels, l, k);
             }
@@ -802,6 +811,14 @@ fn modal(ctx: &Ctx, owner: HWND, first: Level, (at, ha, va): (POINT, HAlign, VAl
         }
         let ours = levels.iter().any(|l| l.popup.hwnd == msg.hwnd) || msg.hwnd == owner;
         match msg.message {
+            WM_TIMER if msg.hwnd == capture && msg.wParam.0 == ANIM => {
+                if !anim_step(ctx, &mut levels[0]) {
+                    unsafe {
+                        let _ = KillTimer(capture, ANIM);
+                    }
+                }
+                continue;
+            }
             WM_TIMER if msg.hwnd == capture && msg.wParam.0 == TICK => {
                 let fg = unsafe { GetForegroundWindow() };
                 let mut pid = 0u32;
@@ -849,7 +866,11 @@ fn modal(ctx: &Ctx, owner: HWND, first: Level, (at, ha, va): (POINT, HAlign, VAl
                         match on_pick(id) {
                             // Stays open, showing the new state.
                             Some(new) => {
-                                relayout(ctx, &mut levels, new, at, ha, va);
+                                if relayout(ctx, &mut levels, new, at, ha, va) {
+                                    unsafe {
+                                        SetTimer(capture, ANIM, 15, None);
+                                    }
+                                }
                                 if let Some((l, k)) = hit(&levels, cursor()) {
                                     hover(&mut levels, l, k);
                                 }
@@ -917,7 +938,11 @@ fn modal(ctx: &Ctx, owner: HWND, first: Level, (at, ha, va): (POINT, HAlign, VAl
                                 match on_pick(id) {
                                     // Stays open, showing the new state.
                                     Some(new) => {
-                                        relayout(ctx, &mut levels, new, at, ha, va);
+                                        if relayout(ctx, &mut levels, new, at, ha, va) {
+                                            unsafe {
+                                                SetTimer(capture, ANIM, 15, None);
+                                            }
+                                        }
                                         if let Some((l, k)) = hit(&levels, cursor()) {
                                             hover(&mut levels, l, k);
                                         }
@@ -945,6 +970,7 @@ fn modal(ctx: &Ctx, owner: HWND, first: Level, (at, ha, va): (POINT, HAlign, VAl
     }
     unsafe {
         let _ = KillTimer(capture, TICK);
+        let _ = KillTimer(capture, ANIM);
         let _ = ReleaseCapture();
     }
     OPEN.with(|o| o.set(false));

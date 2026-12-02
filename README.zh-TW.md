@@ -72,7 +72,7 @@ cargo build --release
 - `src/wallpaper/`：桌布（`web.rs` 網頁桌布）；`src/we.rs`、`src/we_scene.rs`、`src/walllib.rs`、`src/wallpreview.rs`：Wallpaper Engine 桌布庫
 - `src/settings.rs` + `assets/settings.html`：設定視窗；`src/i18n.rs` + `assets/lang.json`：介面語言
 - `src/autostart.rs`：開機自動啟動與守護程序
-- `assets/`：應用程式圖示（`mydock.ico` 由 `make_icon.py` 產生，建置時嵌入 exe）
+- `assets/`：應用程式圖示（`mydock.ico` 由 `make_icon.py` 產生，建置時嵌入 exe）和 MyDock 預設桌布（`wallpaper.jpg`，內建於程式：首次執行時使用，也可在選單 → MyDock 預設桌布中選用）
 
 ## 待辦
 - 收納盒：拖曳檔案進出、手動建立收納盒

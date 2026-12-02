@@ -54,3 +54,8 @@ impl Drop for HookThread {
         }
     }
 }
+
+/// Cubic ease-out of `x` (0..1).
+pub fn ease_out(x: f32) -> f32 {
+    1.0 - (1.0 - x.clamp(0.0, 1.0)).powi(3)
+}

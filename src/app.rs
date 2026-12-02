@@ -39,6 +39,8 @@ const TIMER_REBUILD: usize = 2; // debounced rebuild after display/Explorer chan
 const TIMER_CLOSING: usize = 3; // drop popups after their fade-out
 const TIMER_ICONS: usize = 4; // coalesce "icons decoded" notifications
 const TIMER_WARM: usize = 5; // preload start-menu icons a few seconds after start
+/// Frames of a popup's transition (calendar month, Control Center tiles and sliders).
+const TIMER_POPUP_ANIM: usize = 0x4D60;
 /// Posted by the icon loader thread.
 const WM_ICONS: u32 = WM_APP + 32;
 
@@ -50,6 +52,8 @@ const ID_AUTOSTART: usize = 5;
 const ID_ISLAND: usize = 6;
 const ID_TASKMGR: usize = 7;
 const ID_TASKBAR_SETTINGS: usize = 8;
+/// MyDock's own wallpaper.
+const ID_DEFAULT_WALL: usize = 9;
 const ID_DESK_BOXES: usize = 40;
 const ID_WIDGET_BASE: usize = 50;
 const ID_DESK_SCREEN_BASE: usize = 60;
@@ -901,6 +905,21 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             });
             LRESULT(0)
         }
+        WM_TIMER if wp.0 == TIMER_POPUP_ANIM => {
+            let more = with_app(|a| {
+                let App { gfx, popup, .. } = a;
+                match popup {
+                    Some(ActivePopup::Calendar(c)) => c.tick(gfx),
+                    Some(ActivePopup::Control(c)) => c.tick(gfx),
+                    _ => false,
+                }
+            })
+            .unwrap_or(false);
+            if !more {
+                let _ = KillTimer(hwnd, TIMER_POPUP_ANIM);
+            }
+            LRESULT(0)
+        }
         WM_TIMER if wp.0 == TIMER_CLOSING => {
             let _ = KillTimer(hwnd, TIMER_CLOSING);
             with_app(|a| a.closing.clear());
@@ -1090,6 +1109,7 @@ fn show_menu(hwnd: HWND) {
         let _ = AppendMenuW(menu, MF_STRING, ID_TASKBAR_SETTINGS, &crate::i18n::h("任务栏设置"));
         let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
         let _ = AppendMenuW(menu, MF_STRING, ID_PICK, &crate::i18n::h("选择壁纸（图片 / 视频）…"));
+        let _ = AppendMenuW(menu, MF_STRING, ID_DEFAULT_WALL, &crate::i18n::h("MyDock 默认壁纸"));
         let _ = AppendMenuW(menu, MF_STRING, ID_WE_LIBRARY, &crate::i18n::h("Wallpaper Engine 壁纸库…"));
         let multi = crate::wallpaper::monitors().len() > 1;
         let secondary = with_app(|a| a.cfg.wallpaper_secondary_animated).unwrap_or(false);
@@ -1245,7 +1265,7 @@ fn settings_state() -> Option<String> {
             "version": env!("CARGO_PKG_VERSION"),
             "ids": {
                 "bar_toggle": ID_BAR_TOGGLE, "magnify": ID_MAGNIFY, "autohide": ID_AUTOHIDE, "menubar": ID_MENUBAR, "switcher": ID_SWITCHER, "spotlight": ID_SPOTLIGHT, "island": ID_ISLAND, "notifications": ID_NOTIFICATIONS,
-                "dnd": ID_DND_SETTINGS, "music": ID_MUSIC_SHOW_HIDE, "pick": ID_PICK, "library": ID_WE_LIBRARY,
+                "dnd": ID_DND_SETTINGS, "music": ID_MUSIC_SHOW_HIDE, "pick": ID_PICK, "default_wall": ID_DEFAULT_WALL, "library": ID_WE_LIBRARY,
                 "secondary": ID_SECONDARY_ANIM, "clear": ID_CLEAR, "boxes": ID_DESK_BOXES, "hide_icons": ID_HIDE_ICONS, "viz": ID_VIZ,
                 "autostart": ID_AUTOSTART, "exit": ID_EXIT, "taskmgr": ID_TASKMGR, "taskbar_settings": ID_TASKBAR_SETTINGS,
                 "style_base": ID_STYLE_BASE, "transparency_base": ID_TRANSPARENCY_BASE,
@@ -1340,6 +1360,11 @@ fn handle_command(hwnd: HWND, cmd: usize) {
             }
         }
         ID_WE_LIBRARY => open_wallpaper_library(),
+        ID_DEFAULT_WALL => {
+            if let Some(path) = crate::config::default_wallpaper() {
+                with_app(|a| a.set_wallpaper(Some(path)));
+            }
+        }
         ID_SECONDARY_ANIM => {
             with_app(|a| {
                 a.cfg.wallpaper_secondary_animated = !a.cfg.wallpaper_secondary_animated;
@@ -1901,6 +1926,13 @@ fn open_tray_overflow(anchor: POINT, scale: f32) {
     });
 }
 
+/// Run the open popup's transition, a frame per timer tick (see TIMER_POPUP_ANIM).
+fn start_popup_anim() {
+    unsafe {
+        SetTimer(HOST.with(|h| h.get()), TIMER_POPUP_ANIM, 15, None);
+    }
+}
+
 fn post_close_popup() {
     unsafe {
         let _ = PostMessageW(HOST.with(|h| h.get()), WM_CLOSE_POPUP, WPARAM(0), LPARAM(0));
@@ -2015,7 +2047,11 @@ pub fn popup_event(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESU
                             _ => Action::Nothing,
                         };
                         match action {
-                            Action::Redraw => c.draw(gfx),
+                            Action::Redraw => {
+                                if c.animate(gfx) {
+                                    start_popup_anim();
+                                }
+                            }
                             Action::Close => post_close_popup(),
                             Action::Media(cmd) => {
                                 if let Some(i) = island.as_ref() {
@@ -2046,7 +2082,11 @@ pub fn popup_event(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESU
                             _ => Action::Nothing,
                         };
                         match action {
-                            Action::Redraw => c.draw(gfx),
+                            Action::Redraw => {
+                                if c.animate(gfx) {
+                                    start_popup_anim();
+                                }
+                            }
                             Action::Close => post_close_popup(),
                             Action::Nothing => {}
                         }

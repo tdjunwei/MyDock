@@ -240,6 +240,8 @@ pub struct Desk {
     look: Look,
     pub cfg: DeskConfig,
     dirty: bool,
+    /// Cards whose contents changed size: they glide to it after the next `refresh_all`.
+    resizing: Vec<usize>,
     /// Height kept free at the top of every screen (the menu bar), in points.
     top_inset: f32,
     screens: Vec<DeskScreen>,
@@ -292,6 +294,7 @@ impl Desk {
             look,
             cfg,
             dirty: false,
+            resizing: Vec::new(),
             top_inset: 0.0,
             screens: Vec::new(),
             backdrops: Vec::new(),
@@ -533,6 +536,11 @@ impl Desk {
         }
         self.update_hit();
         self.commit();
+        for k in std::mem::take(&mut self.resizing) {
+            if k < self.cards.len() {
+                self.resize_card(k);
+            }
+        }
     }
 
     pub fn set_look(&mut self, look: Look) {
@@ -650,6 +658,11 @@ impl Desk {
                 card.y = prev.y;
                 card.scroll = prev.scroll;
                 card.view = prev.view.take();
+                // Items came or went: start at the old size and glide (see `refresh_all`).
+                if card.view.is_some() && prev.h != card.h && !card.collapsed {
+                    card.h = prev.h;
+                    self.resizing.push(k);
+                }
             } else if let Some([x, y]) = self.cfg.positions.get(&card.kind.id()) {
                 card.x = *x;
                 card.y = *y;

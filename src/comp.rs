@@ -76,18 +76,27 @@ impl Comp {
         Ok(sprite)
     }
 
-    /// Implicit Vector3 animations with a fast ease-out. Every new target restarts from the
-    /// current value, which behaves like exponential smoothing toward the cursor (the same
-    /// approach as dash2dock's per-frame lerp) — smooth, never jumps, never lags far behind.
+    /// Implicit animations with a fast ease-out (Vector3 properties, and "Opacity" for fades).
+    /// Every new target restarts from the current value, which behaves like exponential
+    /// smoothing toward the cursor (the same approach as dash2dock's per-frame lerp) — smooth,
+    /// never jumps, never lags far behind.
     pub fn implicit_ease(&self, props: &[&str], ms: u64) -> Result<ImplicitAnimationCollection> {
         let c = &self.compositor;
         let coll = c.CreateImplicitAnimationCollection()?;
         let ease = c.CreateCubicBezierEasingFunction(v2(0.2, 0.8), v2(0.25, 1.0))?;
         for p in props {
             let name = HSTRING::from(*p);
-            let anim = c.CreateVector3KeyFrameAnimation()?;
-            anim.InsertExpressionKeyFrameWithEasingFunction(1.0, h!("this.FinalValue"), &ease)?;
-            anim.SetDuration(TimeSpan::from(Duration::from_millis(ms)))?;
+            let anim: CompositionAnimation = if *p == "Opacity" {
+                let a = c.CreateScalarKeyFrameAnimation()?;
+                a.InsertExpressionKeyFrameWithEasingFunction(1.0, h!("this.FinalValue"), &ease)?;
+                a.SetDuration(TimeSpan::from(Duration::from_millis(ms)))?;
+                a.cast()?
+            } else {
+                let a = c.CreateVector3KeyFrameAnimation()?;
+                a.InsertExpressionKeyFrameWithEasingFunction(1.0, h!("this.FinalValue"), &ease)?;
+                a.SetDuration(TimeSpan::from(Duration::from_millis(ms)))?;
+                a.cast()?
+            };
             anim.SetTarget(&name)?;
             coll.Insert(&name, &anim)?;
         }

@@ -44,6 +44,12 @@ pub struct Calendar {
     month: u32,
     today: (i32, u32, u32),
     hover: Option<Spot>,
+    /// The way the month last changed (-1 back, 1 forward; 0 = none to animate).
+    dir: i32,
+    /// The month sliding in: (x offset in pixels, opacity).
+    slide: std::cell::Cell<(f32, f32)>,
+    /// A slide under way: (start, direction); stepped by `tick`.
+    anim: Option<(std::time::Instant, i32)>,
 }
 
 /// Popup rectangle hanging below `anchor` (the clock's bottom center), kept on its screen.
@@ -82,7 +88,7 @@ impl Calendar {
     pub fn new(popup: Popup) -> Self {
         let st = unsafe { GetLocalTime() };
         let today = (st.wYear as i32, st.wMonth as u32, st.wDay as u32);
-        Self { popup, year: today.0, month: today.1, today, hover: None }
+        Self { popup, year: today.0, month: today.1, today, hover: None, dir: 0, slide: std::cell::Cell::new((0.0, 1.0)), anim: None }
     }
 
     fn spot_rect(&self, spot: Spot) -> D2D_RECT_F {
@@ -119,6 +125,34 @@ impl Calendar {
         let m = self.year * 12 + self.month as i32 - 1 + by;
         self.year = m.div_euclid(12);
         self.month = (m.rem_euclid(12) + 1) as u32;
+        self.dir = by.signum();
+    }
+
+    /// Redraw; a new month slides in from the side it came from (≈180 ms). True while it
+    /// slides: call `tick` every frame (from a timer, so each frame reaches the screen).
+    pub fn animate(&mut self, gfx: &Gfx) -> bool {
+        let dir = std::mem::take(&mut self.dir);
+        if dir == 0 {
+            self.draw(gfx);
+            return self.anim.is_some();
+        }
+        self.anim = Some((std::time::Instant::now(), dir));
+        self.tick(gfx)
+    }
+
+    /// One frame of the slide; false when it is over.
+    pub fn tick(&mut self, gfx: &Gfx) -> bool {
+        let Some((start, dir)) = self.anim else { return false };
+        let x = start.elapsed().as_secs_f32() / 0.18;
+        let t = crate::util::ease_out(x);
+        let reach = 28.0 * self.popup.s * dir as f32;
+        self.slide.set((reach * (1.0 - t), 0.15 + 0.85 * t));
+        self.draw(gfx);
+        if x >= 1.0 {
+            self.anim = None;
+            self.slide.set((0.0, 1.0));
+        }
+        self.anim.is_some()
     }
 
     pub fn on_wheel(&mut self, delta: i16) -> Action {
@@ -137,6 +171,8 @@ impl Calendar {
                 Action::Redraw
             }
             Some(Spot::Title) => {
+                let (from, to) = (self.year * 12 + self.month as i32, self.today.0 * 12 + self.today.1 as i32);
+                self.dir = (to - from).signum();
                 (self.year, self.month) = (self.today.0, self.today.1);
                 Action::Redraw
             }
@@ -166,6 +202,7 @@ impl Calendar {
         let month_title = crate::i18n::month_title(year as u16, month as u16);
         let heads = crate::i18n::weekday_heads();
         let rows = [crate::i18n::tr("通知中心"), crate::i18n::tr("日期和时间设置…")];
+        let (dx, fade) = self.slide.get();
         let _ = self.popup.redraw(|dc| unsafe {
             dc.Clear(None);
             let brush = |a: f32| dc.CreateSolidColorBrush(&D2D1_COLOR_F { r: 1.0, g: 1.0, b: 1.0, a }, None).ok();
@@ -186,7 +223,7 @@ impl Calendar {
                     highlight(*r);
                 }
                 match sp {
-                    Spot::Title => text(&month_title, &title, D2D_RECT_F { left: r.left + 4.0 * s, ..*r }, 0.95),
+                    Spot::Title => text(&month_title, &title, D2D_RECT_F { left: r.left + 4.0 * s + dx * 0.5, right: r.right + dx * 0.5, ..*r }, 0.95 * fade),
                     Spot::Prev => text("\u{E76B}", &icons, *r, 0.85),
                     Spot::Next => text("\u{E76C}", &icons, *r, 0.85),
                     Spot::Notifications => text(rows[0], &row, D2D_RECT_F { left: r.left + 10.0 * s, ..*r }, 0.9),
@@ -206,7 +243,7 @@ impl Calendar {
             let grid_top = top + HEADS * s;
             for cell in 0..42u32 {
                 let (r, c) = (cell / 7, cell % 7);
-                let x = (PAD + c as f32 * CELL) * s;
+                let x = (PAD + c as f32 * CELL) * s + dx;
                 let y = grid_top + r as f32 * CELL * s;
                 let rect = D2D_RECT_F { left: x, top: y, right: x + CELL * s, bottom: y + CELL * s };
                 let (day, inside) = if cell < first {
@@ -218,7 +255,7 @@ impl Calendar {
                 };
                 let is_today = inside && (year, month, day) == today;
                 if is_today {
-                    if let Ok(red) = dc.CreateSolidColorBrush(&D2D1_COLOR_F { r: 1.0, g: 0.27, b: 0.23, a: 1.0 }, None) {
+                    if let Ok(red) = dc.CreateSolidColorBrush(&D2D1_COLOR_F { r: 1.0, g: 0.27, b: 0.23, a: fade }, None) {
                         let cx = (rect.left + rect.right) / 2.0;
                         let cy = (rect.top + rect.bottom) / 2.0;
                         let rad = 13.0 * s;
@@ -227,7 +264,7 @@ impl Calendar {
                 }
                 let weekend = c == 0 || c == 6;
                 let alpha = if !inside { 0.25 } else if is_today { 1.0 } else if weekend { 0.6 } else { 0.92 };
-                text(&day.to_string(), &center, rect, alpha);
+                text(&day.to_string(), &center, rect, alpha * fade);
             }
             // A hairline between the month and the rows below.
             if let Some(b) = brush(0.12) {

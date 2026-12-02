@@ -233,8 +233,14 @@ pub struct ControlCenter {
     endpoint: Option<IAudioEndpointVolume>,
     media: Option<MediaInfo>,
     hover: Option<Spot>,
-    /// The slider being dragged.
+    /// The slider being dragged, and whether the mouse has moved since the press.
     drag: Option<Spot>,
+    dragged: bool,
+    /// What is on screen: tile on-ness (Wi-Fi, Bluetooth, dark, power) then brightness and
+    /// volume; eased toward the state by `animate`.
+    shown: std::cell::Cell<[f32; 6]>,
+    /// A transition under way: (start, from, to); stepped by `tick`.
+    anim: Option<(std::time::Instant, [f32; 6], [f32; 6])>,
 }
 
 /// Height for what it shows.
@@ -296,7 +302,66 @@ impl ControlCenter {
             media: p.media,
             hover: None,
             drag: None,
+            dragged: false,
+            shown: std::cell::Cell::new([0.0; 6]),
+            anim: None,
         }
+        .settled()
+    }
+
+    fn settled(self) -> Self {
+        self.shown.set(self.targets());
+        self
+    }
+
+    /// Where the visuals are heading (see `shown`).
+    fn targets(&self) -> [f32; 6] {
+        let b = |on: bool| if on { 1.0 } else { 0.0 };
+        [
+            b(self.wifi == Some(true)),
+            b(self.bluetooth == Some(true)),
+            b(self.dark),
+            b(self.power == Some(Power::Performance)),
+            self.brightness.unwrap_or(0.0),
+            if self.muted { 0.0 } else { self.volume },
+        ]
+    }
+
+    /// Redraw, easing tiles and sliders over to the new state (≈160 ms). A slider being
+    /// dragged follows the mouse at once. True while the transition runs: call `tick` every
+    /// frame (from a timer, so each frame reaches the screen).
+    pub fn animate(&mut self, gfx: &Gfx) -> bool {
+        let to = self.targets();
+        let mut from = self.shown.get();
+        if self.drag.is_some() && self.dragged {
+            from[4] = to[4];
+            from[5] = to[5];
+        }
+        if from == to {
+            self.anim = None;
+            self.shown.set(to);
+            self.draw(gfx);
+            return false;
+        }
+        self.anim = Some((std::time::Instant::now(), from, to));
+        self.tick(gfx)
+    }
+
+    /// One frame of the transition; false when it is over.
+    pub fn tick(&mut self, gfx: &Gfx) -> bool {
+        let Some((start, from, to)) = self.anim else { return false };
+        let x = start.elapsed().as_secs_f32() / 0.16;
+        let t = crate::util::ease_out(x);
+        let mut cur = [0.0f32; 6];
+        for i in 0..6 {
+            cur[i] = from[i] + (to[i] - from[i]) * t;
+        }
+        self.shown.set(cur);
+        self.draw(gfx);
+        if x >= 1.0 {
+            self.anim = None;
+        }
+        self.anim.is_some()
     }
 
     fn rects(&self) -> Vec<(Spot, D2D_RECT_F)> {
@@ -371,6 +436,7 @@ impl ControlCenter {
         match self.at(x, y) {
             Some(sp @ (Spot::Volume | Spot::Brightness)) => {
                 self.drag = Some(sp);
+                self.dragged = false;
                 unsafe {
                     windows::Win32::UI::Input::KeyboardAndMouse::SetCapture(hwnd);
                 }
@@ -383,6 +449,7 @@ impl ControlCenter {
 
     pub fn on_mouse_move(&mut self, x: f32, y: f32) -> Action {
         if let Some(sp) = self.drag {
+            self.dragged = true;
             self.set_slider(sp, x);
             return Action::Redraw;
         }
@@ -500,6 +567,7 @@ impl ControlCenter {
             (Spot::Power, "\u{E945}", tr("电源模式"), power_name.to_string(), self.power == Some(Power::Performance)),
         ];
         let (hover, volume, muted, brightness) = (self.hover, self.volume, self.muted, self.brightness);
+        let shown = self.shown.get();
         let media = self.media.clone();
         let slider_names = (tr("显示器"), tr("声音"));
         let settings_label = tr("更多设置…");
@@ -523,13 +591,16 @@ impl ControlCenter {
                 }
             };
             // Tiles: a round icon (blue when on), the name and the state.
-            for (spot, icon, name, state, on) in &tiles {
+            for (k, (spot, icon, name, state, _)) in tiles.iter().enumerate() {
                 let Some(r) = rect_of(*spot) else { continue };
                 round(r, 12.0 * s, &white(if hover == Some(*spot) { 0.16 } else { 0.10 }));
                 let d = 30.0 * s;
                 let (cx, cy) = (r.left + 10.0 * s + d / 2.0, (r.top + r.bottom) / 2.0);
                 let disc = D2D1_ELLIPSE { point: D2D_POINT_2F { x: cx, y: cy }, radiusX: d / 2.0, radiusY: d / 2.0 };
-                if let Some(b) = if *on { brush(ACCENT) } else { white(0.16) } {
+                // Off (faint white) blending into on (accent) as it switches.
+                let t = shown[k];
+                let mix = |a: f32, b: f32| a + (b - a) * t;
+                if let Some(b) = brush(D2D1_COLOR_F { r: mix(1.0, ACCENT.r), g: mix(1.0, ACCENT.g), b: mix(1.0, ACCENT.b), a: mix(0.16, ACCENT.a) }) {
                     dc.FillEllipse(&disc, &b);
                 }
                 text(icon, &glyph_small, D2D_RECT_F { left: cx - d / 2.0, top: cy - d / 2.0, right: cx + d / 2.0, bottom: cy + d / 2.0 }, ink(0.95));
@@ -546,13 +617,13 @@ impl ControlCenter {
                 round(D2D_RECT_F { right: track.left + fill_w, ..track }, rad, &white(0.9));
                 text(icon, &glyph_small, D2D_RECT_F { right: track.left + 2.0 * rad + 4.0 * s, ..track }, D2D1_COLOR_F { r: 0.25, g: 0.25, b: 0.28, a: 1.0 });
             };
-            if let (Some(r), Some(b)) = (rect_of(Spot::Brightness), brightness) {
-                slider(r, slider_names.0, "\u{E706}", b);
+            if let (Some(r), Some(_)) = (rect_of(Spot::Brightness), brightness) {
+                slider(r, slider_names.0, "\u{E706}", shown[4]);
             }
             if let (Some(m), Some(v)) = (rect_of(Spot::Mute), rect_of(Spot::Volume)) {
                 let track = D2D_RECT_F { left: m.left, ..v };
                 let icon = if muted || volume <= 0.001 { "\u{E74F}" } else { "\u{E767}" };
-                slider(track, slider_names.1, icon, if muted { 0.0 } else { volume });
+                slider(track, slider_names.1, icon, shown[5]);
             }
             // Now playing: title, artist and the transport buttons.
             if let (Some(m), Some(play)) = (&media, rect_of(Spot::Play)) {

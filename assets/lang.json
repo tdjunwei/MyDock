@@ -274,5 +274,6 @@
   "删除此收纳盒": ["Remove This Box", "刪除此收納盒"],
   "恢复默认收纳盒": ["Restore Default Boxes", "還原預設收納盒"],
   "取消": ["Cancel", "取消"],
-  "好": ["OK", "好"]
+  "好": ["OK", "好"],
+  "MyDock 默认壁纸": ["MyDock Wallpaper", "MyDock 預設桌布"]
 }

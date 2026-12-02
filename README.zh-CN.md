@@ -72,7 +72,7 @@ cargo build --release
 - `src/wallpaper/`：壁纸（`web.rs` 网页壁纸）；`src/we.rs`、`src/we_scene.rs`、`src/walllib.rs`、`src/wallpreview.rs`：Wallpaper Engine 壁纸库
 - `src/settings.rs` + `assets/settings.html`：设置窗口；`src/i18n.rs` + `assets/lang.json`：界面语言
 - `src/autostart.rs`：开机自启与守护进程
-- `assets/`：应用图标（`mydock.ico` 由 `make_icon.py` 生成，构建时嵌入 exe）
+- `assets/`：应用图标（`mydock.ico` 由 `make_icon.py` 生成，构建时嵌入 exe）和 MyDock 默认壁纸（`wallpaper.jpg`，内置于程序：首次运行时使用，也可在菜单 → MyDock 默认壁纸中选用）
 
 ## 待做
 - 收纳盒：拖动文件进出、手动建盒
