@@ -231,8 +231,8 @@ pub struct Bars {
     ai: Option<(f32, Option<f32>)>,
     /// Unread counts shown on window icons (from their titles), as last shown.
     badges: Vec<(Hit, u32)>,
-    /// Wi-Fi state for the menu bar (see `net::wifi_status`), and when it was read.
-    wifi: Option<Option<u8>>,
+    /// Network state for the menu bar (see `net::net_status`), and when it was read.
+    wifi: Option<net::Net>,
     wifi_checked: Option<std::time::Instant>,
 }
 
@@ -583,7 +583,7 @@ impl Bars {
         // The Wi-Fi signal every few seconds.
         if self.wifi_checked.map_or(true, |t| t.elapsed().as_secs() >= 5) {
             self.wifi_checked = Some(std::time::Instant::now());
-            self.wifi = net::wifi_status();
+            self.wifi = Some(net::net_status());
         }
         let status = self.top_status();
         let Bars { gfx, tops, .. } = self;

@@ -232,6 +232,8 @@ pub struct Desk {
     look: Look,
     pub cfg: DeskConfig,
     dirty: bool,
+    /// Height kept free at the top of every screen (the menu bar), in points.
+    top_inset: f32,
     screens: Vec<DeskScreen>,
     /// Per screen: the wallpaper image pre-blurred at reduced size, and the scale from
     /// monitor pixels to it. Cards paint their frosted glass from it (anti-aliased corners).
@@ -282,6 +284,7 @@ impl Desk {
             look,
             cfg,
             dirty: false,
+            top_inset: 0.0,
             screens: Vec::new(),
             backdrops: Vec::new(),
             dying: Vec::new(),
@@ -453,9 +456,69 @@ impl Desk {
         }
     }
 
+    /// The top of the free area on a monitor (below the menu bar, when there is one).
+    fn top_of(&self, m: &RECT) -> i32 {
+        m.top + (self.top_inset * self.s).round() as i32
+    }
+
+    /// The gap kept from a screen's top edge: the usual margin, or the gap between cards
+    /// below the menu bar (it already sets the cards apart from the edge).
+    fn top_margin(&self) -> i32 {
+        ((if self.top_inset > 0.0 { GAP } else { MARGIN }) * self.s) as i32
+    }
+
+    /// The menu bar came or went: keep the cards clear of it.
+    pub fn set_top_inset(&mut self, points: f32) {
+        if self.top_inset == points {
+            return;
+        }
+        self.top_inset = points;
+        let moved = self.clear_top();
+        for (i, (fx, fy)) in moved {
+            self.ensure_view(i);
+            self.slide_card(i, fx, fy);
+        }
+        self.update_hit();
+        self.commit();
+    }
+
+    /// Move the cards of each screen down together (keeping their layout) when the top one
+    /// reaches into the menu bar. Returns the moved cards and where they were.
+    fn clear_top(&mut self) -> Vec<(usize, (i32, i32))> {
+        let mut moved = Vec::new();
+        if self.top_inset <= 0.0 {
+            return moved;
+        }
+        let monitors: Vec<RECT> = self.screens.iter().map(|s| s.monitor).collect();
+        for m in monitors {
+            let on: Vec<usize> = (0..self.cards.len())
+                .filter(|&i| {
+                    let c = &self.cards[i];
+                    let cx = c.x + c.w / 2;
+                    c.x != i32::MIN && cx >= m.left && cx < m.right && c.y + c.h / 2 >= m.top && c.y + c.h / 2 < m.bottom
+                })
+                .collect();
+            let Some(min_y) = on.iter().map(|&i| self.cards[i].y).min() else { continue };
+            let shift = self.top_of(&m) + self.top_margin() - min_y;
+            if shift <= 0 {
+                continue;
+            }
+            for i in on {
+                let c = &mut self.cards[i];
+                moved.push((i, (c.x, c.y)));
+                c.y += shift;
+                let id = c.kind.id();
+                self.cfg.positions.insert(id, [c.x, c.y]);
+            }
+            self.dirty = true;
+        }
+        moved
+    }
+
     /// Place, (re)create where needed and redraw every card.
     fn refresh_all(&mut self) {
         self.layout_defaults();
+        self.clear_top();
         for i in 0..self.cards.len() {
             self.ensure_view(i);
             self.draw(i);
@@ -642,7 +705,7 @@ impl Desk {
             let mut spot = None;
             'search: for col in 0..columns {
                 let x = if is_box { primary.left + margin + col * step } else { primary.right - margin - w - col * step };
-                let mut y = primary.top + margin;
+                let mut y = self.top_of(&primary) + self.top_margin();
                 while y + h <= primary.bottom - margin {
                     let hit = self.cards.iter().enumerate().find(|(k, c)| {
                         *k != i && c.x != i32::MIN && x < c.x + c.w + gap && x + w + gap > c.x && y < c.y + c.h + gap && y + h + gap > c.y
@@ -656,7 +719,7 @@ impl Desk {
                     }
                 }
             }
-            let (x, y) = spot.unwrap_or((primary.left + margin, primary.top + margin));
+            let (x, y) = spot.unwrap_or((primary.left + margin, self.top_of(&primary) + self.top_margin()));
             self.cards[i].x = x;
             self.cards[i].y = y;
             // Remember it, so cards don't move between runs.
@@ -1495,7 +1558,7 @@ impl Desk {
             .find(|m| center.0 >= m.left && center.0 < m.right && center.1 >= m.top && center.1 < m.bottom)
             .or_else(|| self.screens.first().map(|s| s.monitor))?;
         let mut xs = vec![x, m.left + margin, m.right - margin - w];
-        let mut ys = vec![y, m.top + margin, m.bottom - margin - h];
+        let mut ys = vec![y, self.top_of(&m) + self.top_margin(), m.bottom - margin - h];
         for (k, c) in self.cards.iter().enumerate() {
             if k == i || c.x == i32::MIN {
                 continue;
@@ -1562,7 +1625,7 @@ impl Desk {
         let mut ys = Vec::new();
         if let Some(m) = self.screens.iter().map(|s| s.monitor).find(|m| center.0 >= m.left && center.0 < m.right && center.1 >= m.top && center.1 < m.bottom) {
             xs.extend([m.left + margin, m.right - margin - w]);
-            ys.extend([m.top + margin, m.bottom - margin - h]);
+            ys.extend([self.top_of(&m) + self.top_margin(), m.bottom - margin - h]);
         }
         for (k, c) in self.cards.iter().enumerate() {
             if k == i {

@@ -1,5 +1,6 @@
-//! Wi-Fi and battery for the menu bar: the Wi-Fi signal (WLAN API), a Wi-Fi menu that lists
-//! nearby networks and joins known ones, and a battery menu.
+//! Network and battery for the menu bar: what carries traffic (cable or Wi-Fi, with its
+//! signal), a Wi-Fi menu that switches Wi-Fi, lists nearby networks and joins known ones, and a
+//! battery menu.
 
 use windows::core::{GUID, PCWSTR};
 use windows::Win32::Foundation::*;
@@ -50,6 +51,31 @@ impl Wlan {
             result
         }
     }
+
+    /// Whether an adapter's radio is on (off when switched off in software or by a hardware
+    /// switch).
+    fn radio_on(&self, guid: &GUID) -> Option<bool> {
+        unsafe {
+            let mut size = 0u32;
+            let mut data: *mut core::ffi::c_void = std::ptr::null_mut();
+            if WlanQueryInterface(self.0, guid, wlan_intf_opcode_radio_state, None, &mut size, &mut data, None) != 0 || data.is_null() {
+                return None;
+            }
+            let st = &*(data as *const WLAN_RADIO_STATE);
+            let n = (st.dwNumberOfPhys as usize).min(st.PhyRadioState.len());
+            let on = st.PhyRadioState[..n]
+                .iter()
+                .any(|p| p.dot11SoftwareRadioState == dot11_radio_state_on && p.dot11HardwareRadioState == dot11_radio_state_on);
+            WlanFreeMemory(data as *const _);
+            Some(on)
+        }
+    }
+
+    /// Whether any adapter's radio is on (None = no adapter).
+    fn any_radio_on(&self) -> Option<bool> {
+        let ifaces = self.interfaces();
+        (!ifaces.is_empty()).then(|| ifaces.iter().any(|g| self.radio_on(g).unwrap_or(true)))
+    }
 }
 
 impl Drop for Wlan {
@@ -75,15 +101,54 @@ fn bars(quality: u32) -> u8 {
     }
 }
 
-/// The Wi-Fi state for the menu bar: None = no wireless adapter, Some(None) = not connected,
-/// Some(Some(bars 0..=4)).
-pub fn wifi_status() -> Option<Option<u8>> {
-    let wlan = Wlan::open()?;
-    let ifaces = wlan.interfaces();
-    if ifaces.is_empty() {
-        return None;
+/// How this PC is online, for the menu bar.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Net {
+    /// Through a cable (or any adapter that is not Wi-Fi).
+    Wired,
+    /// Through Wi-Fi, with its signal (bars 0..=4).
+    Wifi(u8),
+    /// Offline, with Wi-Fi switched off.
+    WifiOff,
+    /// Offline.
+    Offline,
+}
+
+/// The adapter that carries traffic to the internet: Some(true) = Wi-Fi, Some(false) =
+/// another one (Ethernet, ...), None = no route out.
+fn route_is_wifi() -> Option<bool> {
+    use windows::Win32::NetworkManagement::IpHelper::{GetBestInterfaceEx, GetIfEntry2, MIB_IF_ROW2};
+    use windows::Win32::Networking::WinSock::{AF_INET, SOCKADDR, SOCKADDR_IN};
+    const IF_TYPE_IEEE80211: u32 = 71;
+    unsafe {
+        let mut addr = SOCKADDR_IN { sin_family: AF_INET, ..Default::default() };
+        // Any public address: only the routing table is asked, nothing is sent.
+        addr.sin_addr.S_un.S_addr = u32::from_ne_bytes([1, 1, 1, 1]);
+        let mut index = 0u32;
+        if GetBestInterfaceEx(&addr as *const _ as *const SOCKADDR, &mut index) != 0 {
+            return None;
+        }
+        let mut row = MIB_IF_ROW2 { InterfaceIndex: index, ..Default::default() };
+        if GetIfEntry2(&mut row).0 != 0 {
+            return Some(false);
+        }
+        Some(row.Type == IF_TYPE_IEEE80211)
     }
-    Some(ifaces.iter().find_map(|g| wlan.connection(g)).map(|(_, q)| bars(q)))
+}
+
+/// The network state for the menu bar.
+pub fn net_status() -> Net {
+    let wlan = Wlan::open();
+    let signal = || wlan.as_ref().and_then(|w| w.interfaces().iter().find_map(|g| w.connection(g)).map(|(_, q)| bars(q)));
+    match route_is_wifi() {
+        Some(true) => Net::Wifi(signal().unwrap_or(0)),
+        Some(false) => Net::Wired,
+        None => match signal() {
+            Some(b) => Net::Wifi(b),
+            None if wlan.as_ref().and_then(|w| w.any_radio_on()) == Some(false) => Net::WifiOff,
+            None => Net::Offline,
+        },
+    }
 }
 
 struct Network {
@@ -143,34 +208,60 @@ fn networks(wlan: &Wlan) -> Vec<Network> {
     out
 }
 
-/// Wi-Fi menu: the connected network, nearby ones (known ones join directly; others open
-/// Windows' network flyout, which asks for the password), and the Wi-Fi settings.
+/// Wi-Fi menu: the wired connection, a Wi-Fi switch, the connected network and nearby ones
+/// (known ones join directly; others open Windows' network flyout, which asks for the
+/// password), and the network settings.
 pub fn wifi_menu(owner: HWND, anchor: POINT) {
     const SETTINGS: usize = 1;
     const MORE: usize = 2;
+    const TOGGLE: usize = 3;
+    const NETWORK: usize = 4;
     const BASE: usize = 100;
-    let Some(wlan) = Wlan::open() else {
-        super::launch_target("ms-settings:network-wifi");
-        return;
+    let wlan = Wlan::open();
+    let radio = wlan.as_ref().and_then(|w| w.any_radio_on());
+    let nets = match (&wlan, radio) {
+        (Some(w), Some(true)) => networks(w),
+        _ => Vec::new(),
     };
-    let nets = networks(&wlan);
+    let wired = route_is_wifi() == Some(false);
     let cmd = unsafe {
         let Ok(menu) = CreatePopupMenu() else { return };
-        let header = crate::util::wide(crate::i18n::tr("Wi‑Fi"));
-        let _ = AppendMenuW(menu, MF_STRING | MF_GRAYED, 0, PCWSTR(header.as_ptr()));
-        if nets.is_empty() {
-            let _ = AppendMenuW(menu, MF_STRING | MF_GRAYED, 0, &crate::i18n::h("没有找到网络"));
+        let grey = |text: &str| {
+            let w = crate::util::wide(text);
+            let _ = AppendMenuW(menu, MF_STRING | MF_GRAYED, 0, PCWSTR(w.as_ptr()));
+        };
+        if wired {
+            grey(crate::i18n::tr("以太网：已连接"));
+            let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
         }
-        for (k, n) in nets.iter().enumerate() {
-            let lock = if n.secured { "  🔒" } else { "" };
-            let signal = ["▂", "▂▄", "▂▄▆", "▂▄▆█", "▂▄▆█"][bars(n.quality) as usize];
-            let label = crate::util::wide(format!("{}{lock}\t{signal}", n.ssid.replace('&', "&&")));
-            let flags = if n.connected { MF_STRING | MF_CHECKED } else { MF_STRING };
-            let _ = AppendMenuW(menu, flags, BASE + k, PCWSTR(label.as_ptr()));
+        match radio {
+            None => grey(crate::i18n::tr("没有 Wi‑Fi 网卡")),
+            Some(false) => {
+                grey(crate::i18n::tr("Wi‑Fi：关闭"));
+                let _ = AppendMenuW(menu, MF_STRING, TOGGLE, &crate::i18n::h("打开 Wi‑Fi"));
+            }
+            Some(true) => {
+                grey(crate::i18n::tr("Wi‑Fi：打开"));
+                let _ = AppendMenuW(menu, MF_STRING, TOGGLE, &crate::i18n::h("关闭 Wi‑Fi"));
+                let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
+                if nets.is_empty() {
+                    grey(crate::i18n::tr("没有找到网络"));
+                }
+                for (k, n) in nets.iter().enumerate() {
+                    let lock = if n.secured { "  🔒" } else { "" };
+                    let signal = ["▂", "▂▄", "▂▄▆", "▂▄▆█", "▂▄▆█"][bars(n.quality) as usize];
+                    let label = crate::util::wide(format!("{}{lock}\t{signal}", n.ssid.replace('&', "&&")));
+                    let flags = if n.connected { MF_STRING | MF_CHECKED } else { MF_STRING };
+                    let _ = AppendMenuW(menu, flags, BASE + k, PCWSTR(label.as_ptr()));
+                }
+                let _ = AppendMenuW(menu, MF_STRING, MORE, &crate::i18n::h("其他网络…"));
+            }
         }
         let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
-        let _ = AppendMenuW(menu, MF_STRING, MORE, &crate::i18n::h("其他网络…"));
-        let _ = AppendMenuW(menu, MF_STRING, SETTINGS, &crate::i18n::h("Wi‑Fi 设置…"));
+        if radio.is_some() {
+            let _ = AppendMenuW(menu, MF_STRING, SETTINGS, &crate::i18n::h("Wi‑Fi 设置…"));
+        }
+        let _ = AppendMenuW(menu, MF_STRING, NETWORK, &crate::i18n::h("网络设置…"));
         let _ = SetForegroundWindow(owner);
         let cmd = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_TOPALIGN | TPM_CENTERALIGN, anchor.x, anchor.y, 0, owner, None);
         let _ = PostMessageW(owner, WM_NULL, WPARAM(0), LPARAM(0));
@@ -179,9 +270,11 @@ pub fn wifi_menu(owner: HWND, anchor: POINT) {
     };
     match cmd {
         SETTINGS => super::launch_target("ms-settings:network-wifi"),
+        NETWORK => super::launch_target("ms-settings:network"),
         MORE => super::launch_target("ms-availablenetworks:"),
+        TOGGLE => crate::control::set_radio(true, radio != Some(true)),
         c if c >= BASE => {
-            let Some(n) = nets.get(c - BASE) else { return };
+            let (Some(wlan), Some(n)) = (&wlan, nets.get(c - BASE)) else { return };
             if n.connected {
                 return;
             }

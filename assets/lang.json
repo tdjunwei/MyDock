@@ -248,5 +248,12 @@
   "每小时，最近 24 小时": ["Per hour, last 24 hours", "每小時，最近 24 小時"],
   "限额": ["Limits", "限額"],
   "最近 30 分钟的会话": ["Sessions in the last 30 minutes", "最近 30 分鐘的工作階段"],
-  "没有活动的会话": ["No active sessions", "沒有進行中的工作階段"]
+  "没有活动的会话": ["No active sessions", "沒有進行中的工作階段"],
+  "以太网：已连接": ["Ethernet: Connected", "乙太網路：已連線"],
+  "没有 Wi‑Fi 网卡": ["No Wi‑Fi adapter", "沒有 Wi‑Fi 網路卡"],
+  "Wi‑Fi：关闭": ["Wi‑Fi: Off", "Wi‑Fi：關閉"],
+  "Wi‑Fi：打开": ["Wi‑Fi: On", "Wi‑Fi：開啟"],
+  "打开 Wi‑Fi": ["Turn Wi‑Fi On", "開啟 Wi‑Fi"],
+  "关闭 Wi‑Fi": ["Turn Wi‑Fi Off", "關閉 Wi‑Fi"],
+  "网络设置…": ["Network Settings…", "網路設定…"]
 }

@@ -273,8 +273,8 @@ impl App {
                 self.desk = Some(d);
             }
         }
-        // Keep the positions chosen for new cards.
-        self.save_desk();
+        // Keep the positions chosen for new cards (below the menu bar).
+        self.fit_desk();
     }
 
     /// Pin / unpin an app in MyDock's start menu (kept in our config, since Windows 11 does
@@ -482,6 +482,16 @@ impl App {
         if self.island.is_some() && crate::island::NOTCH.load(Ordering::Relaxed) != self.notch() {
             self.set_island(true);
         }
+        self.fit_desk();
+    }
+
+    /// Keep the desktop cards below the menu bar.
+    fn fit_desk(&mut self) {
+        let inset = if self.notch() { bar::menubar::HEIGHT } else { 0.0 };
+        if let Some(d) = &mut self.desk {
+            d.set_top_inset(inset);
+        }
+        self.save_desk();
     }
 
     fn apply_look(&mut self) {

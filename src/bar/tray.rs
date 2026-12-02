@@ -90,6 +90,9 @@ thread_local! {
     static NOTIFY_MSG: Cell<u32> = const { Cell::new(0) };
     /// Screen rectangles of the icons shown on the primary bar, and the "^" button.
     static RECTS: RefCell<(Vec<(usize, RECT)>, RECT)> = RefCell::new((Vec::new(), RECT::default()));
+    /// The last left click forwarded (owner, uid, when): a second one soon after on the same
+    /// icon is a double click.
+    static LAST_CLICK: Cell<Option<(isize, u32, std::time::Instant)>> = const { Cell::new(None) };
 }
 
 /// Record where each icon is on screen (for Shell_NotifyIconGetRect).
@@ -193,6 +196,15 @@ impl Tray {
             // Ask every app to (re-)add its icons; they now reach us first.
             let msg = RegisterWindowMessageW(w!("TaskbarCreated"));
             let _ = SendNotifyMessageW(HWND_BROADCAST, msg, WPARAM(0), LPARAM(0));
+            // Apps that answered while we were still starting up (our message loop not yet
+            // running) timed out and dropped their icons (Steam, WhatsApp, ...): ask again
+            // once we are up.
+            std::thread::spawn(move || {
+                for wait in [2500, 6000] {
+                    std::thread::sleep(std::time::Duration::from_millis(wait));
+                    let _ = SendNotifyMessageW(HWND_BROADCAST, msg, WPARAM(0), LPARAM(0));
+                }
+            });
             log!("tray host created");
             Ok(tray)
         }
@@ -250,7 +262,17 @@ pub fn click(host: HWND, index: usize, button: Button, anchor: POINT) {
         GetWindowThreadProcessId(owner, Some(&mut pid));
         // Let the app bring up its menu/window in front.
         let _ = AllowSetForegroundWindow(pid);
+        // Many apps (Steam, …) open their window on a double click: our bar sees two single
+        // clicks, so pair them up here and send what Explorer sends for a double click.
+        let double = button == Button::Left
+            && LAST_CLICK.with(|c| {
+                c.get().is_some_and(|(o, u, t)| {
+                    o == owner.0 as isize && u == uid && t.elapsed().as_millis() <= windows::Win32::UI::Input::KeyboardAndMouse::GetDoubleClickTime() as u128
+                })
+            });
+        LAST_CLICK.with(|c| c.set((button == Button::Left && !double).then(|| (owner.0 as isize, uid, std::time::Instant::now()))));
         let (down, up) = match button {
+            Button::Left if double => (WM_LBUTTONDBLCLK, WM_LBUTTONUP),
             Button::Left => (WM_LBUTTONDOWN, WM_LBUTTONUP),
             Button::Right => (WM_RBUTTONDOWN, WM_RBUTTONUP),
         };
@@ -269,7 +291,7 @@ pub fn click(host: HWND, index: usize, button: Button, anchor: POINT) {
         post(up);
         // Documented for version 4, but Explorer sends it for version 3 too (as does
         // ManagedShell); v3 apps that show their menu on WM_CONTEXTMENU need it.
-        if version >= 3 {
+        if version >= 3 && !double {
             post(if button == Button::Left { NIN_SELECT } else { WM_CONTEXTMENU });
         }
     }

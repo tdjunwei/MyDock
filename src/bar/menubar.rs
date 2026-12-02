@@ -67,7 +67,7 @@ pub struct Status {
     /// Battery percent (None on a desktop) and whether it is charging.
     pub battery: Option<(u8, bool)>,
     /// Wi-Fi: None = no wireless adapter, Some(None) = not connected, Some(Some(bars 0..=4)).
-    pub wifi: Option<Option<u8>>,
+    pub wifi: Option<super::net::Net>,
     /// A newer MyDock is out (a blue dot on the logo).
     pub update: bool,
     /// AI usage: tokens per second (last 5 min) and the tightest limit (0..1), when an agent's
@@ -350,7 +350,13 @@ impl MenuBar {
                         TopHit::Clock => text(&st.clock, &regular, *r, &ink),
                         TopHit::Control => draw_control(dc, *r, h, s),
                         TopHit::Spotlight => text("\u{E721}", &glyphs, *r, &ink),
-                        TopHit::Wifi => draw_wifi(dc, *r, h, s, st.wifi.flatten()),
+                        TopHit::Wifi => match st.wifi {
+                            // Windows' own wired-network glyph (Segoe Fluent Icons "Ethernet").
+                            Some(super::net::Net::Wired) => text("\u{E839}", &glyphs, *r, &ink),
+                            Some(super::net::Net::Wifi(b)) => draw_wifi(dc, *r, h, s, Some(b), false),
+                            Some(super::net::Net::WifiOff) => draw_wifi(dc, *r, h, s, None, true),
+                            _ => draw_wifi(dc, *r, h, s, None, false),
+                        },
                         TopHit::Ai => {
                             if let Some((rate, tight)) = st.ai {
                                 draw_ai_ring(dc, *r, h, s, rate, tight);
@@ -407,7 +413,7 @@ unsafe fn draw_logo(dc: &ID2D1DeviceContext, r: D2D_RECT_F, h: f32, s: f32) {
 
 /// Wi-Fi: a dot and three arcs fanning up; arcs beyond the signal level are dimmed, all of
 /// them when not connected.
-unsafe fn draw_wifi(dc: &ID2D1DeviceContext, r: D2D_RECT_F, h: f32, s: f32, bars: Option<u8>) {
+unsafe fn draw_wifi(dc: &ID2D1DeviceContext, r: D2D_RECT_F, h: f32, s: f32, bars: Option<u8>, slashed: bool) {
     let Ok(factory) = dc.GetFactory() else { return };
     let (Ok(on), Ok(off)) = (
         dc.CreateSolidColorBrush(&D2D1_COLOR_F { r: 1.0, g: 1.0, b: 1.0, a: 0.95 }, None),
@@ -448,6 +454,11 @@ unsafe fn draw_wifi(dc: &ID2D1DeviceContext, r: D2D_RECT_F, h: f32, s: f32, bars
     }
     let dot = D2D1_ELLIPSE { point: D2D_POINT_2F { x: cx, y: base - 0.6 * s }, radiusX: 1.6 * s, radiusY: 1.6 * s };
     dc.FillEllipse(&dot, if bars.is_some() { &on } else { &off });
+    // Switched off: a slash across the fan.
+    if slashed {
+        let (a, b) = (D2D_POINT_2F { x: cx - 7.5 * s, y: base - 13.0 * s }, D2D_POINT_2F { x: cx + 7.5 * s, y: base + 1.0 * s });
+        dc.DrawLine(a, b, &on, 1.7 * s, &round);
+    }
 }
 
 /// AI usage: a ring filled to the tightest limit (green, orange, red), or a blue ring while

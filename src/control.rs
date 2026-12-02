@@ -153,7 +153,7 @@ fn radios() -> (Option<bool>, Option<bool>) {
 }
 
 /// Switch a radio (in the background).
-fn set_radio(wifi: bool, on: bool) {
+pub fn set_radio(wifi: bool, on: bool) {
     std::thread::spawn(move || {
         use windows::Devices::Radios::*;
         unsafe {
